@@ -7,10 +7,11 @@ use ts_aot_core::{
     Atom, Diagnostic, DiagnosticBag, LocalId, Span as CoreSpan, Type, TypeId, TypeTable,
 };
 use ts_aot_ir_hir::{
-    HirBinaryOp, HirCallee, HirDecl, HirExport, HirExpr, HirFunction, HirParam, HirProgram,
-    HirStmt, Visitor, walk_expr, walk_stmt,
+    Completion, HirBinaryOp, HirCallee, HirDecl, HirExport, HirExpr, HirFunction, HirParam,
+    HirProgram, HirStmt, Visitor, walk_expr, walk_stmt,
 };
 
+use crate::decl::report_calls_of_values_that_are_not_callable;
 use crate::scope::{BodyScope, ClosureBody};
 use crate::type_resolver::TypeParamMap;
 use crate::util::core_span_from_oxc;
@@ -465,6 +466,7 @@ pub(crate) struct SkeletonBuilder {
     pub(super) provable_array_facts: HashMap<ts_aot_core::LocalId, ProvableArrayFact>,
     pub(super) module_global_writes: crate::stmt::ModuleGlobalWrites,
     pub(crate) class_method_rets: HashMap<(TypeId, Atom, bool), TypeId>,
+    pub(crate) class_accessor_names: HashMap<TypeId, HashSet<Atom>>,
     pub(crate) private_class_stack: Vec<PrivateClassFrame>,
     pub(super) hoisted_fn_decls: Vec<Vec<HirStmt>>,
     pub(super) current_class_ty: Option<TypeId>,
@@ -605,7 +607,7 @@ pub(super) enum ReceiverCallTarget {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum ArgumentBody {
-    Closures(Vec<ClosureBody>),
+    Closures(Vec<(ClosureBody, bool)>),
     Function(String),
     Method(TypeId, String),
     Unknown,
@@ -615,7 +617,6 @@ pub(super) enum ArgumentBody {
 pub(super) struct ReceiverCallSite {
     pub(super) target: ReceiverCallTarget,
     pub(super) args: Vec<ArgumentBody>,
-    pub(super) caller_args: Vec<bool>,
     pub(super) owner_path: Option<Vec<String>>,
 }
 
@@ -691,8 +692,8 @@ pub(super) struct ReceiverWriteScan<'c> {
     local_closures: HashMap<LocalId, Vec<ClosureBody>>,
     local_aliases: HashMap<LocalId, Vec<ReceiverCallTarget>>,
     unknown_locals: HashSet<LocalId>,
-    expanded_locals: HashSet<(LocalId, Vec<ArgumentBody>, Vec<bool>)>,
-    caller_closures: HashSet<LocalId>,
+    expanded_locals: HashSet<(LocalId, Vec<ArgumentBody>)>,
+    caller_bodies: HashMap<LocalId, Vec<ClosureBody>>,
     class_types: &'c HashMap<String, TypeId>,
     shadowed_locals: HashMap<String, Option<TypeId>>,
     this_local: Option<LocalId>,
@@ -707,7 +708,10 @@ impl<'c> ReceiverWriteScan<'c> {
         class_types: &'c HashMap<String, TypeId>,
         shadowed_locals: HashMap<String, Option<TypeId>>,
     ) -> Self {
-        let caller_closures = local_closures.keys().copied().collect();
+        let caller_bodies = local_closures
+            .iter()
+            .map(|(id, bodies)| (*id, bodies.clone()))
+            .collect();
         Self {
             receiver,
             direct_write: false,
@@ -717,7 +721,7 @@ impl<'c> ReceiverWriteScan<'c> {
             local_aliases: HashMap::new(),
             unknown_locals: HashSet::new(),
             expanded_locals: HashSet::new(),
-            caller_closures,
+            caller_bodies,
             class_types,
             shadowed_locals,
             this_local: None,
@@ -752,7 +756,7 @@ impl<'c> ReceiverWriteScan<'c> {
     fn reset_local(&mut self, id: LocalId) {
         self.local_closures.remove(&id);
         self.local_aliases.remove(&id);
-        self.caller_closures.remove(&id);
+        self.caller_bodies.remove(&id);
         self.forget_expansions(id);
         self.unknown_locals.remove(&id);
     }
@@ -773,6 +777,25 @@ impl<'c> ReceiverWriteScan<'c> {
         self.forget_expansions(id);
     }
 
+    fn add_caller_body(&mut self, id: LocalId, body: ClosureBody) {
+        let bodies = self.caller_bodies.entry(id).or_default();
+        if !bodies.contains(&body) {
+            bodies.push(body);
+        }
+    }
+
+    fn remove_caller_body(&mut self, id: LocalId, body: &ClosureBody) {
+        if let Some(bodies) = self.caller_bodies.get_mut(&id) {
+            bodies.retain(|existing| existing != body);
+        }
+    }
+
+    fn is_caller_body(&self, id: LocalId, body: &ClosureBody) -> bool {
+        self.caller_bodies
+            .get(&id)
+            .is_some_and(|bodies| bodies.contains(body))
+    }
+
     fn add_local_alias(&mut self, id: LocalId, target: ReceiverCallTarget) {
         if self.unknown_locals.contains(&id) {
             return;
@@ -784,21 +807,24 @@ impl<'c> ReceiverWriteScan<'c> {
         self.forget_expansions(id);
     }
 
-    fn bind_local(&mut self, id: LocalId, arg: &ArgumentBody, caller_origin: bool) {
-        self.caller_closures.remove(&id);
+    fn bind_local(&mut self, id: LocalId, arg: &ArgumentBody) {
         match arg {
             ArgumentBody::Closures(bodies) => {
-                for body in bodies {
+                for (body, caller_origin) in bodies {
                     self.add_local_closure(id, body.clone());
-                }
-                if caller_origin {
-                    self.caller_closures.insert(id);
+                    if *caller_origin {
+                        self.add_caller_body(id, body.clone());
+                    } else {
+                        self.remove_caller_body(id, body);
+                    }
                 }
             }
             ArgumentBody::Function(name) => {
+                self.caller_bodies.remove(&id);
                 self.add_local_alias(id, ReceiverCallTarget::Function(name.clone()));
             }
             ArgumentBody::Method(ty, name) => {
+                self.caller_bodies.remove(&id);
                 self.add_local_alias(id, ReceiverCallTarget::Method(*ty, name.clone()));
             }
             ArgumentBody::Unknown => self.poison_local(id),
@@ -806,23 +832,13 @@ impl<'c> ReceiverWriteScan<'c> {
         self.forget_expansions(id);
     }
 
-    pub(super) fn bind_params(
-        &mut self,
-        params: &[HirParam],
-        args: &[ArgumentBody],
-        caller_origins: &[bool],
-    ) {
-        for (index, (param, arg)) in params
+    pub(super) fn bind_params(&mut self, params: &[HirParam], args: &[ArgumentBody]) {
+        for (param, arg) in params
             .iter()
             .filter(|param| param.name.as_str() != "this")
             .zip(args)
-            .enumerate()
         {
-            self.bind_local(
-                param.id,
-                arg,
-                caller_origins.get(index).copied().unwrap_or(false),
-            );
+            self.bind_local(param.id, arg);
         }
     }
 
@@ -848,10 +864,13 @@ impl<'c> ReceiverWriteScan<'c> {
 
     pub(super) fn argument_body(&self, expr: &HirExpr) -> ArgumentBody {
         match expr {
-            HirExpr::Closure { params, body, .. } => ArgumentBody::Closures(vec![ClosureBody {
-                params: params.clone(),
-                body: body.clone(),
-            }]),
+            HirExpr::Closure { params, body, .. } => ArgumentBody::Closures(vec![(
+                ClosureBody {
+                    params: params.clone(),
+                    body: body.clone(),
+                },
+                self.root_in_scope,
+            )]),
             HirExpr::Ternary {
                 then_branch,
                 else_branch,
@@ -874,7 +893,12 @@ impl<'c> ReceiverWriteScan<'c> {
                 let bodies = self.local_closures.get(id);
                 let aliases = self.local_aliases.get(id);
                 match (bodies, aliases) {
-                    (Some(bodies), None) => ArgumentBody::Closures(bodies.clone()),
+                    (Some(bodies), None) => ArgumentBody::Closures(
+                        bodies
+                            .iter()
+                            .map(|body| (body.clone(), self.is_caller_body(*id, body)))
+                            .collect(),
+                    ),
                     (None, Some(aliases)) if aliases.len() == 1 => match &aliases[0] {
                         ReceiverCallTarget::Function(name) => ArgumentBody::Function(name.clone()),
                         ReceiverCallTarget::Method(ty, name) => {
@@ -899,28 +923,6 @@ impl<'c> ReceiverWriteScan<'c> {
         args.iter().map(|arg| self.argument_body(arg)).collect()
     }
 
-    fn argument_caller_origin(&self, arg: &HirExpr) -> bool {
-        match arg {
-            HirExpr::Local { id, .. } => self.caller_closures.contains(id),
-            HirExpr::Closure { .. } => self.root_in_scope,
-            HirExpr::Ternary {
-                then_branch,
-                else_branch,
-                ..
-            } => {
-                self.argument_caller_origin(then_branch) || self.argument_caller_origin(else_branch)
-            }
-            HirExpr::Binary {
-                op: HirBinaryOp::And | HirBinaryOp::Or | HirBinaryOp::Coalesce,
-                lhs,
-                rhs,
-                ..
-            } => self.argument_caller_origin(lhs) || self.argument_caller_origin(rhs),
-            HirExpr::TypeAssertion { expr, .. } => self.argument_caller_origin(expr),
-            _ => false,
-        }
-    }
-
     fn push_call_site(
         &mut self,
         target: ReceiverCallTarget,
@@ -928,10 +930,6 @@ impl<'c> ReceiverWriteScan<'c> {
         owner_path: Option<Vec<String>>,
     ) {
         let bindings = self.argument_bodies(args);
-        let caller_args: Vec<bool> = args
-            .iter()
-            .map(|arg| self.argument_caller_origin(arg))
-            .collect();
         let owner_path = owner_path.filter(|path| {
             self.receiver
                 .path_fields()
@@ -940,7 +938,6 @@ impl<'c> ReceiverWriteScan<'c> {
         self.call_sites.push(ReceiverCallSite {
             target,
             args: bindings,
-            caller_args,
             owner_path,
         });
     }
@@ -997,13 +994,12 @@ impl<'c> ReceiverWriteScan<'c> {
 impl Visitor for ReceiverWriteScan<'_> {
     fn visit_stmt(&mut self, stmt: &HirStmt) {
         if let HirStmt::Let { id, init, .. } = stmt {
-            let caller_origin = self.root_in_scope;
             match init {
                 Some(HirExpr::Local { id: source, .. }) => {
                     let bodies = self.local_closures.get(source).cloned();
                     let aliases = self.local_aliases.get(source).cloned();
                     let unknown = self.unknown_locals.contains(source);
-                    let caller_closure = self.caller_closures.contains(source);
+                    let caller_bodies = self.caller_bodies.get(source).cloned();
                     self.reset_local(*id);
                     for body in bodies.unwrap_or_default() {
                         self.add_local_closure(*id, body);
@@ -1011,8 +1007,8 @@ impl Visitor for ReceiverWriteScan<'_> {
                     for alias in aliases.unwrap_or_default() {
                         self.add_local_alias(*id, alias);
                     }
-                    if caller_closure {
-                        self.caller_closures.insert(*id);
+                    for body in caller_bodies.unwrap_or_default() {
+                        self.add_caller_body(*id, body);
                     }
                     if unknown {
                         self.unknown_locals.insert(*id);
@@ -1021,7 +1017,7 @@ impl Visitor for ReceiverWriteScan<'_> {
                 Some(init) => {
                     let arg = self.argument_body(init);
                     self.reset_local(*id);
-                    self.bind_local(*id, &arg, caller_origin);
+                    self.bind_local(*id, &arg);
                 }
                 None => self.reset_local(*id),
             }
@@ -1037,8 +1033,7 @@ impl Visitor for ReceiverWriteScan<'_> {
             HirExpr::Assignment { target, value, .. } => {
                 if let HirExpr::Local { id, .. } = target.as_ref() {
                     let arg = self.argument_body(value);
-                    let caller_origin = self.argument_caller_origin(value);
-                    self.bind_local(*id, &arg, caller_origin);
+                    self.bind_local(*id, &arg);
                 }
                 if self.writes_receiver(target) {
                     self.direct_write = true;
@@ -1074,11 +1069,7 @@ impl Visitor for ReceiverWriteScan<'_> {
                     },
                     HirExpr::Closure { params, body, .. } => {
                         let bindings = self.argument_bodies(args);
-                        let caller_origins: Vec<bool> = args
-                            .iter()
-                            .map(|arg| self.argument_caller_origin(arg))
-                            .collect();
-                        self.bind_params(params, &bindings, &caller_origins);
+                        self.bind_params(params, &bindings);
                         for stmt in body {
                             self.visit_stmt(stmt);
                         }
@@ -1090,23 +1081,14 @@ impl Visitor for ReceiverWriteScan<'_> {
                             self.push_call_site(target, args, None);
                         }
                         let bindings = self.argument_bodies(args);
-                        let caller_origins: Vec<bool> = args
-                            .iter()
-                            .map(|arg| self.argument_caller_origin(arg))
-                            .collect();
-                        if self.expanded_locals.insert((
-                            *id,
-                            bindings.clone(),
-                            caller_origins.clone(),
-                        )) {
+                        if self.expanded_locals.insert((*id, bindings.clone())) {
                             let bodies = self.local_closures.get(id).cloned();
                             match bodies {
                                 Some(bodies) => {
-                                    let caller_origin = self.caller_closures.contains(id);
                                     for body in &bodies {
                                         let saved_root = self.root_in_scope;
-                                        self.root_in_scope = caller_origin;
-                                        self.bind_params(&body.params, &bindings, &caller_origins);
+                                        self.root_in_scope = self.is_caller_body(*id, body);
+                                        self.bind_params(&body.params, &bindings);
                                         for stmt in &body.body {
                                             self.visit_stmt(stmt);
                                         }
@@ -1455,6 +1437,7 @@ impl SkeletonBuilder {
             provable_array_facts: HashMap::new(),
             module_global_writes: crate::stmt::ModuleGlobalWrites::default(),
             class_method_rets: HashMap::new(),
+            class_accessor_names: HashMap::new(),
             private_class_stack: Vec::new(),
             hoisted_fn_decls: Vec::new(),
             current_class_ty: None,
@@ -1469,6 +1452,7 @@ impl SkeletonBuilder {
         self.strict = self.module || crate::util::directives_have_use_strict(&program.directives);
         self.module_global_writes = crate::stmt::module_global_writes(program);
         self.pre_register_class_types(senv, program);
+        Self::pre_register_hoisted_functions(senv, program);
         self.pre_resolve_all_aliases(senv, program);
         self.pre_register_class_fields(senv, program);
         self.module_static_class_types = self.static_field_globals.keys().copied().collect();
@@ -1481,6 +1465,9 @@ impl SkeletonBuilder {
         self.check_reserved_names(senv);
         self.finalize_tla_main(senv);
         coerce_declared_array_returns(senv.program, senv.types);
+        align_contextual_fn_values(senv);
+        crate::decl::report_array_literals_that_do_not_fit_their_declared_type(senv);
+        crate::decl::report_optional_index_calls_over_a_known_empty_array(senv);
         senv.program.next_class_struct_id = self.next_class_struct_id;
     }
 
@@ -1626,8 +1613,7 @@ impl SkeletonBuilder {
                 HashMap::new(),
             );
             scan.enter_method(params, call.receiver.path_fields().map(<[String]>::to_vec));
-            let caller_origins = vec![true; call.arg_bindings.len()];
-            scan.bind_params(params, &call.arg_bindings, &caller_origins);
+            scan.bind_params(params, &call.arg_bindings);
             for stmt in body {
                 scan.visit_stmt(stmt);
             }
@@ -1665,7 +1651,7 @@ impl SkeletonBuilder {
                 HashMap::new(),
             );
             scan.enter_method(params, site.owner_path.clone());
-            scan.bind_params(params, &site.args, &site.caller_args);
+            scan.bind_params(params, &site.args);
             for stmt in body {
                 scan.visit_stmt(stmt);
             }
@@ -2246,6 +2232,36 @@ impl SkeletonBuilder {
         }
     }
 
+    fn pre_register_hoisted_functions(senv: &mut SkeletonEnv, program: &Program<'_>) {
+        for stmt in &program.body {
+            let function: Option<&oxc_ast::ast::Function<'_>> =
+                if let Some(decl) = stmt.as_declaration() {
+                    if let Declaration::FunctionDeclaration(f) = decl {
+                        Some(f.as_ref())
+                    } else {
+                        None
+                    }
+                } else if let Some(m) = stmt.as_module_declaration() {
+                    if let oxc_ast::ast::ModuleDeclaration::ExportNamedDeclaration(e) = m
+                        && let Some(Declaration::FunctionDeclaration(f)) = e.declaration.as_ref()
+                    {
+                        Some(f.as_ref())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            if let Some(function) = function
+                && let Some(id) = function.id.as_ref()
+            {
+                senv.program
+                    .hoisted_functions
+                    .insert(Atom::from(id.name.as_str()));
+            }
+        }
+    }
+
     fn check_reserved_names(&mut self, senv: &mut SkeletonEnv) {
         if !self.module {
             return;
@@ -2293,6 +2309,7 @@ impl SkeletonBuilder {
         if body.is_empty() {
             return;
         }
+        report_calls_of_values_that_are_not_callable(senv, &body);
         let is_async = body_contains_await(&body);
         let tla_main = HirDecl::Function(HirFunction {
             name: self.tla_main_name.clone(),
@@ -2696,11 +2713,29 @@ fn array_element_mismatch(ret: TypeId, value: &HirExpr, types: &TypeTable) -> bo
     }
 }
 
-fn coerce_array_literal_to_declared(
+fn peel_optional(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    match types.resolve(ty) {
+        Some(Type::Optional { inner, .. }) => peel_optional(types, *inner),
+        Some(_) => Some(ty),
+        None => None,
+    }
+}
+
+pub(crate) fn coerce_array_literal_to_declared(
     value: &mut HirExpr,
     declared_ty: TypeId,
     types: &mut TypeTable,
 ) {
+    if let HirExpr::Ternary {
+        then_branch,
+        else_branch,
+        ..
+    } = value
+    {
+        coerce_array_literal_to_declared(then_branch, declared_ty, types);
+        coerce_array_literal_to_declared(else_branch, declared_ty, types);
+        return;
+    }
     let mismatch = array_element_mismatch(declared_ty, value, types);
     let HirExpr::ArrayLiteral { ty, elements, .. } = value else {
         return;
@@ -2789,4 +2824,878 @@ pub(crate) fn coerce_declared_array_returns(program: &mut HirProgram, types: &mu
             _ => {}
         }
     }
+}
+
+pub(crate) const FN_VALUE_MISMATCH_CODE: &str = "E0422";
+
+const FN_VALUE_UNALIGNED_CLOSURE_MESSAGE: &str = "this closure sits where a declared function type is expected, and its \
+     return type cannot be reconciled with that type; this AOT target has no adapter that changes a function's return \
+     type, so the generated crate would name a function-value variant the target enum does not have; give the closure \
+     a return type annotation that matches the declared function type";
+
+const FN_VALUE_UNALIGNED_VALUE_MESSAGE: &str = "this value has a function type whose return type differs from the declared \
+     function type it is stored in or passed to; this AOT target has no adapter that changes a function's return type, \
+     so the generated crate would name a function-value variant the target enum does not have; give both the same \
+     return type";
+
+const FN_VALUE_UNALIGNED_ABSENT_KIND_MESSAGE: &str = "this function value's return type and the declared function type it is \
+     stored in or passed to disagree about the absent value: one records `null` and the other records `undefined`. The \
+     AOT target stores `null` and `undefined` as one `Option::None` and has no adapter that changes a function value's \
+     return type, so the generated crate would name a function-value variant the target enum does not have; a function \
+     whose body can complete without returning a value has the `undefined` absent kind, so declare both with the same \
+     absent kind (`T | null` or `T | undefined`), or return a value on every path";
+
+#[derive(Default)]
+struct FnValueLookups {
+    fn_params: HashMap<Atom, Vec<TypeId>>,
+    fn_rets: HashMap<Atom, TypeId>,
+    method_params: HashMap<(TypeId, Atom), Vec<TypeId>>,
+    ctor_params: HashMap<TypeId, Vec<TypeId>>,
+    class_parent: HashMap<TypeId, TypeId>,
+    field_ty: HashMap<(TypeId, Atom), TypeId>,
+    class_by_name: HashMap<Atom, TypeId>,
+}
+
+#[derive(Clone)]
+struct DeclaredFnSig {
+    params: Vec<TypeId>,
+    optional: Vec<bool>,
+    ret: TypeId,
+}
+
+fn collect_fn_value_decl(decl: &HirDecl, out: &mut FnValueLookups) {
+    match decl {
+        HirDecl::Function(function) => {
+            out.fn_params.insert(
+                function.name.clone(),
+                function.params.iter().map(|param| param.ty).collect(),
+            );
+            out.fn_rets.insert(function.name.clone(), function.ret);
+        }
+        HirDecl::Class(class) => {
+            out.class_by_name.insert(class.name.clone(), class.ty);
+            for field in &class.fields {
+                out.field_ty
+                    .insert((class.ty, field.name.clone()), field.ty);
+            }
+            for method in &class.methods {
+                let instance = method
+                    .params
+                    .first()
+                    .is_some_and(|param| param.name.as_str() == "this");
+                let params: Vec<TypeId> = method
+                    .params
+                    .iter()
+                    .skip(usize::from(instance))
+                    .map(|param| param.ty)
+                    .collect();
+                if method.name.as_str() == "constructor" {
+                    out.ctor_params.insert(class.ty, params);
+                } else if instance {
+                    out.method_params
+                        .insert((class.ty, method.name.clone()), params);
+                }
+            }
+        }
+        HirDecl::Namespace { members, .. } => {
+            for member in members {
+                collect_fn_value_decl(member, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_class_parents(decls: &[HirDecl], out: &mut Vec<(TypeId, Atom)>) {
+    for decl in decls {
+        match decl {
+            HirDecl::Class(class) => {
+                if let Some(parent) = &class.extends {
+                    out.push((class.ty, parent.clone()));
+                }
+            }
+            HirDecl::Namespace { members, .. } => collect_class_parents(members, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_fn_value_lookups(program: &HirProgram) -> FnValueLookups {
+    let mut out = FnValueLookups::default();
+    for decl in &program.declarations {
+        collect_fn_value_decl(decl, &mut out);
+    }
+    for (class_ty, fields) in &program.class_fields {
+        for field in fields {
+            out.field_ty
+                .insert((*class_ty, field.name.clone()), field.ty);
+        }
+    }
+    let mut parents: Vec<(TypeId, Atom)> = Vec::new();
+    collect_class_parents(&program.declarations, &mut parents);
+    for (class_ty, parent) in parents {
+        if let Some(parent_ty) = out.class_by_name.get(&parent).copied() {
+            out.class_parent.insert(class_ty, parent_ty);
+        }
+    }
+    out
+}
+
+fn static_expr_ty(expr: &HirExpr) -> Option<TypeId> {
+    match expr {
+        HirExpr::Unit(_)
+        | HirExpr::Null(_)
+        | HirExpr::Undefined(_)
+        | HirExpr::Bool(_, _)
+        | HirExpr::Int(_, _)
+        | HirExpr::Float(_, _)
+        | HirExpr::String(_, _) => None,
+        other => Some(other.ty()),
+    }
+}
+
+fn type_mentions_generic(types: &TypeTable, ty: TypeId) -> bool {
+    match types.resolve(ty) {
+        Some(Type::GenericParam { .. }) => true,
+        Some(Type::Array { element } | Type::Optional { inner: element, .. }) => {
+            type_mentions_generic(types, *element)
+        }
+        Some(Type::Result { ok, err }) => {
+            type_mentions_generic(types, *ok) || type_mentions_generic(types, *err)
+        }
+        Some(Type::Promise { ok, err }) => {
+            type_mentions_generic(types, *ok)
+                || err.is_some_and(|e| type_mentions_generic(types, e))
+        }
+        Some(Type::WeakMap { key, value }) => {
+            type_mentions_generic(types, *key) || type_mentions_generic(types, *value)
+        }
+        Some(Type::Fn {
+            params, ret, err, ..
+        }) => {
+            params.iter().any(|p| type_mentions_generic(types, *p))
+                || type_mentions_generic(types, *ret)
+                || err.is_some_and(|e| type_mentions_generic(types, e))
+        }
+        Some(
+            Type::Tuple { elements }
+            | Type::Union { variants: elements }
+            | Type::Intersection { parts: elements },
+        ) => elements.iter().any(|e| type_mentions_generic(types, *e)),
+        _ => false,
+    }
+}
+
+fn is_numeric_ty(ty: Option<&Type>) -> bool {
+    matches!(
+        ty,
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::F32
+                | Type::F64
+        )
+    )
+}
+
+fn value_satisfies(value: &HirExpr, predicate: &impl Fn(&HirExpr) -> bool) -> bool {
+    match value {
+        HirExpr::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => value_satisfies(then_branch, predicate) && value_satisfies(else_branch, predicate),
+        other => predicate(other),
+    }
+}
+
+fn returns_satisfy(stmts: &[HirStmt], predicate: &impl Fn(&HirExpr) -> bool) -> bool {
+    stmts
+        .iter()
+        .all(|stmt| stmt_returns_satisfy(stmt, predicate))
+}
+
+fn stmt_returns_satisfy(stmt: &HirStmt, predicate: &impl Fn(&HirExpr) -> bool) -> bool {
+    match stmt {
+        HirStmt::Return { value: Some(value) } => value_satisfies(value, predicate),
+        HirStmt::Return { value: None } => false,
+        HirStmt::Block(inner) => returns_satisfy(inner, predicate),
+        HirStmt::If {
+            then, otherwise, ..
+        } => {
+            stmt_returns_satisfy(then, predicate)
+                && otherwise
+                    .as_deref()
+                    .is_none_or(|otherwise| stmt_returns_satisfy(otherwise, predicate))
+        }
+        HirStmt::While { body, .. }
+        | HirStmt::DoWhile { body, .. }
+        | HirStmt::ForOf { body, .. }
+        | HirStmt::ForAwaitOf { body, .. }
+        | HirStmt::ForIn { body, .. } => stmt_returns_satisfy(body, predicate),
+        HirStmt::Switch { cases, .. } => cases
+            .iter()
+            .all(|case| returns_satisfy(&case.body, predicate)),
+        HirStmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            stmt_returns_satisfy(body, predicate)
+                && catch
+                    .as_ref()
+                    .is_none_or(|catch| stmt_returns_satisfy(&catch.body, predicate))
+                && finally
+                    .as_deref()
+                    .is_none_or(|finally| stmt_returns_satisfy(finally, predicate))
+        }
+        _ => true,
+    }
+}
+
+fn only_array_literal_returns(stmts: &[HirStmt]) -> bool {
+    returns_satisfy(stmts, &|value| {
+        matches!(value, HirExpr::ArrayLiteral { .. })
+    })
+}
+
+fn no_object_literal_returns(stmts: &[HirStmt]) -> bool {
+    returns_satisfy(stmts, &|value| {
+        !matches!(value, HirExpr::ObjectLiteral { .. })
+    })
+}
+
+fn never_completes_normally(stmts: &[HirStmt]) -> bool {
+    stmts
+        .last()
+        .is_some_and(|stmt| stmt.completion() == Completion::Throws)
+}
+
+fn void_completions_to_undefined(stmts: &mut [HirStmt], span: CoreSpan) {
+    for stmt in stmts.iter_mut() {
+        void_completion_to_undefined_stmt(stmt, span);
+    }
+}
+
+fn void_completion_to_undefined_stmt(stmt: &mut HirStmt, span: CoreSpan) {
+    match stmt {
+        HirStmt::Return { value } => {
+            if value.is_none() {
+                *value = Some(HirExpr::Undefined(span));
+            }
+        }
+        HirStmt::Block(inner) => void_completions_to_undefined(inner, span),
+        HirStmt::If {
+            then, otherwise, ..
+        } => {
+            void_completion_to_undefined_stmt(then, span);
+            if let Some(otherwise) = otherwise {
+                void_completion_to_undefined_stmt(otherwise, span);
+            }
+        }
+        HirStmt::While { body, .. }
+        | HirStmt::DoWhile { body, .. }
+        | HirStmt::ForOf { body, .. }
+        | HirStmt::ForAwaitOf { body, .. }
+        | HirStmt::ForIn { body, .. } => void_completion_to_undefined_stmt(body, span),
+        HirStmt::Switch { cases, .. } => {
+            for case in cases {
+                void_completions_to_undefined(&mut case.body, span);
+            }
+        }
+        HirStmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            void_completion_to_undefined_stmt(body, span);
+            if let Some(catch) = catch {
+                void_completion_to_undefined_stmt(&mut catch.body, span);
+            }
+            if let Some(finally) = finally {
+                void_completion_to_undefined_stmt(finally, span);
+            }
+        }
+        _ => {}
+    }
+}
+
+struct FnValueAligner<'a> {
+    lookups: &'a FnValueLookups,
+    types: &'a mut TypeTable,
+    diagnostics: &'a mut DiagnosticBag,
+}
+
+impl FnValueAligner<'_> {
+    fn fn_sig(&self, ty: TypeId) -> Option<DeclaredFnSig> {
+        match self.types.resolve(ty) {
+            Some(Type::Fn {
+                params,
+                optional,
+                ret,
+                ..
+            }) => Some(DeclaredFnSig {
+                params: params.clone(),
+                optional: optional.clone(),
+                ret: *ret,
+            }),
+            _ => None,
+        }
+    }
+
+    fn named_fn_sig(&self, name: &Atom) -> Option<DeclaredFnSig> {
+        let params = self.lookups.fn_params.get(name)?;
+        let ret = self.lookups.fn_rets.get(name)?;
+        Some(DeclaredFnSig {
+            params: params.clone(),
+            optional: Vec::new(),
+            ret: *ret,
+        })
+    }
+
+    fn expr_fn_sig(&self, expr: &HirExpr) -> Option<DeclaredFnSig> {
+        if let HirExpr::Global { ty, .. } = expr
+            && let Some(sig) = self.fn_sig(*ty)
+        {
+            return Some(sig);
+        }
+        match expr {
+            HirExpr::Global { name, .. } => self.named_fn_sig(name),
+            other => self.fn_sig(static_expr_ty(other)?),
+        }
+    }
+
+    fn effective_ret(&self, ty: TypeId) -> TypeId {
+        match self.types.resolve(ty) {
+            Some(Type::Result { ok, .. }) => *ok,
+            _ => ty,
+        }
+    }
+
+    fn opaque_ret(&self, ty: TypeId) -> bool {
+        matches!(
+            self.types.resolve(ty),
+            None | Some(
+                Type::Error
+                    | Type::Promise { .. }
+                    | Type::Generator { .. }
+                    | Type::GeneratorResult { .. }
+                    | Type::GenericParam { .. }
+            )
+        )
+    }
+
+    fn ret_alignable(&self, own: TypeId, declared: TypeId) -> bool {
+        if own == declared {
+            return true;
+        }
+        let own_ty = self.types.resolve(own);
+        let declared_ty = self.types.resolve(declared);
+        if matches!(declared_ty, Some(Type::Void)) {
+            return !matches!(own_ty, None | Some(Type::Error));
+        }
+        if matches!(own_ty, None | Some(Type::Error)) {
+            return false;
+        }
+        if is_numeric_ty(own_ty) && is_numeric_ty(declared_ty) {
+            return true;
+        }
+        if matches!(own_ty, Some(Type::Fn { .. })) && matches!(declared_ty, Some(Type::Fn { .. })) {
+            return true;
+        }
+        if let Some(Type::Optional { inner, nullish }) = declared_ty {
+            if matches!(own_ty, Some(Type::Null)) {
+                return nullish.null;
+            }
+            if matches!(own_ty, Some(Type::Void)) {
+                return nullish.undefined;
+            }
+            return self.ret_alignable(own, *inner);
+        }
+        matches!(declared_ty, Some(Type::Array { .. }))
+            && matches!(own_ty, Some(Type::Array { .. }))
+    }
+
+    fn void_completion_to_undefined(&self, own: TypeId, declared: TypeId) -> bool {
+        matches!(self.types.resolve(own), Some(Type::Void))
+            && matches!(
+                self.types.resolve(declared),
+                Some(Type::Optional { nullish, .. }) if nullish.undefined
+            )
+    }
+
+    fn opaque_ret_alignable(&self, body: &[HirStmt], own: TypeId, declared: TypeId) -> bool {
+        if !matches!(self.types.resolve(own), None | Some(Type::Error))
+            || !body.last().is_some_and(HirStmt::is_terminal)
+        {
+            return false;
+        }
+        match self.types.resolve(declared) {
+            Some(Type::Array { .. }) => only_array_literal_returns(body),
+            Some(Type::Promise { .. }) => no_object_literal_returns(body),
+            _ => false,
+        }
+    }
+
+    fn refuse(&mut self, span: CoreSpan, message: &str) {
+        self.diagnostics
+            .push(Diagnostic::error(FN_VALUE_MISMATCH_CODE, message, span));
+    }
+
+    fn absent_kind_mismatch(&self, own: TypeId, declared: TypeId) -> bool {
+        match (self.types.resolve(own), self.types.resolve(declared)) {
+            (
+                Some(Type::Optional {
+                    inner: own_inner,
+                    nullish: own_kinds,
+                }),
+                Some(Type::Optional {
+                    inner: declared_inner,
+                    nullish: declared_kinds,
+                }),
+            ) => own_inner == declared_inner && own_kinds != declared_kinds,
+            _ => false,
+        }
+    }
+
+    fn check_signature(
+        &mut self,
+        span: CoreSpan,
+        actual: Option<DeclaredFnSig>,
+        declared: Option<DeclaredFnSig>,
+    ) {
+        let (Some(actual), Some(declared)) = (actual, declared) else {
+            return;
+        };
+        let actual_ret = self.effective_ret(actual.ret);
+        let declared_ret = self.effective_ret(declared.ret);
+        if actual_ret == declared_ret
+            || self.opaque_ret(actual_ret)
+            || self.opaque_ret(declared_ret)
+            || type_mentions_generic(self.types, actual_ret)
+            || type_mentions_generic(self.types, declared_ret)
+        {
+            return;
+        }
+        if self.absent_kind_mismatch(actual_ret, declared_ret) {
+            self.refuse(span, FN_VALUE_UNALIGNED_ABSENT_KIND_MESSAGE);
+        } else {
+            self.refuse(span, FN_VALUE_UNALIGNED_VALUE_MESSAGE);
+        }
+    }
+
+    fn callee_params(&self, callee: &HirCallee) -> Option<Vec<TypeId>> {
+        match callee {
+            HirCallee::Indirect(inner) => self.callee_expr_params(inner),
+            HirCallee::Runtime { ty, .. } => self.fn_sig(*ty).map(|sig| sig.params),
+            _ => None,
+        }
+    }
+
+    fn callee_expr_params(&self, inner: &HirExpr) -> Option<Vec<TypeId>> {
+        match inner {
+            HirExpr::Global { name, ty, .. } => {
+                if let Some(sig) = self.fn_sig(*ty) {
+                    return Some(sig.params);
+                }
+                self.lookups.fn_params.get(name).cloned()
+            }
+            HirExpr::Field {
+                owner,
+                field_name,
+                ty,
+                ..
+            } => {
+                if let Some(owner_ty) = static_expr_ty(owner)
+                    && let Some(params) = self.method_params_for(owner_ty, field_name)
+                {
+                    return Some(params);
+                }
+                self.fn_sig(*ty).map(|sig| sig.params)
+            }
+            HirExpr::Local { ty, .. } => self.fn_sig(*ty).map(|sig| sig.params),
+            other => static_expr_ty(other)
+                .and_then(|ty| self.fn_sig(ty))
+                .map(|sig| sig.params),
+        }
+    }
+
+    fn method_params_for(&self, owner_ty: TypeId, name: &Atom) -> Option<Vec<TypeId>> {
+        let mut current = match self.types.resolve(owner_ty) {
+            Some(Type::Optional { inner, .. }) => *inner,
+            _ => owner_ty,
+        };
+        for _ in 0..64 {
+            if let Some(params) = self.lookups.method_params.get(&(current, name.clone())) {
+                return Some(params.clone());
+            }
+            current = *self.lookups.class_parent.get(&current)?;
+        }
+        None
+    }
+
+    fn align_decls(&mut self, decls: &mut [HirDecl]) {
+        for decl in decls {
+            self.align_decl(decl);
+        }
+    }
+
+    fn align_decl(&mut self, decl: &mut HirDecl) {
+        match decl {
+            HirDecl::Function(function) => {
+                let ret = function.ret;
+                self.align_block(&mut function.body, ret, false);
+            }
+            HirDecl::Class(class) => {
+                for method in &mut class.methods {
+                    let ret = method.ret;
+                    self.align_block(&mut method.body, ret, false);
+                }
+            }
+            HirDecl::Global {
+                ty,
+                init: Some(init),
+                ..
+            } => {
+                let ty = *ty;
+                self.align_expr(init, Some(ty));
+            }
+            HirDecl::Namespace { members, .. } => self.align_decls(members),
+            _ => {}
+        }
+    }
+
+    fn align_block(&mut self, stmts: &mut [HirStmt], ret: TypeId, void_body: bool) {
+        for stmt in stmts {
+            self.align_stmt(stmt, ret, void_body);
+        }
+    }
+
+    fn align_stmt(&mut self, stmt: &mut HirStmt, ret: TypeId, void_body: bool) {
+        let mut replacement: Option<HirStmt> = None;
+        match stmt {
+            HirStmt::Block(stmts) => self.align_block(stmts, ret, void_body),
+            HirStmt::Let {
+                ty,
+                init: Some(init),
+                ..
+            } => {
+                let ty = *ty;
+                self.align_expr(init, Some(ty));
+            }
+            HirStmt::Expr { expr } => self.align_expr(expr, None),
+            HirStmt::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.align_expr(cond, None);
+                self.align_stmt(then, ret, void_body);
+                if let Some(otherwise) = otherwise {
+                    self.align_stmt(otherwise, ret, void_body);
+                }
+            }
+            HirStmt::While { cond, body } => {
+                self.align_expr(cond, None);
+                self.align_stmt(body, ret, void_body);
+            }
+            HirStmt::DoWhile { body, cond } => {
+                self.align_stmt(body, ret, void_body);
+                self.align_expr(cond, None);
+            }
+            HirStmt::ForOf { iter, body, .. }
+            | HirStmt::ForAwaitOf { iter, body, .. }
+            | HirStmt::ForIn { iter, body, .. } => {
+                self.align_expr(iter, None);
+                self.align_stmt(body, ret, void_body);
+            }
+            HirStmt::Switch { disc, cases } => {
+                self.align_expr(disc, None);
+                for case in cases {
+                    if let Some(test) = &mut case.test {
+                        self.align_expr(test, None);
+                    }
+                    self.align_block(&mut case.body, ret, void_body);
+                }
+            }
+            HirStmt::Return { value: Some(value) } if void_body => {
+                let span = value.span();
+                let mut taken = std::mem::replace(value, HirExpr::Unit(span));
+                self.align_expr(&mut taken, None);
+                replacement = Some(HirStmt::Block(vec![
+                    HirStmt::Expr { expr: taken },
+                    HirStmt::Return { value: None },
+                ]));
+            }
+            HirStmt::Return { value: Some(value) } => {
+                if matches!(self.types.resolve(ret), Some(Type::Error)) {
+                    self.align_expr(value, None);
+                } else {
+                    coerce_array_literal_to_declared(value, ret, self.types);
+                    self.align_expr(value, Some(ret));
+                }
+            }
+            HirStmt::Throw { expr } => self.align_expr(expr, None),
+            HirStmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                self.align_stmt(body, ret, void_body);
+                if let Some(catch) = catch {
+                    self.align_stmt(&mut catch.body, ret, void_body);
+                }
+                if let Some(finally) = finally {
+                    self.align_stmt(finally, ret, void_body);
+                }
+            }
+            HirStmt::Decl(decl) => self.align_decl(decl),
+            _ => {}
+        }
+        if let Some(replacement) = replacement {
+            *stmt = replacement;
+        }
+    }
+
+    fn align_expr(&mut self, expr: &mut HirExpr, expected: Option<TypeId>) {
+        if matches!(expr, HirExpr::Closure { .. }) {
+            self.align_closure(expr, expected);
+            return;
+        }
+        if let Some(expected) = expected {
+            let actual = self.expr_fn_sig(expr);
+            if actual.is_some() {
+                let declared = self.fn_sig(expected);
+                self.check_signature(expr.span(), actual, declared);
+            }
+        }
+        match expr {
+            HirExpr::Call { callee, args, .. } => {
+                let params = self.callee_params(callee);
+                for (index, arg) in args.iter_mut().enumerate() {
+                    let arg_expected = params
+                        .as_ref()
+                        .and_then(|params| params.get(index).copied());
+                    self.align_expr(arg, arg_expected);
+                }
+                if let HirCallee::Indirect(inner) = callee {
+                    self.align_expr(inner, None);
+                }
+            }
+            HirExpr::New {
+                callee, args, ty, ..
+            } => {
+                let ctor = self.lookups.ctor_params.get(ty).cloned();
+                for (index, arg) in args.iter_mut().enumerate() {
+                    let arg_expected = ctor.as_ref().and_then(|params| params.get(index).copied());
+                    self.align_expr(arg, arg_expected);
+                }
+                self.align_expr(callee, None);
+            }
+            HirExpr::ArrayLiteral { elements, ty, .. } => {
+                let direct_array = expected.filter(|expected| {
+                    matches!(self.types.resolve(*expected), Some(Type::Array { .. }))
+                });
+                if let Some(direct_array) = direct_array {
+                    *ty = direct_array;
+                }
+                let peeled = expected.and_then(|expected| peel_optional(self.types, expected));
+                let element = match peeled.and_then(|peeled| match self.types.resolve(peeled) {
+                    Some(Type::Array { element }) => Some(*element),
+                    _ => None,
+                }) {
+                    Some(element) => Some(element),
+                    None => match self.types.resolve(*ty) {
+                        Some(Type::Array { element }) => Some(*element),
+                        _ => None,
+                    },
+                };
+                let element = element.filter(|element| {
+                    !matches!(self.types.resolve(*element), None | Some(Type::Error))
+                });
+                let tuple_elements = peeled.and_then(|peeled| match self.types.resolve(peeled) {
+                    Some(Type::Tuple { elements }) => Some(elements.clone()),
+                    _ => None,
+                });
+                if let Some(tuple_elements) = tuple_elements {
+                    for (index, item) in elements.iter_mut().enumerate() {
+                        self.align_expr(item, tuple_elements.get(index).copied());
+                    }
+                } else {
+                    for item in elements.iter_mut() {
+                        self.align_expr(item, element);
+                    }
+                }
+            }
+            HirExpr::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+                ty,
+                ..
+            } => {
+                self.align_expr(cond, None);
+                let branch = expected.or(Some(*ty));
+                self.align_expr(then_branch, branch);
+                self.align_expr(else_branch, branch);
+            }
+            HirExpr::Sequence { exprs, ty, .. } => {
+                let last = exprs.len().saturating_sub(1);
+                let branch = expected.or(Some(*ty));
+                for (index, item) in exprs.iter_mut().enumerate() {
+                    if index == last {
+                        self.align_expr(item, branch);
+                    } else {
+                        self.align_expr(item, None);
+                    }
+                }
+            }
+            HirExpr::Assignment { target, value, .. } => {
+                self.align_expr(target, None);
+                let target_ty = static_expr_ty(target);
+                self.align_expr(value, target_ty);
+            }
+            HirExpr::Binary {
+                op: HirBinaryOp::Coalesce,
+                lhs,
+                rhs,
+                ..
+            } => {
+                self.align_expr(lhs, expected);
+                self.align_expr(rhs, expected);
+            }
+            HirExpr::Binary { lhs, rhs, .. } => {
+                self.align_expr(lhs, None);
+                self.align_expr(rhs, None);
+            }
+            HirExpr::CompoundUpdate { target, rhs, .. } => {
+                self.align_expr(target, None);
+                self.align_expr(rhs, None);
+            }
+            HirExpr::TypeAssertion { expr, target, .. } => {
+                let asserted = matches!(
+                    self.types.resolve(*target),
+                    Some(Type::Array { .. } | Type::Tuple { .. })
+                )
+                .then_some(*target);
+                self.align_expr(expr, asserted);
+            }
+            HirExpr::Unary { expr, .. }
+            | HirExpr::Await { expr, .. }
+            | HirExpr::OptionalChain { base: expr, .. } => self.align_expr(expr, None),
+            HirExpr::Field { owner, .. } => self.align_expr(owner, None),
+            HirExpr::Index { owner, index, .. } => {
+                self.align_expr(owner, None);
+                self.align_expr(index, None);
+            }
+            HirExpr::StructLiteral { fields, .. } => {
+                for (_, value) in fields {
+                    self.align_expr(value, None);
+                }
+            }
+            HirExpr::ObjectLiteral { fields, .. } => {
+                for field in fields {
+                    match field {
+                        ts_aot_ir_hir::ObjectLiteralField::Property { value, .. }
+                        | ts_aot_ir_hir::ObjectLiteralField::Spread(value) => {
+                            self.align_expr(value, None);
+                        }
+                    }
+                }
+            }
+            HirExpr::Template {
+                tag, expressions, ..
+            } => {
+                if let Some(tag) = tag {
+                    self.align_expr(tag, None);
+                }
+                for item in expressions {
+                    self.align_expr(item, None);
+                }
+            }
+            HirExpr::Yield {
+                expr: Some(item), ..
+            } => self.align_expr(item, None),
+            HirExpr::Import { source, .. } => self.align_expr(source, None),
+            HirExpr::DefaultConstruct { .. }
+            | HirExpr::Unit(_)
+            | HirExpr::Bool(_, _)
+            | HirExpr::Int(_, _)
+            | HirExpr::Float(_, _)
+            | HirExpr::String(_, _)
+            | HirExpr::Null(_)
+            | HirExpr::Undefined(_)
+            | HirExpr::Local { .. }
+            | HirExpr::Global { .. }
+            | HirExpr::Yield { expr: None, .. }
+            | HirExpr::RegExp { .. }
+            | HirExpr::BigInt { .. }
+            | HirExpr::Closure { .. } => {}
+        }
+    }
+
+    fn align_closure(&mut self, expr: &mut HirExpr, expected: Option<TypeId>) {
+        let declared = expected.and_then(|expected| self.fn_sig(expected));
+        let HirExpr::Closure { ty, body, span, .. } = expr else {
+            return;
+        };
+        let span = *span;
+        let own = self.fn_sig(*ty);
+        let mut ret = own.as_ref().map_or(TypeId::from_raw(0), |sig| sig.ret);
+        if let (Some(declared), Some(actual)) = (declared, own)
+            && actual.params == declared.params
+            && actual.optional == declared.optional
+            && actual.ret != declared.ret
+            && !type_mentions_generic(self.types, declared.ret)
+        {
+            let throw_only = matches!(self.types.resolve(actual.ret), Some(Type::Void))
+                && !matches!(self.types.resolve(declared.ret), None | Some(Type::Error))
+                && never_completes_normally(body);
+            if self.ret_alignable(actual.ret, declared.ret)
+                || self.opaque_ret_alignable(body, actual.ret, declared.ret)
+                || throw_only
+            {
+                if self.void_completion_to_undefined(actual.ret, declared.ret) {
+                    void_completions_to_undefined(body, span);
+                    if !body.last().is_some_and(HirStmt::is_terminal) {
+                        body.push(HirStmt::Return {
+                            value: Some(HirExpr::Undefined(span)),
+                        });
+                    }
+                }
+                *ty = expected.expect("a declared signature implies an expected type");
+                ret = declared.ret;
+            } else {
+                self.refuse(span, FN_VALUE_UNALIGNED_CLOSURE_MESSAGE);
+            }
+        }
+        let void_body = matches!(self.types.resolve(ret), Some(Type::Void));
+        self.align_block(body, ret, void_body);
+    }
+}
+
+pub(crate) fn align_contextual_fn_values(senv: &mut SkeletonEnv<'_>) {
+    let lookups = collect_fn_value_lookups(senv.program);
+    let program = &mut *senv.program;
+    let types = &mut *senv.types;
+    let diagnostics = &mut *senv.diagnostics;
+    let mut aligner = FnValueAligner {
+        lookups: &lookups,
+        types,
+        diagnostics,
+    };
+    for (class_ty, entries) in &mut program.class_field_inits {
+        for (name, init) in entries {
+            if let Some(field_ty) = lookups.field_ty.get(&(*class_ty, name.clone())).copied() {
+                aligner.align_expr(init, Some(field_ty));
+            }
+        }
+    }
+    aligner.align_decls(&mut program.declarations);
 }

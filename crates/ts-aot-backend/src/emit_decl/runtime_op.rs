@@ -67,6 +67,21 @@ pub(super) fn runtime_op_ident(op: RuntimeOp) -> Result<Ident, BackendError> {
         RuntimeOp::MathMax => format_ident!("__ts_aot_math_max"),
         RuntimeOp::MathMin => format_ident!("__ts_aot_math_min"),
         RuntimeOp::MathRandom => format_ident!("__ts_aot_math_random"),
+        RuntimeOp::MathCbrt => format_ident!("__ts_aot_math_cbrt"),
+        RuntimeOp::MathExpm1 => format_ident!("__ts_aot_math_expm1"),
+        RuntimeOp::MathLog1p => format_ident!("__ts_aot_math_log1p"),
+        RuntimeOp::MathLog2 => format_ident!("__ts_aot_math_log2"),
+        RuntimeOp::MathLog10 => format_ident!("__ts_aot_math_log10"),
+        RuntimeOp::MathFround => format_ident!("__ts_aot_math_fround"),
+        RuntimeOp::MathImul => format_ident!("__ts_aot_math_imul"),
+        RuntimeOp::MathClz32 => format_ident!("__ts_aot_math_clz32"),
+        RuntimeOp::MathHypot => format_ident!("__ts_aot_math_hypot"),
+        RuntimeOp::MathSinh => format_ident!("__ts_aot_math_sinh"),
+        RuntimeOp::MathCosh => format_ident!("__ts_aot_math_cosh"),
+        RuntimeOp::MathTanh => format_ident!("__ts_aot_math_tanh"),
+        RuntimeOp::MathAsinh => format_ident!("__ts_aot_math_asinh"),
+        RuntimeOp::MathAcosh => format_ident!("__ts_aot_math_acosh"),
+        RuntimeOp::MathAtanh => format_ident!("__ts_aot_math_atanh"),
         RuntimeOp::TypeOf => {
             return Err(BackendError::Internal(
                 "RuntimeOp::TypeOf must be emitted by emit_typeof, not by runtime_op_ident"

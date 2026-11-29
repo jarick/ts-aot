@@ -447,6 +447,71 @@ fn async_bare_return_with_non_optional_payload_is_rejected() {
 }
 
 #[test]
+fn async_empty_body_resolves_the_optional_promise_payload() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let i64_ty = types.intern(&Type::I64);
+    let optional_ty = types.intern(&Type::Optional {
+        inner: i64_ty,
+        nullish: NullishKinds::UNDEFINED_ONLY,
+    });
+    let promise_ty = types.intern(&Type::Promise {
+        ok: optional_ty,
+        err: None,
+    });
+    let mut f = empty_func("absent");
+    f.ret = promise_ty;
+    f.effects.is_async = true;
+    f.body = MirBody {
+        locals: Vec::new(),
+        block: MirBlock::new(),
+    };
+    let emitted = emit_function(&f, &types)
+        .expect("function should emit")
+        .to_string();
+    let compacted = compact(&emitted);
+    assert!(
+        compacted.contains(
+            "__ts_aot_promise_resolve_value::<Option<i64>>(::core::option::Option::None)"
+        ),
+        "an async body that completes must resolve the declared `number | undefined` payload with \
+         `None`, got:\n{emitted}"
+    );
+    assert!(
+        !compacted.contains("unreachable"),
+        "an async body that completes must not emit an unreachable terminator, got:\n{emitted}"
+    );
+}
+
+#[test]
+fn async_empty_body_with_a_null_only_payload_is_rejected() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let i64_ty = types.intern(&Type::I64);
+    let optional_ty = types.intern(&Type::Optional {
+        inner: i64_ty,
+        nullish: NullishKinds::NULL_ONLY,
+    });
+    let promise_ty = types.intern(&Type::Promise {
+        ok: optional_ty,
+        err: None,
+    });
+    let mut f = empty_func("absent");
+    f.ret = promise_ty;
+    f.effects.is_async = true;
+    f.body = MirBody {
+        locals: Vec::new(),
+        block: MirBlock::new(),
+    };
+    let err = emit_function(&f, &types).expect_err(
+        "an async body that completes cannot resolve an absent path of a `number | null` payload",
+    );
+    assert!(
+        err.to_string()
+            .contains("promise payload allows only `null`"),
+        "the rejection must name the async promise payload, got: {err}"
+    );
+}
+
+#[test]
 fn async_return_of_optional_promise_value_is_not_wrapped() {
     let mut types = ts_aot_core::TypeTable::new();
     let i64_ty = types.intern(&Type::I64);
@@ -527,6 +592,8 @@ fn async_return_of_optional_promise_value_is_not_wrapped() {
     assert!(
         !try_c.contains("Some(Some(p))") && !try_c.contains("__ts_aot_promise_resolve_value"),
         "the same passthrough must hold for a return inside a `try` (the return slot itself wraps \
-         the value in `Some`, but the promise value must not be wrapped again), got:\n{try_s}"
+         the value in `Some`, but the promise value must not be wrapped again, and the try body \
+         always returns a provably non-throwing value, so the unreachable empty `catch` leaves no \
+         absent fallthrough behind), got:\n{try_s}"
     );
 }

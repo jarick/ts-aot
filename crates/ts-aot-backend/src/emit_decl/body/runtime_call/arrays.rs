@@ -7,14 +7,18 @@ use super::super::coerce::{
     emit_owned_value, numeric_coerce, numeric_coerce_tokens, optional_coerce,
 };
 use super::super::expr::emit_expr;
-use super::super::globals::is_owned_global;
+use super::super::globals::{emit_global_access, is_owned_global};
 use super::super::helpers::value_ty;
 use super::super::place::{place_paths_overlap, place_root_and_path};
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use ts_aot_core::{Atom, Type, TypeId};
-use ts_aot_ir_mir::{MirDecl, MirExpr, MirProgram, RuntimeOp};
+use std::collections::HashSet;
+use ts_aot_core::{Atom, FunctionId, Type, TypeId};
+use ts_aot_ir_mir::{
+    MirBlock, MirDecl, MirExpr, MirFunctionDecl, MirPlace, MirPlaceBase, MirProgram, MirStmt,
+    RuntimeOp,
+};
 
 fn element_type_has_rust_default(ty: TypeId, emit_env: &EmitEnv, ctx: &EmitCtx) -> bool {
     match emit_env.types.resolve(ty) {
@@ -70,6 +74,232 @@ fn emit_destructured_optional_read(
     quote!(__ts_aot_array_get::<#element_ty>(#arr, #index))
 }
 
+#[derive(Default)]
+struct GlobalBindingWrites {
+    rebinds: bool,
+    calls: Vec<FunctionId>,
+    opaque: bool,
+}
+
+fn scan_binding_writes_block(block: &MirBlock, name: &Atom, out: &mut GlobalBindingWrites) {
+    for stmt in &block.stmts {
+        scan_binding_writes_stmt(stmt, name, out);
+    }
+}
+
+fn scan_binding_writes_stmt(stmt: &MirStmt, name: &Atom, out: &mut GlobalBindingWrites) {
+    match stmt {
+        MirStmt::Let {
+            init: Some(init), ..
+        }
+        | MirStmt::LetInfer { init, .. }
+        | MirStmt::Expr(init) => scan_binding_writes_expr(init, out),
+        MirStmt::Return(Some(value)) => scan_binding_writes_expr(value, out),
+        MirStmt::Assign { target, value } => {
+            scan_binding_writes_place(target, name, out);
+            scan_binding_writes_expr(value, out);
+        }
+        MirStmt::ReturnResultErr { error, .. } | MirStmt::Throw { error, .. } => {
+            scan_binding_writes_expr(error, out);
+        }
+        MirStmt::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            scan_binding_writes_expr(cond, out);
+            scan_binding_writes_block(then_block, name, out);
+            if let Some(else_block) = else_block {
+                scan_binding_writes_block(else_block, name, out);
+            }
+        }
+        MirStmt::While { cond, body } | MirStmt::DoWhile { body, cond } => {
+            scan_binding_writes_expr(cond, out);
+            scan_binding_writes_block(body, name, out);
+        }
+        MirStmt::ForOf { iterable, body, .. } | MirStmt::ForAwaitOf { iterable, body, .. } => {
+            scan_binding_writes_expr(iterable, out);
+            scan_binding_writes_block(body, name, out);
+        }
+        MirStmt::ForIn { object, body, .. } => {
+            scan_binding_writes_expr(object, out);
+            scan_binding_writes_block(body, name, out);
+        }
+        MirStmt::Runtime { args, .. } => {
+            for arg in args {
+                scan_binding_writes_expr(arg, out);
+            }
+        }
+        MirStmt::Switch {
+            disc,
+            cases,
+            default,
+        } => {
+            scan_binding_writes_expr(disc, out);
+            for case in cases {
+                scan_binding_writes_block(&case.body, name, out);
+            }
+            if let Some(default) = default {
+                scan_binding_writes_block(default, name, out);
+            }
+        }
+        MirStmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            scan_binding_writes_block(body, name, out);
+            if let Some(catch) = catch {
+                scan_binding_writes_block(catch, name, out);
+            }
+            if let Some(finally) = finally {
+                scan_binding_writes_block(finally, name, out);
+            }
+        }
+        MirStmt::Let { init: None, .. }
+        | MirStmt::Return(None)
+        | MirStmt::Break
+        | MirStmt::Continue => {}
+    }
+}
+
+fn scan_binding_writes_place(place: &MirPlace, name: &Atom, out: &mut GlobalBindingWrites) {
+    match place {
+        MirPlace::Local { .. } => {}
+        MirPlace::Global(global) => {
+            if global == name {
+                out.rebinds = true;
+            }
+        }
+        MirPlace::Field { base, .. } => scan_binding_writes_place_base(base, name, out),
+        MirPlace::Index { base, index, .. } => {
+            scan_binding_writes_expr(base, out);
+            scan_binding_writes_expr(index, out);
+        }
+    }
+}
+
+fn scan_binding_writes_place_base(base: &MirPlaceBase, name: &Atom, out: &mut GlobalBindingWrites) {
+    match base {
+        MirPlaceBase::Local(_) => {}
+        MirPlaceBase::Global(global) => {
+            if global == name {
+                out.rebinds = true;
+            }
+        }
+        MirPlaceBase::Field { base, .. } => scan_binding_writes_place_base(base, name, out),
+        MirPlaceBase::Index { base, index, .. } => {
+            scan_binding_writes_expr(base, out);
+            scan_binding_writes_expr(index, out);
+        }
+        MirPlaceBase::Chain { base, .. } => scan_binding_writes_expr(base, out),
+    }
+}
+
+fn scan_binding_writes_expr(expr: &MirExpr, out: &mut GlobalBindingWrites) {
+    match expr {
+        MirExpr::Call { callee, args, .. } => {
+            out.calls.push(*callee);
+            for arg in args {
+                scan_binding_writes_expr(arg, out);
+            }
+        }
+        MirExpr::IndirectCall { callee, args, .. } => {
+            out.opaque = true;
+            scan_binding_writes_expr(callee, out);
+            for arg in args {
+                scan_binding_writes_expr(arg, out);
+            }
+        }
+        MirExpr::Closure { .. } => out.opaque = true,
+        MirExpr::Field { base, .. }
+        | MirExpr::OptionalChain { base, .. }
+        | MirExpr::ResultOk { value: base, .. }
+        | MirExpr::ResultErr { error: base, .. }
+        | MirExpr::Unary { expr: base, .. }
+        | MirExpr::Await { expr: base, .. }
+        | MirExpr::TypeOf { expr: base, .. }
+        | MirExpr::Cast { expr: base, .. }
+        | MirExpr::Import { source: base, .. } => scan_binding_writes_expr(base, out),
+        MirExpr::Index {
+            base, index: key, ..
+        }
+        | MirExpr::Binary {
+            left: base,
+            right: key,
+            ..
+        } => {
+            scan_binding_writes_expr(base, out);
+            scan_binding_writes_expr(key, out);
+        }
+        MirExpr::IsSome { expr, .. } | MirExpr::UnwrapOptional { expr, .. } => {
+            scan_binding_writes_expr(expr, out);
+        }
+        MirExpr::Yield {
+            expr: Some(value), ..
+        }
+        | MirExpr::Propagate { expr: value, .. } => scan_binding_writes_expr(value, out),
+        MirExpr::StructLiteral { fields, .. } => {
+            for (_, value) in fields {
+                scan_binding_writes_expr(value, out);
+            }
+        }
+        MirExpr::Unit
+        | MirExpr::Bool(_)
+        | MirExpr::Int { .. }
+        | MirExpr::Float { .. }
+        | MirExpr::String { .. }
+        | MirExpr::Null { .. }
+        | MirExpr::Local(_)
+        | MirExpr::Global(_)
+        | MirExpr::TemplateStringsArray { .. }
+        | MirExpr::RegExp { .. }
+        | MirExpr::BigInt { .. }
+        | MirExpr::Yield { expr: None, .. } => {}
+    }
+}
+
+fn function_decl_by_id(program: &MirProgram, id: FunctionId) -> Option<&MirFunctionDecl> {
+    for decl in &program.declarations {
+        match decl {
+            MirDecl::Function(function) if function.id == id => return Some(function),
+            MirDecl::Struct(struct_decl) => {
+                if let Some(method) = struct_decl.methods.iter().find(|method| method.id == id) {
+                    return Some(method);
+                }
+            }
+            MirDecl::Function(_) | MirDecl::Global(_) => {}
+        }
+    }
+    None
+}
+
+fn index_may_rebind_global(index: &MirExpr, name: &Atom, program: &MirProgram) -> bool {
+    let mut root = GlobalBindingWrites::default();
+    scan_binding_writes_expr(index, &mut root);
+    if root.opaque {
+        return true;
+    }
+    let mut pending = root.calls;
+    let mut seen: HashSet<FunctionId> = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Some(function) = function_decl_by_id(program, id) else {
+            return true;
+        };
+        let mut scan = GlobalBindingWrites::default();
+        scan_binding_writes_block(&function.body.block, name, &mut scan);
+        if scan.opaque || scan.rebinds {
+            return true;
+        }
+        pending.extend(scan.calls);
+    }
+    false
+}
+
 fn emit_destructured_read(
     args: &[MirExpr],
     ctx: &EmitCtx,
@@ -82,12 +312,28 @@ fn emit_destructured_read(
     let index = quote!(__ts_index);
     Ok(match &args[0] {
         MirExpr::Global(name) if is_owned_global(name, ctx, emit_env) => {
-            let arr = emit_array_slice_arg(&args[0], ctx, emit_env, body_ctx)?;
-            let read = read(&arr, &index);
-            quote!({
-                let __ts_index = #idx as i64;
-                #read
-            })
+            let capture = body_ctx.shared_read_for_name(name).is_some()
+                || index_may_rebind_global(&args[1], name, emit_env.program);
+            let arr = emit_global_access(name, ctx, emit_env, body_ctx, capture);
+            let receiver = if capture {
+                quote!(&__ts_array)
+            } else {
+                quote!(__ts_array)
+            };
+            let read = read(&receiver, &index);
+            if capture {
+                quote!({
+                    let __ts_array = #arr;
+                    let __ts_index = #idx as i64;
+                    #read
+                })
+            } else {
+                quote!({
+                    let __ts_index = #idx as i64;
+                    let __ts_array = #arr;
+                    #read
+                })
+            }
         }
         MirExpr::Local(id) if body_ctx.shared_access_for_local(*id).is_none() => {
             let place = body_ctx.local_ref(*id);

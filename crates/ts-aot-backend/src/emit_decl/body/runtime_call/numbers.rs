@@ -20,7 +20,7 @@ pub(super) fn emit_numbers_runtime_call(
 ) -> Result<TokenStream, BackendError> {
     let EmitEnv { types, .. } = emit_env;
     match op {
-        RuntimeOp::MathMax | RuntimeOp::MathMin => {
+        RuntimeOp::MathMax | RuntimeOp::MathMin | RuntimeOp::MathHypot => {
             let name = runtime_op_ident(op)?;
             let args = emit_exprs(args, ctx, emit_env, body_ctx)?;
             Ok(quote!(#name(&[#(#args),*])))

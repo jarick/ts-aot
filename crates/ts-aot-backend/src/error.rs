@@ -16,6 +16,13 @@ pub enum BackendError {
         name: String,
         initializer: &'static str,
     },
+    UnrepresentableJsNumberResult {
+        operator: &'static str,
+    },
+    UnrepresentableAbsentValue {
+        code: &'static str,
+        message: &'static str,
+    },
 }
 
 impl BackendError {
@@ -23,10 +30,12 @@ impl BackendError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::UndecidableNullishComparison { code, .. }
-            | Self::EscapingThisCapture { code, .. } => code,
+            | Self::EscapingThisCapture { code, .. }
+            | Self::UnrepresentableAbsentValue { code, .. } => code,
             Self::NotImplemented(_)
             | Self::Internal(_)
-            | Self::UnrepresentableStructGlobalDefault { .. } => "E0300",
+            | Self::UnrepresentableStructGlobalDefault { .. }
+            | Self::UnrepresentableJsNumberResult { .. } => "E0300",
         }
     }
 
@@ -38,7 +47,8 @@ impl BackendError {
             ),
             Self::Internal(msg) => format!("ts-aot-backend internal error: {msg}"),
             Self::UndecidableNullishComparison { message, .. } => message.clone(),
-            Self::EscapingThisCapture { message, .. } => (*message).to_string(),
+            Self::UnrepresentableAbsentValue { message, .. }
+            | Self::EscapingThisCapture { message, .. } => (*message).to_string(),
             Self::UnrepresentableStructGlobalDefault { name, initializer } => format!(
                 "the initializer of struct-typed global `{name}` is {initializer}, which cannot \
                  be represented as the lazy default of that struct; reading the global would \
@@ -47,6 +57,13 @@ impl BackendError {
                  declare the global as `<struct> | null`; a constant initializer is rejected in \
                  module mode as well, so it does not help to move it into the module body that \
                  runs through `__tla_main`"
+            ),
+            Self::UnrepresentableJsNumberResult { operator } => format!(
+                "the `{operator}` operator always produces a JavaScript number, which may be \
+                 fractional, NaN, or infinite, but this program never mentions the `number` type \
+                 and the surrounding type is an integer Rust type that cannot represent any of \
+                 those values; declare the value that receives the `{operator}` result as \
+                 `number`, or remove the integer-only `{operator}`"
             ),
         }
     }
@@ -57,7 +74,9 @@ impl fmt::Display for BackendError {
         match self {
             Self::UndecidableNullishComparison { .. }
             | Self::EscapingThisCapture { .. }
-            | Self::UnrepresentableStructGlobalDefault { .. } => {
+            | Self::UnrepresentableStructGlobalDefault { .. }
+            | Self::UnrepresentableJsNumberResult { .. }
+            | Self::UnrepresentableAbsentValue { .. } => {
                 write!(f, "{}: {}", self.code(), self.message())
             }
             _ => write!(f, "{}", self.message()),

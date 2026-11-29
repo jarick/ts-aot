@@ -871,7 +871,9 @@ impl ParamScanner<'_, '_> {
             }
             Statement::WhileStatement(w) => {
                 self.scan_expr(&w.test);
-                self.scan_stmt(&w.body);
+                if !is_statically_false(&w.test) {
+                    self.scan_stmt(&w.body);
+                }
             }
             Statement::DoWhileStatement(d) => {
                 self.scan_stmt(&d.body);
@@ -886,10 +888,13 @@ impl ParamScanner<'_, '_> {
                 if let Some(test) = &f.test {
                     self.scan_expr(test);
                 }
-                if let Some(update) = &f.update {
-                    self.scan_expr(update);
+                let runs = !f.test.as_ref().is_some_and(is_statically_false);
+                if runs {
+                    if let Some(update) = &f.update {
+                        self.scan_expr(update);
+                    }
+                    self.scan_stmt(&f.body);
                 }
-                self.scan_stmt(&f.body);
                 self.local_bindings = prior;
                 self.shadowed = prior_shadowed;
             }

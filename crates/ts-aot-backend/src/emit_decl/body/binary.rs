@@ -1,7 +1,7 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use super::super::types::emit_type_id_with_ctx;
 use super::coerce::{
-    bitwise_operand_ty, common_numeric_target, existing_f64_id, is_js_bitwise_expr,
+    bitwise_operand_ty, common_numeric_target, division_value_ty, is_js_bitwise_expr,
     numeric_coerce_exact, numeric_expr_ty,
 };
 use super::equality::emit_nullish_literal_equality;
@@ -247,9 +247,8 @@ pub(super) fn emit_binary_expr(
         let right_base = numeric_expr_ty(right, ctx, emit_env, body_ctx);
         let left_ty = bitwise_operand_ty(left, right_base, emit_env).or(left_base);
         let right_ty = bitwise_operand_ty(right, left_base, emit_env).or(right_base);
-        if matches!(op, BinaryOp::Div) && (is_js_bitwise_expr(left) || is_js_bitwise_expr(right)) {
-            existing_f64_id(emit_env.types)
-                .or_else(|| common_numeric_target(left_ty, right_ty, emit_env))
+        if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+            division_value_ty(left, right, left_ty, right_ty, emit_env)
         } else {
             common_numeric_target(left_ty, right_ty, emit_env)
         }
@@ -259,6 +258,17 @@ pub(super) fn emit_binary_expr(
     let mut left_tokens = emit_expr(left, ctx, emit_env, body_ctx)?;
     let mut right_tokens = emit_expr(right, ctx, emit_env, body_ctx)?;
     if let Some(t) = target {
+        if matches!(op, BinaryOp::Div | BinaryOp::Mod)
+            && emit_env.types.resolve(t).is_some_and(is_integer_type)
+        {
+            return Err(BackendError::UnrepresentableJsNumberResult {
+                operator: if matches!(op, BinaryOp::Div) {
+                    "/"
+                } else {
+                    "%"
+                },
+            });
+        }
         left_tokens = numeric_coerce_exact(left, left_tokens, t, ctx, emit_env, body_ctx);
         right_tokens = numeric_coerce_exact(right, right_tokens, t, ctx, emit_env, body_ctx);
     }

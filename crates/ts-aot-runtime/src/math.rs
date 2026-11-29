@@ -1,3 +1,5 @@
+use num_traits::ToPrimitive;
+
 #[must_use]
 pub fn __ts_aot_math_abs(x: f64) -> f64 {
     x.abs()
@@ -50,6 +52,11 @@ pub fn __ts_aot_math_sqrt(x: f64) -> f64 {
 }
 
 #[must_use]
+pub fn __ts_aot_math_cbrt(x: f64) -> f64 {
+    f64::cbrt(x)
+}
+
+#[must_use]
 pub fn __ts_aot_math_pow(base: f64, exponent: f64) -> f64 {
     if exponent == 0.0 {
         return 1.0;
@@ -66,8 +73,28 @@ pub fn __ts_aot_math_log(x: f64) -> f64 {
 }
 
 #[must_use]
+pub fn __ts_aot_math_log1p(x: f64) -> f64 {
+    f64::ln_1p(x)
+}
+
+#[must_use]
+pub fn __ts_aot_math_log2(x: f64) -> f64 {
+    f64::log2(x)
+}
+
+#[must_use]
+pub fn __ts_aot_math_log10(x: f64) -> f64 {
+    f64::log10(x)
+}
+
+#[must_use]
 pub fn __ts_aot_math_exp(x: f64) -> f64 {
     x.exp()
+}
+
+#[must_use]
+pub fn __ts_aot_math_expm1(x: f64) -> f64 {
+    f64::exp_m1(x)
 }
 
 #[must_use]
@@ -103,6 +130,66 @@ pub fn __ts_aot_math_atan(x: f64) -> f64 {
 #[must_use]
 pub fn __ts_aot_math_atan2(y: f64, x: f64) -> f64 {
     f64::atan2(y, x)
+}
+
+#[must_use]
+pub fn __ts_aot_math_sinh(x: f64) -> f64 {
+    x.sinh()
+}
+
+#[must_use]
+pub fn __ts_aot_math_cosh(x: f64) -> f64 {
+    x.cosh()
+}
+
+#[must_use]
+pub fn __ts_aot_math_tanh(x: f64) -> f64 {
+    x.tanh()
+}
+
+#[must_use]
+pub fn __ts_aot_math_asinh(x: f64) -> f64 {
+    x.asinh()
+}
+
+#[must_use]
+pub fn __ts_aot_math_acosh(x: f64) -> f64 {
+    x.acosh()
+}
+
+#[must_use]
+pub fn __ts_aot_math_atanh(x: f64) -> f64 {
+    x.atanh()
+}
+
+#[must_use]
+pub fn __ts_aot_math_fround(x: f64) -> f64 {
+    f64::from(x.to_f32().unwrap_or(f32::NAN))
+}
+
+#[must_use]
+pub fn __ts_aot_math_imul(a: f64, b: f64) -> f64 {
+    f64::from(js_to_int32(a).wrapping_mul(js_to_int32(b)))
+}
+
+#[must_use]
+pub fn __ts_aot_math_clz32(x: f64) -> f64 {
+    f64::from(js_to_uint32(x).leading_zeros())
+}
+
+#[must_use]
+pub fn __ts_aot_math_hypot(args: &[f64]) -> f64 {
+    if args.iter().any(|x| x.is_infinite()) {
+        return f64::INFINITY;
+    }
+    let mut result = 0.0_f64;
+    for &x in args {
+        if x.is_nan() {
+            return f64::NAN;
+        }
+        result = result.hypot(x);
+    }
+    result
 }
 
 #[must_use]
@@ -161,4 +248,24 @@ pub fn __ts_aot_math_random() -> f64 {
 fn is_f64_zero(x: f64) -> bool {
     let bits = x.to_bits();
     bits == 0 || bits == 0x8000_0000_0000_0000
+}
+
+fn js_to_int32(x: f64) -> i32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let wrapped = x.trunc().rem_euclid(4_294_967_296.0);
+    let signed = if wrapped >= 2_147_483_648.0 {
+        wrapped - 4_294_967_296.0
+    } else {
+        wrapped
+    };
+    signed.to_i32().unwrap_or(0)
+}
+
+fn js_to_uint32(x: f64) -> u32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    x.trunc().rem_euclid(4_294_967_296.0).to_u32().unwrap_or(0)
 }

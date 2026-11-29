@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use ts_aot_driver::{CompileOptions, Driver, DriverOutput, EmitStage};
-use ts_aot_test_support::run_generated_crate;
+use ts_aot_test_support::{check_generated_crate, run_generated_crate};
 
 fn compile(source: &str) -> DriverOutput {
     Driver::new().compile_source(
@@ -134,6 +134,28 @@ export function got(): number {{ return f(); }}
     )
 }
 
+fn observed_catch_fixture(body: &str) -> String {
+    format!(
+        r"
+function f(): number {{
+  const items: number[] = [1, 2];
+  const other: number[] = [9, 9];
+  let alias: number[] = other;
+  class C {{ read(): number {{ return items[0]; }} }}
+  const c = new C();
+  try {{
+{body}
+  }} catch {{
+    alias[0] = 9;
+    other[0] = 5;
+  }}
+  return c.read() * 10 + other[0];
+}}
+export function got(): number {{ return f(); }}
+"
+    )
+}
+
 const N2_STATIC_IF: &str = r"    if (true) { throw 1; }
     alias = items;
     throw 2;";
@@ -177,8 +199,8 @@ fn a_nested_catch_consumes_its_body_throw_before_the_outer_catch() {
 fn a_nested_finally_that_completes_normally_rebinds_before_the_outer_catch() {
     check(
         "abrupt_nested_finally",
-        &capture_fixture(N4_NESTED_FINALLY),
-        &[("got", 1.0)],
+        &observed_catch_fixture(N4_NESTED_FINALLY),
+        &[("got", 15.0)],
     );
 }
 
@@ -439,10 +461,8 @@ fn a_nested_do_while_forever_is_provably_abrupt() {
         "a do-while whose condition is a literal true must not poison the catch entry; got {:?}",
         out.diagnostics
     );
-    assert!(
-        out.rust_source.is_some(),
-        "an accepted source must emit rust"
-    );
+    let rust = out.rust_source.expect("an accepted source must emit rust");
+    check_generated_crate("abrupt_do_while_forever", &rust);
 }
 
 const G3_NEGATIVE_ZERO_LOCAL: &str = r"
@@ -648,11 +668,13 @@ export function got(): number {
   class C { static k = -0; }
   return Object.is(C.k, -0) ? 1 : 0;
 }
+export function control(): number { return Object.is(0, -0) ? 0 : 1; }
 ";
 
 const D4_NEGATIVE_ZERO_CALL_SITE_MODULE: &str = r"
 class Top { static k = -0; }
 export function got(): number { return Object.is(Top.k, -0) ? 1 : 0; }
+export function control(): number { return Object.is(0, -0) ? 0 : 1; }
 ";
 
 #[test]
@@ -660,12 +682,12 @@ fn a_negative_zero_literal_at_a_call_site_stays_negative() {
     check(
         "negative_zero_call_site",
         D4_NEGATIVE_ZERO_CALL_SITE,
-        &[("got", 1.0)],
+        &[("got", 1.0), ("control", 1.0)],
     );
     check_with_module_init(
         "negative_zero_call_site_module",
         D4_NEGATIVE_ZERO_CALL_SITE_MODULE,
-        &[("got", 1.0)],
+        &[("got", 1.0), ("control", 1.0)],
     );
 }
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ts_aot_core::{Atom, DiagnosticBag, ModuleId, TypeId};
 
@@ -50,6 +50,7 @@ pub struct HirProgram {
     pub next_class_struct_id: u32,
     pub class_field_inits: HashMap<TypeId, Vec<(Atom, HirExpr)>>,
     pub class_fields: HashMap<TypeId, Vec<HirField>>,
+    pub hoisted_functions: HashSet<Atom>,
 }
 
 impl HirProgram {
@@ -66,6 +67,7 @@ impl HirProgram {
             next_class_struct_id: 0,
             class_field_inits: HashMap::new(),
             class_fields: HashMap::new(),
+            hoisted_functions: HashSet::new(),
         }
     }
 
@@ -84,6 +86,11 @@ impl HirProgram {
     #[must_use]
     pub fn find_function_by_qualified_name(&self, qualified: &Atom) -> Option<&HirFunction> {
         find_function_in_decls(&self.declarations, qualified, &[])
+    }
+
+    #[must_use]
+    pub fn declares_hoisted_function(&self, name: &Atom) -> bool {
+        self.hoisted_functions.contains(name) || self.find_function_by_name(name).is_some()
     }
 
     pub fn push_decl(&mut self, decl: HirDecl) {

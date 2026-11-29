@@ -253,6 +253,92 @@ fn a_capture_takes_the_type_of_the_binding_it_resolves() {
     const SOURCE: &str = "export function got0(): string { \
              let x: number = 100; \
              { \
+                 let x: string = \"bbb\"; \
+                 const f = (): string => { \
+                     class C { m(): string { return x; } } \
+                     return new C().m(); \
+                 }; \
+                 return f(); \
+             } \
+         }";
+    const ORDERED: &str = "export function got0(): string { \
+             let x: string = \"bbb\"; \
+             { \
+                 const f = (): string => { \
+                     class C { m(): string { return x; } } \
+                     return new C().m(); \
+                 }; \
+                 let x: string = \"bbb\"; \
+                 return f(); \
+             } \
+         }";
+    let rust = rust_of(SOURCE);
+    let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        !norm.contains("__capture_x:::std::rc::Rc<::core::cell::RefCell<()>>"),
+        "the capture must not combine a binding's id with another binding's placeholder type; \
+         got:\n{rust}"
+    );
+    let stdout = run_generated_crate(
+        "capture_binding_type",
+        &rust,
+        "
+use ts_aot_runtime::{Bump, Ctx, Host};
+
+struct NoHost;
+impl Host for NoHost {}
+
+fn main() {
+    let host = NoHost;
+    let bump = Bump::new();
+    let ctx = Ctx { arena: &bump, host: &host };
+    assert_eq!(
+        capture_binding_type::got0(&ctx),
+        ts_aot_runtime::JsString::from(\"bbb\")
+    );
+    println!(\"ok\");
+}
+",
+    );
+    assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
+
+    let rust = rust_of(ORDERED);
+    let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        norm.contains("__capture_x:::std::rc::Rc<::core::cell::RefCell<ts_aot_runtime::JsString"),
+        "the closure is declared before the inner `x: string`, so it resolves to the outer \
+         `x: string`; the capture field must take that binding's `JsString` type and not the \
+         placeholder of the later declaration; got:\n{rust}"
+    );
+    let stdout = run_generated_crate(
+        "capture_binding_ordering",
+        &rust,
+        "
+use ts_aot_runtime::{Bump, Ctx, Host};
+
+struct NoHost;
+impl Host for NoHost {}
+
+fn main() {
+    let host = NoHost;
+    let bump = Bump::new();
+    let ctx = Ctx { arena: &bump, host: &host };
+    assert_eq!(
+        capture_binding_ordering::got0(&ctx),
+        ts_aot_runtime::JsString::from(\"bbb\")
+    );
+    println!(\"ok\");
+}
+",
+    );
+    assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
+}
+
+#[test]
+fn a_capture_before_a_later_shadowing_declaration_keeps_the_outer_binding_type() {
+    const SOURCE: &str = "export function got0(): string { \
+             let x: number = 100; \
+             { \
                  const f = (): string => { \
                      class C { m(): string { return x; } } \
                      return new C().m(); \
@@ -265,8 +351,9 @@ fn a_capture_takes_the_type_of_the_binding_it_resolves() {
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         norm.contains("__capture_x:::std::rc::Rc<::core::cell::RefCell<f64>>"),
-        "the capture field must take the type of the binding its id resolves to (the outer \
-         `x: number`), not the type of an unrelated inner predeclaration; got:\n{rust}"
+        "the `x` the closure body resolves to is the outer `x: number`, so the capture field must \
+         take that binding's `f64` type and not the placeholder of the later inner declaration; \
+         got:\n{rust}"
     );
     assert!(
         !norm.contains("__capture_x:::std::rc::Rc<::core::cell::RefCell<()>>"),

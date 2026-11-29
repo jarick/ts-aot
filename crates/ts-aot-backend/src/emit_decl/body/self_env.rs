@@ -5,7 +5,9 @@ use super::globals::collect_global_names;
 use super::return_signal_enum;
 use super::runtime_call::collections::emit_weakmap_liveness_binding;
 use super::stmt::emit_block_stmts;
-use super::stmt_flow::{block_contains_try, collect_assigned_locals};
+use super::stmt_flow::{
+    block_contains_try, collect_assigned_locals, mir_block_terminates, push_fallthrough_terminator,
+};
 use crate::error::BackendError;
 use proc_macro2::{Ident, TokenStream};
 use quote::{format_ident, quote};
@@ -181,6 +183,9 @@ fn emit_closure_value(
             cache.values().map(emit_weakmap_liveness_binding).collect();
         prelude.extend(inner_stmts);
         inner_stmts = prelude;
+    }
+    if !mir_block_terminates(body) {
+        push_fallthrough_terminator(&mut inner_stmts, body, ret_ty, false, ctx, emit_env)?;
     }
     let ret_tokens = emit_type_id_with_ctx(ret_ty, emit_env, ctx);
     let fn_ident = format_ident!("__ts_closure_{}", closure_id);

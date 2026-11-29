@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use ts_aot_core::{Atom, LocalId, Span, TypeId, TypeTable};
+use ts_aot_core::{Atom, FieldId, LocalId, Span, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{
-    HirCallee, HirClass, HirDecl, HirExpr, HirField, HirFunction, HirProgram, HirStmt, Visitor,
-    VisitorMut, walk_expr, walk_expr_mut, walk_stmt_mut,
+    HirCallee, HirClass, HirDecl, HirExpr, HirField, HirFunction, HirProgram, HirStmt,
+    ObjectLiteralField, Visitor, VisitorMut, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut,
 };
 
 use crate::PassContext;
@@ -30,16 +30,19 @@ enum CollectResult {
 
 pub fn lower_classes(
     program: &mut HirProgram,
-    _types: &mut TypeTable,
+    types: &mut TypeTable,
     ctx: &mut PassContext,
 ) -> LowerClassesStats {
     let mut stats = LowerClassesStats::default();
 
     let class_index = collect_class_index(&program.declarations);
+    let mut retyped_receivers: HashMap<(TypeId, Atom), TypeId> = HashMap::new();
 
     for decl in &mut program.declarations {
-        walk_decl(decl, &class_index, &mut stats, ctx);
+        walk_decl(decl, &class_index, &mut stats, &mut retyped_receivers, ctx);
     }
+
+    validate_retyped_receiver_uses(program, &retyped_receivers, types, ctx);
 
     stats
 }
@@ -48,13 +51,14 @@ fn walk_decl(
     decl: &mut HirDecl,
     index: &HashMap<Atom, Rc<HirClass>>,
     stats: &mut LowerClassesStats,
+    retyped_receivers: &mut HashMap<(TypeId, Atom), TypeId>,
     ctx: &mut PassContext,
 ) {
     match decl {
-        HirDecl::Class(c) => flatten_class(c, index, stats, ctx),
+        HirDecl::Class(c) => flatten_class(c, index, stats, retyped_receivers, ctx),
         HirDecl::Namespace { members, .. } => {
             for m in members {
-                walk_decl(m, index, stats, ctx);
+                walk_decl(m, index, stats, retyped_receivers, ctx);
             }
         }
         HirDecl::Function(_)
@@ -91,6 +95,7 @@ fn flatten_class(
     c: &mut HirClass,
     index: &HashMap<Atom, Rc<HirClass>>,
     stats: &mut LowerClassesStats,
+    retyped_receivers: &mut HashMap<(TypeId, Atom), TypeId>,
     ctx: &mut PassContext,
 ) {
     let extends = match c.extends.clone() {
@@ -140,8 +145,12 @@ fn flatten_class(
     kept_parent_methods.reverse();
     let inherited_receiver_tys: Vec<TypeId> = parents.iter().map(|parent| parent.ty).collect();
     for method in &mut kept_parent_methods {
+        let declared_ret = method.ret;
         let rejected_writes = retype_this(method, c.ty, &inherited_receiver_tys);
         report_rejected_receiver_writes(ctx, &c.name, &method.name, rejected_writes);
+        if method.ret != declared_ret {
+            retyped_receivers.insert((c.ty, method.name.clone()), method.ret);
+        }
     }
 
     let inherited_method_count = kept_parent_methods.len();
@@ -149,14 +158,26 @@ fn flatten_class(
     let mut super_ref_sources = kept_parent_methods.clone();
     super_ref_sources.extend(c.methods.iter().cloned());
     let class_name = c.name.clone();
-    let (mut super_clones, rewrites) =
-        build_super_method_clones(&super_ref_sources, c.ty, &class_name, &parents, index, ctx);
+    let (mut super_clones, rewrites) = build_super_method_clones(
+        &super_ref_sources,
+        c.ty,
+        &class_name,
+        &parents,
+        index,
+        retyped_receivers,
+        ctx,
+    );
     if !rewrites.is_empty() {
+        let class_ty = c.ty;
         for method in kept_parent_methods.iter_mut().chain(c.methods.iter_mut()) {
-            apply_super_alias_rewrites(method, &rewrites);
+            if let Some(new_ret) = apply_super_alias_rewrites(method, &rewrites) {
+                retyped_receivers.insert((class_ty, method.name.clone()), new_ret);
+            }
         }
         for clone in &mut super_clones {
-            apply_super_alias_rewrites(clone, &rewrites);
+            if let Some(new_ret) = apply_super_alias_rewrites(clone, &rewrites) {
+                retyped_receivers.insert((class_ty, clone.name.clone()), new_ret);
+            }
         }
     }
     c.methods.extend(super_clones);
@@ -183,6 +204,7 @@ fn build_super_method_clones(
     class_name: &Atom,
     ancestors: &[Rc<HirClass>],
     index: &HashMap<Atom, Rc<HirClass>>,
+    retyped_receivers: &mut HashMap<(TypeId, Atom), TypeId>,
     ctx: &mut PassContext,
 ) -> (Vec<HirFunction>, SuperAliasRewrites) {
     let declared_members = declared_member_names(class_name, ancestors, index);
@@ -273,9 +295,13 @@ fn build_super_method_clones(
         }
         taken_names.insert(clone_name.clone());
         if clone.ret != declared_ret {
+            retyped_receivers.insert((class_ty, clone_name.clone()), clone.ret);
             rewrites
                 .rets
                 .insert(name.clone(), (declared_ret, clone.ret));
+            rewrites
+                .rets
+                .insert(clone_name.clone(), (declared_ret, clone.ret));
             rewrites.alias_rets.insert(name.clone(), declared_ret);
         }
         clone.name = clone_name;
@@ -317,15 +343,682 @@ impl SuperAliasRewrites {
     }
 }
 
-fn apply_super_alias_rewrites(method: &mut HirFunction, rewrites: &SuperAliasRewrites) {
-    let mut rewriter = SuperAliasRewriter { rewrites };
+fn apply_super_alias_rewrites(
+    method: &mut HirFunction,
+    rewrites: &SuperAliasRewrites,
+) -> Option<TypeId> {
+    let mut rewriter = SuperAliasRewriter {
+        rewrites,
+        closure_depth: 0,
+        retyped_return: None,
+    };
     for stmt in &mut method.body {
         rewriter.visit_stmt_mut(stmt);
+    }
+    let retyped = rewriter.retyped_return?;
+    let mut returns = ReturnTyScan::default();
+    for stmt in &method.body {
+        returns.visit_stmt(stmt);
+    }
+    if returns.bare || returns.types.is_empty() {
+        return None;
+    }
+    if !returns.types.iter().all(|ty| *ty == retyped) {
+        return None;
+    }
+    if rewrites
+        .rets
+        .values()
+        .any(|(old, new)| *old == method.ret && *new == retyped)
+    {
+        method.ret = retyped;
+        return Some(retyped);
+    }
+    None
+}
+
+fn validate_retyped_receiver_uses(
+    program: &HirProgram,
+    retyped_receivers: &HashMap<(TypeId, Atom), TypeId>,
+    types: &TypeTable,
+    ctx: &mut PassContext,
+) {
+    if retyped_receivers.is_empty() {
+        return;
+    }
+    let index = ProgramIndex::collect(&program.declarations);
+    let mut check = RetypedReceiverUseCheck {
+        retyped_receivers,
+        types,
+        functions: &index.functions,
+        classes: &index.classes,
+        classes_by_name: &index.classes_by_name,
+        current_ret: None,
+        errors: Vec::new(),
+    };
+    for decl in &program.declarations {
+        check.check_decl(decl);
+    }
+    for (class_ty, inits) in &program.class_field_inits {
+        let Some(class) = check.classes.get(class_ty) else {
+            continue;
+        };
+        for (name, init) in inits {
+            check.check_expr(init, slot_expect(class.field_ty(name)));
+        }
+    }
+    for (message, span) in check.errors {
+        ctx.error("E0514", message, span);
+    }
+}
+
+#[derive(Default)]
+struct ProgramIndex {
+    functions: HashMap<Atom, Vec<TypeId>>,
+    classes: HashMap<TypeId, ClassSig>,
+    classes_by_name: HashMap<Atom, TypeId>,
+}
+
+#[derive(Default)]
+struct ClassSig {
+    fields: Vec<(Atom, TypeId)>,
+    methods: HashMap<Atom, Vec<TypeId>>,
+}
+
+impl ClassSig {
+    fn field_ty(&self, name: &Atom) -> Option<TypeId> {
+        self.fields
+            .iter()
+            .find(|(field_name, _)| field_name == name)
+            .map(|(_, ty)| *ty)
+    }
+
+    fn field_at(&self, index: usize) -> Option<TypeId> {
+        self.fields.get(index).map(|(_, ty)| *ty)
+    }
+}
+
+impl ProgramIndex {
+    fn collect(decls: &[HirDecl]) -> Self {
+        let mut index = Self::default();
+        index.collect_into(decls);
+        index
+    }
+
+    fn collect_into(&mut self, decls: &[HirDecl]) {
+        for decl in decls {
+            match decl {
+                HirDecl::Function(function) => {
+                    let params = function.params.iter().map(|param| param.ty).collect();
+                    self.functions.insert(function.name.clone(), params);
+                }
+                HirDecl::Class(class) => {
+                    let fields = class
+                        .fields
+                        .iter()
+                        .map(|field| (field.name.clone(), field.ty))
+                        .collect();
+                    let methods = class
+                        .methods
+                        .iter()
+                        .map(|method| (method.name.clone(), method_param_tys(method)))
+                        .collect();
+                    self.classes.insert(class.ty, ClassSig { fields, methods });
+                    self.classes_by_name.insert(class.name.clone(), class.ty);
+                }
+                HirDecl::Namespace { members, .. } => self.collect_into(members),
+                HirDecl::TypeAlias { .. }
+                | HirDecl::Enum { .. }
+                | HirDecl::Global { .. }
+                | HirDecl::Interface { .. } => {}
+            }
+        }
+    }
+}
+
+fn method_param_tys(method: &HirFunction) -> Vec<TypeId> {
+    let skip = usize::from(!method_is_static(method));
+    method
+        .params
+        .iter()
+        .skip(skip)
+        .map(|param| param.ty)
+        .collect()
+}
+
+fn retyped_use_message(name: &Atom) -> String {
+    format!(
+        "the method `{}` returns its receiver, and the generated Rust gives it the subclass type, \
+         but this position requires a different type; a subclass and its parent are distinct \
+         structs in this AOT target, so the value cannot be used here; bind the result with the \
+         subclass type or avoid the receiver-returning method in this position",
+        name.as_str()
+    )
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum SlotVerdict {
+    Accept,
+    Reject,
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+enum Expect {
+    None,
+    Strict,
+    Slot(TypeId),
+}
+
+fn slot_expect(ty: Option<TypeId>) -> Expect {
+    ty.map_or(Expect::None, Expect::Slot)
+}
+
+struct RetypedReceiverUseCheck<'a> {
+    retyped_receivers: &'a HashMap<(TypeId, Atom), TypeId>,
+    types: &'a TypeTable,
+    functions: &'a HashMap<Atom, Vec<TypeId>>,
+    classes: &'a HashMap<TypeId, ClassSig>,
+    classes_by_name: &'a HashMap<Atom, TypeId>,
+    current_ret: Option<TypeId>,
+    errors: Vec<(String, Span)>,
+}
+
+impl RetypedReceiverUseCheck<'_> {
+    fn instance_ty(&self, ty: TypeId) -> TypeId {
+        match self.types.resolve(ty) {
+            Some(Type::Optional { inner, .. }) => self.instance_ty(*inner),
+            _ => ty,
+        }
+    }
+
+    fn retyped_call(&self, expr: &HirExpr) -> Option<(Atom, TypeId)> {
+        let HirExpr::Call {
+            callee: HirCallee::Indirect(inner),
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let HirExpr::Field {
+            owner, field_name, ..
+        } = inner.as_ref()
+        else {
+            return None;
+        };
+        let receiver = match owner.as_ref() {
+            HirExpr::OptionalChain { base, .. } => base.as_ref(),
+            other => other,
+        };
+        let new_ret = *self
+            .retyped_receivers
+            .get(&(self.instance_ty(receiver.ty()), field_name.clone()))?;
+        Some((field_name.clone(), new_ret))
+    }
+
+    fn slot_verdict(&self, slot: TypeId, new_ret: TypeId) -> SlotVerdict {
+        if slot == new_ret {
+            return SlotVerdict::Accept;
+        }
+        match self.types.resolve(slot) {
+            None | Some(Type::Error) => SlotVerdict::Unknown,
+            Some(Type::Void) => SlotVerdict::Accept,
+            Some(Type::Null) => SlotVerdict::Unknown,
+            Some(Type::Optional { inner, .. }) => self.slot_verdict(*inner, new_ret),
+            Some(Type::Union { variants }) => {
+                let mut verdict = SlotVerdict::Unknown;
+                for variant in variants {
+                    if matches!(self.types.resolve(*variant), Some(Type::Null)) {
+                        continue;
+                    }
+                    match self.slot_verdict(*variant, new_ret) {
+                        SlotVerdict::Accept => return SlotVerdict::Accept,
+                        SlotVerdict::Reject => verdict = SlotVerdict::Reject,
+                        SlotVerdict::Unknown => {}
+                    }
+                }
+                verdict
+            }
+            Some(_) => SlotVerdict::Reject,
+        }
+    }
+
+    fn slot_rejects(&self, slot: TypeId, new_ret: TypeId) -> bool {
+        self.slot_verdict(slot, new_ret) == SlotVerdict::Reject
+    }
+
+    fn unresolved_ty(&self, ty: TypeId) -> bool {
+        matches!(self.types.resolve(ty), None | Some(Type::Error))
+    }
+
+    fn fn_params(&self, ty: TypeId) -> Option<Vec<TypeId>> {
+        match self.types.resolve(ty) {
+            Some(Type::Fn { params, .. }) => Some(params.clone()),
+            _ => None,
+        }
+    }
+
+    fn fn_ret(&self, ty: TypeId) -> Option<TypeId> {
+        match self.types.resolve(ty) {
+            Some(Type::Fn { ret, .. }) => Some(*ret),
+            _ => None,
+        }
+    }
+
+    fn array_element(&self, ty: Option<TypeId>) -> Option<TypeId> {
+        match ty.and_then(|ty| self.types.resolve(ty)) {
+            Some(Type::Array { element }) => Some(*element),
+            _ => None,
+        }
+    }
+
+    fn indirect_callee_params(&self, inner: &HirExpr) -> Option<Vec<TypeId>> {
+        if let Some(params) = self.fn_params(inner.ty()) {
+            return Some(params);
+        }
+        match inner {
+            HirExpr::Global { name, .. } => self.functions.get(name).cloned(),
+            HirExpr::Field {
+                owner, field_name, ..
+            } => self
+                .classes
+                .get(&owner.ty())
+                .and_then(|class| class.methods.get(field_name).cloned()),
+            _ => None,
+        }
+    }
+
+    fn callee_params(&self, callee: &HirCallee) -> Option<Vec<TypeId>> {
+        match callee {
+            HirCallee::Indirect(inner) => self.indirect_callee_params(inner),
+            HirCallee::Runtime { ty, .. } => self.fn_params(*ty),
+            HirCallee::Function(_) | HirCallee::Closure(_) => None,
+        }
+    }
+
+    fn call_arg_expectations(&self, callee: &HirCallee, arity: usize) -> Option<Vec<TypeId>> {
+        if let HirCallee::Indirect(inner) = callee
+            && let HirExpr::Field {
+                owner, field_name, ..
+            } = inner.as_ref()
+            && field_name.as_str() == "push"
+            && let Some(Type::Array { element }) = self.types.resolve(owner.ty())
+        {
+            return Some(vec![*element; arity]);
+        }
+        self.callee_params(callee)
+    }
+
+    fn constructor_params(&self, callee: &HirExpr) -> Option<Vec<TypeId>> {
+        let HirExpr::Global { name, .. } = callee else {
+            return self.fn_params(callee.ty());
+        };
+        let ty = self.classes_by_name.get(name)?;
+        self.classes
+            .get(ty)
+            .and_then(|class| class.methods.get(&Atom::from("constructor")).cloned())
+    }
+
+    fn struct_field_ty(&self, ty: TypeId, field: FieldId) -> Option<TypeId> {
+        self.classes
+            .get(&ty)
+            .and_then(|class| class.field_at(field.raw() as usize))
+    }
+
+    fn object_field_ty(&self, ty: TypeId, field: &ObjectLiteralField) -> Option<TypeId> {
+        match field {
+            ObjectLiteralField::Property { name, .. } => {
+                self.classes.get(&ty).and_then(|class| class.field_ty(name))
+            }
+            ObjectLiteralField::Spread(_) => None,
+        }
+    }
+
+    fn check_expr(&mut self, expr: &HirExpr, expect: Expect) {
+        if let Some((name, new_ret)) = self.retyped_call(expr) {
+            let rejects = match expect {
+                Expect::Strict => true,
+                Expect::Slot(slot) => self.slot_rejects(slot, new_ret),
+                Expect::None => false,
+            };
+            if rejects {
+                self.errors.push((retyped_use_message(&name), expr.span()));
+            }
+        }
+        self.walk_expr(expr, expect);
+    }
+
+    fn check_expr_against_both(&mut self, expr: &HirExpr, first: Expect, second: Expect) {
+        let before = self.errors.len();
+        self.check_expr(expr, first);
+        if self.errors.len() != before {
+            return;
+        }
+        self.check_expr(expr, second);
+    }
+
+    fn check_assignment_value(&mut self, target: &HirExpr, value: &HirExpr) {
+        let storage = target.ty();
+        let temporary = value.ty();
+        if self.unresolved_ty(storage) || self.unresolved_ty(temporary) {
+            self.check_expr(value, Expect::Strict);
+            return;
+        }
+        self.check_expr_against_both(value, Expect::Slot(temporary), Expect::Slot(storage));
+    }
+
+    fn walk_expr(&mut self, expr: &HirExpr, expect: Expect) {
+        match expr {
+            HirExpr::Unit(_)
+            | HirExpr::Bool(_, _)
+            | HirExpr::Int(_, _)
+            | HirExpr::Float(_, _)
+            | HirExpr::String(_, _)
+            | HirExpr::Null(_)
+            | HirExpr::Undefined(_)
+            | HirExpr::Local { .. }
+            | HirExpr::Global { .. }
+            | HirExpr::DefaultConstruct { .. }
+            | HirExpr::RegExp { .. }
+            | HirExpr::BigInt { .. } => {}
+            HirExpr::Field { owner, .. } => self.check_expr(owner, Expect::None),
+            HirExpr::Index { owner, index, .. } => {
+                self.check_expr(owner, Expect::None);
+                self.check_expr(index, Expect::None);
+            }
+            HirExpr::Call { callee, args, .. } => {
+                let expected_args = self.call_arg_expectations(callee, args.len());
+                for (index, arg) in args.iter().enumerate() {
+                    let arg_expected = slot_expect(
+                        expected_args
+                            .as_ref()
+                            .and_then(|params| params.get(index).copied()),
+                    );
+                    self.check_expr(arg, arg_expected);
+                }
+                if let HirCallee::Indirect(inner) = callee {
+                    self.check_expr(inner, Expect::None);
+                }
+            }
+            HirExpr::Binary { lhs, rhs, .. } => {
+                self.check_expr(lhs, Expect::None);
+                self.check_expr(rhs, Expect::None);
+            }
+            HirExpr::Unary { expr, .. } => self.check_expr(expr, Expect::None),
+            HirExpr::StructLiteral { ty, fields, .. } => {
+                for (field, value) in fields {
+                    let field_expected = slot_expect(self.struct_field_ty(*ty, *field));
+                    self.check_expr(value, field_expected);
+                }
+            }
+            HirExpr::ObjectLiteral { fields, ty, .. } => {
+                for field in fields {
+                    let field_expected = slot_expect(self.object_field_ty(*ty, field));
+                    self.check_expr(field.value(), field_expected);
+                }
+            }
+            HirExpr::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+                ty,
+                ..
+            } => {
+                self.check_expr(cond, Expect::None);
+                let branch_expected = match expect {
+                    Expect::Strict => Expect::Strict,
+                    Expect::Slot(slot) if self.slot_rejects(slot, *ty) => Expect::Strict,
+                    Expect::None | Expect::Slot(_) if self.unresolved_ty(*ty) => Expect::Strict,
+                    Expect::None | Expect::Slot(_) => Expect::Slot(*ty),
+                };
+                self.check_expr(then_branch, branch_expected);
+                self.check_expr(else_branch, branch_expected);
+            }
+            HirExpr::ArrayLiteral { elements, ty, .. } => {
+                let element_expected = match expect {
+                    Expect::Strict => Expect::Strict,
+                    Expect::Slot(slot) => slot_expect(
+                        self.array_element(Some(slot))
+                            .or_else(|| self.array_element(Some(*ty))),
+                    ),
+                    Expect::None => slot_expect(self.array_element(Some(*ty))),
+                };
+                for element in elements {
+                    self.check_expr(element, element_expected);
+                }
+            }
+            HirExpr::Closure {
+                captures, body, ty, ..
+            } => {
+                for capture in captures {
+                    self.check_expr(capture, Expect::None);
+                }
+                let saved = self.current_ret;
+                self.current_ret = self.fn_ret(*ty);
+                for stmt in body {
+                    self.check_stmt(stmt);
+                }
+                self.current_ret = saved;
+            }
+            HirExpr::Await { expr, .. } => self.check_expr(expr, Expect::None),
+            HirExpr::Yield { expr, .. } => {
+                if let Some(value) = expr {
+                    self.check_expr(value, Expect::None);
+                }
+            }
+            HirExpr::Template {
+                tag, expressions, ..
+            } => {
+                if let Some(tag) = tag {
+                    self.check_expr(tag, Expect::None);
+                }
+                for expression in expressions {
+                    self.check_expr(expression, Expect::None);
+                }
+            }
+            HirExpr::New { callee, args, .. } => {
+                let expected_args = self.constructor_params(callee);
+                for (index, arg) in args.iter().enumerate() {
+                    let arg_expected = slot_expect(
+                        expected_args
+                            .as_ref()
+                            .and_then(|params| params.get(index).copied()),
+                    );
+                    self.check_expr(arg, arg_expected);
+                }
+                self.check_expr(callee, Expect::None);
+            }
+            HirExpr::OptionalChain { base, .. } => self.check_expr(base, Expect::None),
+            HirExpr::TypeAssertion { expr, target, .. } => match expect {
+                Expect::Strict => self.check_expr(expr, Expect::Strict),
+                Expect::None => self.check_expr(expr, Expect::Slot(*target)),
+                Expect::Slot(slot) if slot == *target => {
+                    self.check_expr(expr, Expect::Slot(*target));
+                }
+                Expect::Slot(slot) => {
+                    self.check_expr_against_both(expr, Expect::Slot(*target), Expect::Slot(slot));
+                }
+            },
+            HirExpr::Assignment { target, value, .. } => {
+                self.check_expr(target, Expect::None);
+                self.check_assignment_value(target, value);
+            }
+            HirExpr::CompoundUpdate { target, rhs, .. } => {
+                self.check_expr(target, Expect::None);
+                self.check_expr(rhs, Expect::Strict);
+            }
+            HirExpr::Sequence { exprs, .. } => {
+                let last = exprs.len().saturating_sub(1);
+                for (index, item) in exprs.iter().enumerate() {
+                    let item_expected = if index == last { expect } else { Expect::None };
+                    self.check_expr(item, item_expected);
+                }
+            }
+            HirExpr::Import { source, .. } => self.check_expr(source, Expect::None),
+        }
+    }
+
+    fn check_stmt(&mut self, stmt: &HirStmt) {
+        match stmt {
+            HirStmt::Block(stmts) => {
+                for stmt in stmts {
+                    self.check_stmt(stmt);
+                }
+            }
+            HirStmt::Let {
+                ty,
+                init: Some(init),
+                ..
+            } => self.check_expr(init, Expect::Slot(*ty)),
+            HirStmt::Let { init: None, .. } => {}
+            HirStmt::Expr { expr } => self.check_expr(expr, Expect::None),
+            HirStmt::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.check_expr(cond, Expect::None);
+                self.check_stmt(then);
+                if let Some(otherwise) = otherwise {
+                    self.check_stmt(otherwise);
+                }
+            }
+            HirStmt::While { cond, body } => {
+                self.check_expr(cond, Expect::None);
+                self.check_stmt(body);
+            }
+            HirStmt::DoWhile { body, cond } => {
+                self.check_stmt(body);
+                self.check_expr(cond, Expect::None);
+            }
+            HirStmt::ForOf { iter, body, .. }
+            | HirStmt::ForAwaitOf { iter, body, .. }
+            | HirStmt::ForIn { iter, body, .. } => {
+                self.check_expr(iter, Expect::None);
+                self.check_stmt(body);
+            }
+            HirStmt::Switch { disc, cases } => {
+                self.check_expr(disc, Expect::None);
+                for case in cases {
+                    if let Some(test) = &case.test {
+                        self.check_expr(test, Expect::None);
+                    }
+                    for stmt in &case.body {
+                        self.check_stmt(stmt);
+                    }
+                }
+            }
+            HirStmt::Return { value: Some(value) } => {
+                let ret = self.current_ret;
+                self.check_expr(value, slot_expect(ret));
+            }
+            HirStmt::Return { value: None } | HirStmt::Break { .. } | HirStmt::Continue { .. } => {}
+            HirStmt::Throw { expr } => self.check_expr(expr, Expect::None),
+            HirStmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                self.check_stmt(body);
+                if let Some(catch) = catch {
+                    self.check_stmt(&catch.body);
+                }
+                if let Some(finally) = finally {
+                    self.check_stmt(finally);
+                }
+            }
+            HirStmt::Decl(decl) => self.check_decl(decl),
+        }
+    }
+
+    fn check_decl(&mut self, decl: &HirDecl) {
+        match decl {
+            HirDecl::Function(function) => self.check_function(function),
+            HirDecl::Class(class) => {
+                for method in &class.methods {
+                    self.check_function(method);
+                }
+            }
+            HirDecl::Namespace { members, .. } => {
+                for member in members {
+                    self.check_decl(member);
+                }
+            }
+            HirDecl::Global {
+                init: Some(init), ..
+            } => self.check_expr(init, Expect::Strict),
+            HirDecl::TypeAlias { .. }
+            | HirDecl::Enum { .. }
+            | HirDecl::Global { .. }
+            | HirDecl::Interface { .. } => {}
+        }
+    }
+
+    fn check_function(&mut self, function: &HirFunction) {
+        let saved = self.current_ret;
+        self.current_ret = Some(function.ret);
+        for stmt in &function.body {
+            self.check_stmt(stmt);
+        }
+        self.current_ret = saved;
+    }
+}
+
+#[derive(Default)]
+struct ReturnTyScan {
+    types: Vec<TypeId>,
+    bare: bool,
+}
+
+impl Visitor for ReturnTyScan {
+    fn visit_stmt(&mut self, stmt: &HirStmt) {
+        if let HirStmt::Return { value } = stmt {
+            match value {
+                Some(value) => self.types.push(value.ty()),
+                None => self.bare = true,
+            }
+        }
+        walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if matches!(expr, HirExpr::Closure { .. }) {
+            return;
+        }
+        walk_expr(self, expr);
     }
 }
 
 struct SuperAliasRewriter<'a> {
     rewrites: &'a SuperAliasRewrites,
+    closure_depth: usize,
+    retyped_return: Option<TypeId>,
+}
+
+impl SuperAliasRewriter<'_> {
+    fn retyped_alias_call_ty(&self, expr: &HirExpr) -> Option<TypeId> {
+        let HirExpr::Call {
+            callee: HirCallee::Indirect(inner),
+            ty,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let HirExpr::Field {
+            field_name,
+            ty: field_ty,
+            ..
+        } = inner.as_ref()
+        else {
+            return None;
+        };
+        self.rewrites
+            .rets
+            .get(field_name)
+            .filter(|(_, new)| new == field_ty && new == ty)
+            .map(|(_, new)| *new)
+    }
 }
 
 impl VisitorMut for SuperAliasRewriter<'_> {
@@ -354,6 +1047,12 @@ impl VisitorMut for SuperAliasRewriter<'_> {
             *ty = new_ret;
         }
         walk_stmt_mut(self, stmt);
+        if self.closure_depth == 0
+            && let HirStmt::Return { value: Some(value) } = stmt
+            && let Some(ty) = self.retyped_alias_call_ty(value)
+        {
+            self.retyped_return = Some(ty);
+        }
     }
 
     fn visit_expr_mut(&mut self, expr: &mut HirExpr) {
@@ -377,6 +1076,12 @@ impl VisitorMut for SuperAliasRewriter<'_> {
             if let Some(new_name) = self.rewrites.renames.get(field_name) {
                 *field_name = new_name.clone();
             }
+        }
+        if matches!(expr, HirExpr::Closure { .. }) {
+            self.closure_depth += 1;
+            walk_expr_mut(self, expr);
+            self.closure_depth -= 1;
+            return;
         }
         walk_expr_mut(self, expr);
     }

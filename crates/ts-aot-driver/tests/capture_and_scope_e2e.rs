@@ -72,13 +72,13 @@ export function got0(): number {
     static #\u{6F}: number = 3;
     static #ZW_\u200C_NJ: number = 4;
     static read(): number {
-      return this.#$ + this.#_ + this.#\u{6F} + this.#ZW_\u200C_NJ;
+      return this.#$ * 1000 + this.#_ * 100 + this.#\u{6F} * 10 + this.#ZW_\u200C_NJ;
     }
   }
   return C.read();
 }
 ";
-    check("statics_exotic", SOURCE, &[10.0]);
+    check("statics_exotic", SOURCE, &[1234.0]);
 }
 
 #[test]
@@ -88,7 +88,7 @@ class C {
   static #$: number = 1;
   static #_: number = 2;
   static #\u2118: number = 3;
-  static read(): number { return this.#$ + this.#_ + this.#\u2118; }
+  static read(): number { return this.#$ * 100 + this.#_ * 10 + this.#\u2118; }
 }
 export function got0(): number { return C.read(); }
 ";
@@ -103,11 +103,11 @@ class C {
   #$: number = 1;
   #_: number = 2;
   #\u2118: number = 3;
-  total(): number { return this.#$ + this.#_ + this.#\u2118; }
+  total(): number { return this.#$ * 100 + this.#_ * 10 + this.#\u2118; }
 }
 export function got0(): number { return new C().total(); }
 ";
-    check("instance_exotic", SOURCE, &[6.0]);
+    check("instance_exotic", SOURCE, &[123.0]);
 }
 
 #[test]
@@ -117,12 +117,12 @@ export function got0(): number {
   class C {
     static $: number = 1;
     static _: number = 2;
-    static read(): number { return C.$ + C._; }
+    static read(): number { return C.$ * 10 + C._; }
   }
   return C.read();
 }
 ";
-    check("statics_public_exotic", SOURCE, &[3.0]);
+    check("statics_public_exotic", SOURCE, &[12.0]);
 }
 
 #[test]

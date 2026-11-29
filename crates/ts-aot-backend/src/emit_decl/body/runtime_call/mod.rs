@@ -70,6 +70,7 @@ pub(super) fn emit_runtime_call(
         ),
         RuntimeOp::MathMax
         | RuntimeOp::MathMin
+        | RuntimeOp::MathHypot
         | RuntimeOp::BigIntNeg
         | RuntimeOp::BigIntNot
         | RuntimeOp::BigIntToNumber

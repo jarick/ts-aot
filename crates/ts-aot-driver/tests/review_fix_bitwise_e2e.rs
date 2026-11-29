@@ -268,7 +268,7 @@ export function got(): number {{ return f(); }}
 const DEAD_RETURN_IN_FALSE_BRANCH: &str = r"    try { if (false) { return 3; } alias = items; throw 1; } catch { alias = other; } finally { throw 9; }
     throw 2;";
 
-const LIVE_RETURN_IN_RUNTIME_BRANCH: &str = r"    try { if (other[0] > 0) { return 3; } alias = items; throw 1; } catch { alias = other; } finally { throw 9; }
+const LIVE_RETURN_IN_RUNTIME_BRANCH: &str = r"    try { if (other[0] > 0) { alias = items; return 3; } alias = items; throw 1; } catch { alias = other; } finally { throw 9; }
     throw 2;";
 
 const MUTATED_MESSAGE: &str = "the local `items` is read by a method of a local class but the object it holds is modified in the enclosing function after the class is constructed; the class keeps a copy taken at construction, so the method could read stale contents; modify the object before constructing the class or pass it as a parameter";

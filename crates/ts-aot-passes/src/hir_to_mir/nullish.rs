@@ -192,6 +192,55 @@ pub(super) fn check_nullish_write(
     )
 }
 
+fn strip_assertions(value: &HirExpr) -> &HirExpr {
+    match value {
+        HirExpr::TypeAssertion { expr, .. } => strip_assertions(expr),
+        _ => value,
+    }
+}
+
+pub(super) fn check_assertion_nullish_write(
+    value: &HirExpr,
+    target_ty: TypeId,
+    types: &TypeTable,
+    span: Span,
+    ctx: &mut PassContext,
+    site: &str,
+) -> bool {
+    let HirExpr::TypeAssertion { .. } = value else {
+        return true;
+    };
+    let operand = strip_assertions(value);
+    if !is_nullish_literal(operand) {
+        return true;
+    }
+    let source = kinds_of_hir(operand, types);
+    let Some(target) = types.resolve(target_ty) else {
+        return true;
+    };
+    if nullish_kinds_unknown(target_ty, types) || matches!(target, Type::Void | Type::Null) {
+        return true;
+    }
+    let target_kinds = kinds_of_ty(target_ty, types);
+    if (source.null && target_kinds.null) || (source.undefined && target_kinds.undefined) {
+        return true;
+    }
+    let what = format!("a {} value", describe(source));
+    ctx.error(
+        NULLISH_NARROWING_DIAG,
+        format!(
+            "{what} is asserted to a type that cannot hold {} ({site}); a type assertion is \
+             erased at runtime, so the asserted nullish value stays nullish and the AOT target \
+             has no value to store in the asserted type. Handle the nullish case first (for \
+             example with an `!== null` check), or widen the target type to the nullish kind the \
+             value keeps",
+            describe(source)
+        ),
+        span,
+    );
+    false
+}
+
 pub(super) fn check_argument_nullish_write(
     value: &HirExpr,
     declared_ty: TypeId,
@@ -200,6 +249,9 @@ pub(super) fn check_argument_nullish_write(
     ctx: &mut PassContext,
     site: &str,
 ) -> bool {
+    if !check_assertion_nullish_write(value, declared_ty, types, span, ctx, site) {
+        return false;
+    }
     if nested_into_single_optional(value, declared_ty, types) {
         report_nested_into_single_optional(site, span, ctx);
         return false;
@@ -340,6 +392,80 @@ mod tests {
 
     fn span() -> Span {
         Span::new(0, 1)
+    }
+
+    fn assertion(operand: HirExpr, target: TypeId) -> HirExpr {
+        HirExpr::TypeAssertion {
+            expr: Box::new(operand),
+            target,
+            span: span(),
+        }
+    }
+
+    #[test]
+    fn a_null_literal_assertion_into_a_non_optional_target_is_rejected() {
+        let mut types = TypeTable::new();
+        let number = types.intern(&Type::F64);
+        let value = assertion(HirExpr::Null(span()), number);
+        let mut ctx = PassContext::new();
+        assert!(
+            !check_assertion_nullish_write(&value, number, &types, span(), &mut ctx, "test target"),
+            "`null as number` must be rejected: the assertion is erased and the `null` stays"
+        );
+        assert!(
+            ctx.diagnostics()
+                .iter()
+                .any(|d| d.code.as_str() == NULLISH_NARROWING_DIAG),
+            "{:?}",
+            ctx.diagnostics()
+        );
+    }
+
+    #[test]
+    fn a_null_literal_assertion_into_a_nullable_target_is_accepted() {
+        let mut types = TypeTable::new();
+        let number = types.intern(&Type::F64);
+        let null_only = types.intern(&Type::Optional {
+            inner: number,
+            nullish: NullishKinds::NULL_ONLY,
+        });
+        let value = assertion(HirExpr::Null(span()), null_only);
+        let mut ctx = PassContext::new();
+        assert!(
+            check_assertion_nullish_write(
+                &value,
+                null_only,
+                &types,
+                span(),
+                &mut ctx,
+                "test target"
+            ),
+            "a nullable target can hold the asserted `null`"
+        );
+        assert!(ctx.diagnostics().is_empty(), "{:?}", ctx.diagnostics());
+    }
+
+    #[test]
+    fn an_assertion_of_a_nullable_local_keeps_the_escape_hatch() {
+        let mut types = TypeTable::new();
+        let number = types.intern(&Type::F64);
+        let null_only = types.intern(&Type::Optional {
+            inner: number,
+            nullish: NullishKinds::NULL_ONLY,
+        });
+        let local = HirExpr::Local {
+            id: ts_aot_core::LocalId::from_raw(0),
+            ty: null_only,
+            span: span(),
+        };
+        let value = assertion(local, number);
+        let mut ctx = PassContext::new();
+        assert!(
+            check_assertion_nullish_write(&value, number, &types, span(), &mut ctx, "test target"),
+            "a `!`/`as` assertion on a nullable operand is the documented escape hatch and stays \
+             accepted"
+        );
+        assert!(ctx.diagnostics().is_empty(), "{:?}", ctx.diagnostics());
     }
 
     #[test]

@@ -372,6 +372,7 @@ pub struct ExprConverter {
     pub(super) throws_by_name: OnceLock<HashMap<Atom, TypeId>>,
     pub(super) current_throws: Option<TypeId>,
     pub(super) try_depth: u32,
+    pub(super) nullish_fixed_locals: HashSet<LocalId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -419,6 +420,7 @@ impl ExprConverter {
             throws_by_name: OnceLock::new(),
             current_throws: None,
             try_depth: 0,
+            nullish_fixed_locals: HashSet::new(),
         }
     }
 
@@ -626,6 +628,7 @@ impl ExprConverter {
         self.current_call_type_args.clear();
         self.current_return_ty = None;
         self.expected_ty = None;
+        self.nullish_fixed_locals.clear();
         self.seed_params(param_ids);
     }
 
