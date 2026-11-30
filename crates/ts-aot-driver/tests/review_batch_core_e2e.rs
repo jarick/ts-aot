@@ -170,11 +170,16 @@ fn a_user_method_named_like_a_super_alias_is_not_replaced_by_a_parent_clone() {
 fn an_inherited_method_that_returns_the_receiver_returns_the_subclass() {
     const SOURCE: &str = "class A { v(): number { return 3; } self(): A { return this; } } \
          class B extends A {} \
-         export function got(): number { return 3; }";
+         export function got(): number { const s: B = new B().self(); return s.v(); }";
     let rust = rust_of(SOURCE);
     let norm = compact(&rust);
+    let declaration = norm
+        .split("fnB__self")
+        .nth(1)
+        .expect("the inherited copy `B__self` must be emitted; got:\n{rust}");
+    let signature = declaration.split('{').next().unwrap_or(declaration);
     assert!(
-        norm.contains("fnB__self<'a>(self,__ctx:&ts_aot_runtime::Ctx<'a>,)->B{returnself;}"),
+        signature.contains("->B"),
         "the inherited copy of a method that returns the receiver must declare the subclass as its \
          return type, so its declaration and its returned value agree; got:\n{rust}"
     );

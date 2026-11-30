@@ -110,25 +110,32 @@ impl SkeletonEnv<'_> {
             };
             if let Some((target_id, target_ty)) = existing {
                 scope.remove_predeclared_shadow(name_str.as_str());
-                if optional_element
-                    && !destructured_read_fits_target(
-                        self.types,
-                        target_ty,
-                        binding_ty,
-                        optional_element,
-                    )
-                {
-                    self.report_unsupported(
-                        "P0018",
-                        format!(
-                            "`{}` destructures an array element that may be absent, but the \
+                if !destructured_read_fits_target(
+                    self.types,
+                    target_ty,
+                    binding_ty,
+                    optional_element,
+                ) {
+                    let message =
+                        if optional_element || self.element_type_absence_is_undefined(binding_ty) {
+                            format!(
+                                "`{}` destructures an array element that may be absent, but the \
                              existing binding it writes is not optional; widen that binding's \
                              type to accept `undefined`, or rename the destructured name",
-                            name_str.as_str()
-                        )
-                        .as_str(),
-                        element.span(),
-                    );
+                                name_str.as_str()
+                            )
+                        } else {
+                            format!(
+                                "`{}` destructures an array element of type `{}`, but the existing \
+                             binding it writes has type `{}`, so the generated crate would not \
+                             compile; give that binding the element's type, or rename the \
+                             destructured name",
+                                name_str.as_str(),
+                                destructured_type_name(self.types, binding_ty),
+                                destructured_type_name(self.types, target_ty)
+                            )
+                        };
+                    self.report_unsupported("P0018", message.as_str(), element.span());
                     continue;
                 }
                 out.push(HirStmt::Expr {
@@ -2164,7 +2171,12 @@ impl SkeletonBuilder {
                     let surviving_writes = surviving.is_some_and(|stmt| {
                         let mut scan = BodyScan::default();
                         scan_stmt(stmt, &mut scan);
-                        scan.writes.contains(guard.binding.name.as_str())
+                        if scan.writes.contains(guard.binding.name.as_str()) {
+                            return true;
+                        }
+                        let mut effects = LoopEffects::default();
+                        effects.scan_stmt(stmt);
+                        effects.writes.contains(guard.binding.name.as_str()) || effects.has_effect
                     });
                     if undefined_branch_terminates && !surviving_writes {
                         let narrowed = self.narrowed_binding_stmt(senv, scope, &guard.binding);
@@ -2468,7 +2480,12 @@ impl SkeletonBuilder {
             self.invalidate_captured_narrowings(scope);
         }
         scope.push();
-        let binding = self.for_binding(senv, &f.left, scope);
+        let element_ty = match senv.types.resolve(iter.ty()) {
+            Some(Type::Array { element }) => Some(*element),
+            Some(Type::String) => Some(senv.types.intern(&Type::String)),
+            _ => None,
+        };
+        let binding = self.for_binding(senv, &f.left, scope, element_ty);
         let body = self.walk_child(senv, &f.body, scope);
         scope.pop();
         if f.r#await {
@@ -2495,7 +2512,7 @@ impl SkeletonBuilder {
     ) {
         let iter = self.walk_expr(senv, &f.right, scope);
         scope.push();
-        let binding = self.for_binding(senv, &f.left, scope);
+        let binding = self.for_binding(senv, &f.left, scope, None);
         let body = self.walk_child(senv, &f.body, scope);
         scope.pop();
         out.push(HirStmt::ForIn {
@@ -2791,6 +2808,7 @@ impl SkeletonBuilder {
             if !sequence_is_all_destructuring(sequence) {
                 return false;
             }
+            let body_id = scope.body_id();
             let mut accumulated: Vec<HirStmt> = Vec::new();
             for item in &sequence.expressions {
                 let extended: Vec<ArrayStmtRef<'_>> = history
@@ -2807,6 +2825,7 @@ impl SkeletonBuilder {
                     scope,
                     read_order,
                 );
+                self.invalidate_provable_arrays(senv, body_id, &item_out);
                 accumulated.extend(item_out);
             }
             out.extend(accumulated);
@@ -2955,21 +2974,30 @@ impl SkeletonBuilder {
             let target_accepts =
                 destructured_read_fits_target(senv.types, target_ty, binding_ty, optional_element);
             if !target_accepts {
-                let absent = if optional_element {
-                    "may be absent or `undefined`"
-                } else {
-                    "may be `undefined`"
-                };
-                senv.report_unsupported(
-                    "P0018",
+                let message = if optional_element
+                    || senv.element_type_absence_is_undefined(binding_ty)
+                {
+                    let absent = if optional_element {
+                        "may be absent or `undefined`"
+                    } else {
+                        "may be `undefined`"
+                    };
                     format!(
                         "`{target_name}` is the target of an array destructuring assignment, but \
                          the destructured element {absent}; the target's type cannot represent \
                          that value. Widen the target's type to accept it, or rename the target"
                     )
-                    .as_str(),
-                    element.span(),
-                );
+                } else {
+                    format!(
+                        "`{target_name}` is the target of an array destructuring assignment whose \
+                         element has type `{}`, but the target's type is `{}`, so the generated \
+                         crate would not compile; give the target the element's type, or rename \
+                         the target",
+                        destructured_type_name(senv.types, binding_ty),
+                        destructured_type_name(senv.types, target_ty)
+                    )
+                };
+                senv.report_unsupported("P0018", message.as_str(), element.span());
                 continue;
             }
             out.push(HirStmt::Expr {
@@ -3196,10 +3224,10 @@ impl SkeletonBuilder {
                     ty = t;
                 }
             }
-            if let Some(HirExpr::ArrayLiteral { ty: arr_ty, .. }) = init.as_mut()
-                && matches!(senv.types.resolve(ty), Some(Type::Array { .. }))
+            if matches!(senv.types.resolve(ty), Some(Type::Array { .. }))
+                && let Some(init_expr) = init.as_mut()
             {
-                *arr_ty = ty;
+                crate::skeleton::coerce_array_literal_to_declared(init_expr, ty, senv.types);
             }
             if init.is_none()
                 && d.type_annotation.is_some()
@@ -3398,7 +3426,7 @@ impl SkeletonBuilder {
         self.enter_class_value_branch();
         let cond = match &f.test {
             Some(e) => self.walk_expr(senv, e, scope),
-            None => HirExpr::Bool(true, Span::default()),
+            None => HirExpr::Bool(true, core_span_from_oxc(f.span)),
         };
         let mut loop_body = Vec::new();
         self.rust_scope_depth = self.rust_scope_depth.saturating_add(1);
@@ -3423,6 +3451,7 @@ impl SkeletonBuilder {
         senv: &mut SkeletonEnv,
         left: &ForStatementLeft<'_>,
         scope: &mut BodyScope,
+        element_ty: Option<TypeId>,
     ) -> LocalId {
         if let ForStatementLeft::VariableDeclaration(v) = left
             && let Some(d) = v.declarations.first()
@@ -3435,7 +3464,7 @@ impl SkeletonBuilder {
                     Some(scope),
                 )
             } else {
-                senv.error_ty()
+                element_ty.unwrap_or_else(|| senv.error_ty())
             };
             let mutable = matches!(
                 v.kind,
@@ -3865,6 +3894,48 @@ fn is_numeric_ty(ty: TypeId, types: &TypeTable) -> bool {
                 | Type::U64
         )
     )
+}
+
+fn destructured_type_name(types: &TypeTable, ty: TypeId) -> String {
+    match types.resolve(ty) {
+        None | Some(Type::Error) => "an unknown type".to_owned(),
+        Some(Type::Void) => "void".to_owned(),
+        Some(Type::Bool) => "boolean".to_owned(),
+        Some(
+            Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64,
+        ) => "number".to_owned(),
+        Some(Type::String) => "string".to_owned(),
+        Some(Type::Null) => "null".to_owned(),
+        Some(Type::Array { element }) => {
+            format!("{}[]", destructured_type_name(types, *element))
+        }
+        Some(Type::Optional { inner, nullish }) => {
+            let mut name = destructured_type_name(types, *inner);
+            if nullish.null {
+                name.push_str(" | null");
+            }
+            if nullish.undefined {
+                name.push_str(" | undefined");
+            }
+            name
+        }
+        Some(Type::Union { variants }) => variants
+            .iter()
+            .map(|variant| destructured_type_name(types, *variant))
+            .collect::<Vec<_>>()
+            .join(" | "),
+        Some(Type::Named { symbol }) => symbol.as_str().to_owned(),
+        Some(other) => format!("{other:?}"),
+    }
 }
 
 enum SwitchStart {

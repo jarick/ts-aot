@@ -7,11 +7,13 @@ use oxc_ast::ast::{
 use oxc_span::GetSpan;
 use oxc_syntax::operator::UnaryOperator;
 use ts_aot_core::{
-    Atom, Diagnostic, FieldId, GenericParamId, LocalId, Span as CoreSpan, Type, TypeId, TypeTable,
+    Atom, Diagnostic, FieldId, GenericParamId, LocalId, NullishKinds, Severity, Span as CoreSpan,
+    Type, TypeId, TypeTable,
 };
 use ts_aot_ir_hir::{
-    HirBinaryOp, HirCallee, HirClass, HirDecl, HirEnumVariant, HirExpr, HirField, HirFunction,
-    HirParam, HirStmt, HirUnaryOp, Visitor, VisitorMut, walk_expr, walk_expr_mut, walk_stmt,
+    Completion, HirBinaryOp, HirCallee, HirCatchClause, HirClass, HirDecl, HirEnumVariant, HirExpr,
+    HirField, HirFunction, HirParam, HirProgram, HirStmt, HirSwitchCase, HirUnaryOp, Visitor,
+    VisitorMut, walk_expr, walk_expr_mut, walk_stmt,
 };
 
 use crate::body::FunctionBodyInput;
@@ -34,6 +36,13 @@ const COMPUTED_CLASS_KEY_MESSAGE: &str =
 const STATIC_CAPTURE_PARAM_BASE: u32 = 0x1000_0000;
 const CLOSURE_CAPTURE_LOCAL_BASE: u32 = 0x1000_8000;
 const FIELD_INIT_RECEIVER_ID: u32 = 0x2000_0000;
+const OBJECT_TOKEN_BASE: u32 = 0x3000_0000;
+const MIN_TYPE_ASSERTION_CLAUSE_LEN: u32 = 5;
+const ARRAY_CONCAT_RUNTIME: &str = "__ts_aot_array_concat";
+
+fn object_token(expr: &HirExpr) -> LocalId {
+    LocalId::from_raw(OBJECT_TOKEN_BASE | (expr.span().start & 0x0fff_ffff))
+}
 
 fn static_capture_param_id(index: usize) -> LocalId {
     LocalId::from_raw(STATIC_CAPTURE_PARAM_BASE.saturating_add(u32::try_from(index).unwrap_or(0)))
@@ -109,6 +118,26 @@ fn is_loop_stmt(stmt: &HirStmt) -> bool {
             | HirStmt::ForAwaitOf { .. }
             | HirStmt::ForIn { .. }
     )
+}
+
+fn loop_identity(stmt: &HirStmt) -> u32 {
+    match stmt {
+        HirStmt::While { cond, .. } | HirStmt::DoWhile { cond, .. } => cond.span().start,
+        HirStmt::ForOf { iter, .. }
+        | HirStmt::ForAwaitOf { iter, .. }
+        | HirStmt::ForIn { iter, .. } => iter.span().start,
+        HirStmt::Block(_)
+        | HirStmt::Let { .. }
+        | HirStmt::Expr { .. }
+        | HirStmt::If { .. }
+        | HirStmt::Switch { .. }
+        | HirStmt::Return { .. }
+        | HirStmt::Break { .. }
+        | HirStmt::Continue { .. }
+        | HirStmt::Throw { .. }
+        | HirStmt::Try { .. }
+        | HirStmt::Decl(_) => 0,
+    }
 }
 
 fn collect_for_header_writes(
@@ -268,6 +297,8 @@ impl SkeletonBuilder {
             }
             Declaration::ClassDeclaration(c) => {
                 let hir_class = self.build_class(senv, c, true, true, None);
+                let mut scratch = BodyScope::new(0);
+                self.walk_local_class_field_inits(senv, c, hir_class.ty, &mut scratch);
                 senv.program
                     .push_decl(ts_aot_ir_hir::HirDecl::Class(hir_class));
             }
@@ -325,6 +356,8 @@ impl SkeletonBuilder {
             Declaration::ClassDeclaration(c) => {
                 let name = Atom::from(c.id.as_ref().map_or("", |id| id.name.as_str()));
                 let hir_class = self.build_class(senv, c, true, true, None);
+                let mut scratch = BodyScope::new(0);
+                self.walk_local_class_field_inits(senv, c, hir_class.ty, &mut scratch);
                 senv.program
                     .push_decl(ts_aot_ir_hir::HirDecl::Class(hir_class));
                 if !name.as_str().is_empty() {
@@ -445,6 +478,8 @@ impl SkeletonBuilder {
         self.type_param_stack.pop();
         self.strict = prev_strict;
 
+        report_calls_of_values_that_are_not_callable(senv, &body);
+
         let ret = if func.return_type.is_none() {
             Self::infer_or_report_return_ty(
                 &body,
@@ -454,7 +489,7 @@ impl SkeletonBuilder {
                 senv,
             )
         } else {
-            ret
+            crate::expr::widen_absent_optional_return(ret, &body, senv.types)
         };
 
         HirFunction {
@@ -699,17 +734,6 @@ impl SkeletonBuilder {
                                 value.span(),
                             );
                         }
-                    } else if !already_processed && scope.is_none() {
-                        senv.diagnostics.push(Diagnostic::warning(
-                            "E0406",
-                            format!(
-                                "class field initializer for `{}` is not supported in AOT \
-                                 (only literal number/string/bool initializers are); the \
-                                 field will default to its zero value",
-                                field_name.as_str()
-                            ),
-                            span,
-                        ));
                     }
                 }
             }
@@ -752,6 +776,7 @@ impl SkeletonBuilder {
         if capture_frame.is_some() {
             senv.capture_types.pop();
         }
+        self.class_accessor_names.insert(ty, accessor_names.clone());
         self.current_class_own_methods = saved_own_method_names;
         if let Some(scope) = scope.as_deref() {
             self.rewrite_local_class_method_captures(
@@ -1137,8 +1162,10 @@ impl SkeletonBuilder {
             let mut closure_names: Vec<(Atom, CoreSpan)> = Vec::new();
             let mut touched: Vec<Atom> = Vec::new();
             let static_accessor = is_static
-                && (method.name.as_str().starts_with("__get_")
-                    || method.name.as_str().starts_with("__set_"));
+                && self
+                    .class_accessor_names
+                    .get(&class_ty)
+                    .is_some_and(|names| names.contains(&method.name));
             let mut rewriter = CaptureRewrite {
                 scope,
                 class_ty,
@@ -1497,14 +1524,11 @@ impl SkeletonBuilder {
             writes: Vec<WriteEntry>,
             closure_depth: u32,
             loops: Vec<u32>,
-            next_loop_id: u32,
         }
         impl Visitor for WriteScan {
             fn visit_stmt(&mut self, stmt: &HirStmt) {
                 if is_loop_stmt(stmt) {
-                    let id = self.next_loop_id;
-                    self.next_loop_id = self.next_loop_id.saturating_add(1);
-                    self.loops.push(id);
+                    self.loops.push(loop_identity(stmt));
                     walk_stmt(self, stmt);
                     self.loops.pop();
                     return;
@@ -1554,14 +1578,11 @@ impl SkeletonBuilder {
             bases: &'a HashMap<TypeId, TypeId>,
             first: HashMap<LocalId, (u32, Vec<u32>)>,
             loops: Vec<u32>,
-            next_loop_id: u32,
         }
         impl Visitor for ConstructionScan<'_> {
             fn visit_stmt(&mut self, stmt: &HirStmt) {
                 if is_loop_stmt(stmt) {
-                    let id = self.next_loop_id;
-                    self.next_loop_id = self.next_loop_id.saturating_add(1);
-                    self.loops.push(id);
+                    self.loops.push(loop_identity(stmt));
                     walk_stmt(self, stmt);
                     self.loops.pop();
                     return;
@@ -1610,21 +1631,15 @@ impl SkeletonBuilder {
         }
         impl AliasState {
             fn roots(&self, id: LocalId) -> Vec<LocalId> {
-                let mut reachable: Vec<LocalId> = Vec::new();
-                let mut seen: HashSet<LocalId> = HashSet::new();
-                let mut stack: Vec<LocalId> = vec![id];
-                while let Some(current) = stack.pop() {
-                    if !seen.insert(current) {
-                        continue;
+                match self.edges.get(&id) {
+                    Some(roots) => {
+                        let mut roots = roots.clone();
+                        roots.sort_by_key(|id| id.raw());
+                        roots.dedup();
+                        roots
                     }
-                    reachable.push(current);
-                    if let Some(next) = self.edges.get(&current) {
-                        stack.extend(next.iter().copied());
-                    }
+                    None => vec![id],
                 }
-                reachable.sort_by_key(|id| id.raw());
-                reachable.dedup();
-                reachable
             }
 
             fn bind(&mut self, id: LocalId, source: LocalId) {
@@ -1634,6 +1649,10 @@ impl SkeletonBuilder {
 
             fn forget(&mut self, id: LocalId) {
                 self.edges.remove(&id);
+            }
+
+            fn set_object(&mut self, id: LocalId, token: LocalId) {
+                self.edges.insert(id, vec![token]);
             }
 
             fn shares(&self, left: LocalId, right: LocalId) -> bool {
@@ -1668,15 +1687,26 @@ impl SkeletonBuilder {
             aliases: Vec<(LocalId, Vec<LocalId>)>,
             ints: Vec<(LocalId, Option<i64>)>,
         }
-        fn alias_effect(entry: &AliasState, exit: &AliasState) -> Vec<(LocalId, Vec<LocalId>)> {
+        fn alias_effect(
+            entry: &AliasState,
+            exit: &AliasState,
+            assigned: &HashSet<LocalId>,
+        ) -> Vec<(LocalId, Vec<LocalId>)> {
             let mut effect: Vec<(LocalId, Vec<LocalId>)> = Vec::new();
             for (id, roots) in &exit.edges {
                 if entry.edges.get(id) != Some(roots) {
                     effect.push((*id, roots.clone()));
                 }
             }
+            for id in assigned {
+                if !effect.iter().any(|(existing, _)| existing == id) {
+                    effect.push((*id, exit.roots(*id)));
+                }
+            }
             for id in entry.edges.keys() {
-                if !exit.edges.contains_key(id) {
+                if !exit.edges.contains_key(id)
+                    && !effect.iter().any(|(existing, _)| existing == id)
+                {
                     effect.push((*id, Vec::new()));
                 }
             }
@@ -1953,8 +1983,8 @@ impl SkeletonBuilder {
             ints: HashMap<LocalId, i64>,
             closure_effects: HashMap<LocalId, ClosureEffect>,
             closure_depth: u32,
+            closure_assigned: Vec<HashSet<LocalId>>,
             loops: Vec<u32>,
-            next_loop_id: u32,
             collect_throws: bool,
             throw_states: Vec<(AliasState, HashMap<LocalId, i64>)>,
         }
@@ -1968,6 +1998,12 @@ impl SkeletonBuilder {
                     loops: self.loops.clone(),
                     aliases: self.aliases.clone(),
                 });
+            }
+
+            fn note_alias_write(&mut self, id: LocalId) {
+                if let Some(frame) = self.closure_assigned.last_mut() {
+                    frame.insert(id);
+                }
             }
 
             fn note_throw(&mut self) {
@@ -2007,13 +2043,15 @@ impl SkeletonBuilder {
             }
 
             fn set_let(&mut self, id: LocalId, narrowed: bool, init: Option<&HirExpr>) {
+                self.note_alias_write(id);
                 match init {
                     Some(HirExpr::Local { id: source, .. }) => self.aliases.bind(id, *source),
                     Some(HirExpr::TypeAssertion { expr, .. }) if narrowed => match expr.as_ref() {
                         HirExpr::Local { id: source, .. } => self.aliases.bind(id, *source),
-                        _ => self.aliases.forget(id),
+                        other => self.aliases.set_object(id, object_token(other)),
                     },
-                    _ => self.aliases.forget(id),
+                    Some(init) => self.aliases.set_object(id, object_token(init)),
+                    None => self.aliases.forget(id),
                 }
                 self.ints.remove(&id);
                 if let Some(HirExpr::Int(value, _)) = init {
@@ -2036,67 +2074,11 @@ impl SkeletonBuilder {
             }
 
             fn eval_int(&self, expr: &HirExpr) -> Option<i64> {
-                match expr {
-                    HirExpr::Int(value, _) => Some(*value),
-                    HirExpr::Local { id, .. } => self.ints.get(id).copied(),
-                    HirExpr::Unary {
-                        op: HirUnaryOp::Neg,
-                        expr,
-                        ..
-                    } => self.eval_int(expr)?.checked_neg(),
-                    HirExpr::Binary { op, lhs, rhs, .. } => {
-                        let lhs = self.eval_int(lhs)?;
-                        let rhs = self.eval_int(rhs)?;
-                        match op {
-                            HirBinaryOp::Add => lhs.checked_add(rhs),
-                            HirBinaryOp::Sub => lhs.checked_sub(rhs),
-                            HirBinaryOp::Mul => lhs.checked_mul(rhs),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                }
+                literal_int(expr, &|id| self.ints.get(&id).copied())
             }
 
             fn eval_cond(&self, expr: &HirExpr) -> Option<bool> {
-                match expr {
-                    HirExpr::Bool(value, _) => Some(*value),
-                    HirExpr::Int(value, _) => Some(*value != 0),
-                    HirExpr::Float(value, _) => {
-                        Some(f64::from_bits(*value) != 0.0 && !f64::from_bits(*value).is_nan())
-                    }
-                    HirExpr::Local { id, .. } => self.ints.get(id).map(|value| *value != 0),
-                    HirExpr::Unary {
-                        op: HirUnaryOp::Not,
-                        expr,
-                        ..
-                    } => Some(!self.eval_cond(expr)?),
-                    HirExpr::Binary { op, lhs, rhs, .. } => match op {
-                        HirBinaryOp::And => Some(self.eval_cond(lhs)? && self.eval_cond(rhs)?),
-                        HirBinaryOp::Or => Some(self.eval_cond(lhs)? || self.eval_cond(rhs)?),
-                        HirBinaryOp::Lt
-                        | HirBinaryOp::Le
-                        | HirBinaryOp::Gt
-                        | HirBinaryOp::Ge
-                        | HirBinaryOp::Eq
-                        | HirBinaryOp::Ne
-                        | HirBinaryOp::StrictEq
-                        | HirBinaryOp::StrictNe => {
-                            let lhs = self.eval_int(lhs)?;
-                            let rhs = self.eval_int(rhs)?;
-                            Some(match op {
-                                HirBinaryOp::Lt => lhs < rhs,
-                                HirBinaryOp::Le => lhs <= rhs,
-                                HirBinaryOp::Gt => lhs > rhs,
-                                HirBinaryOp::Ge => lhs >= rhs,
-                                HirBinaryOp::Eq | HirBinaryOp::StrictEq => lhs == rhs,
-                                _ => lhs != rhs,
-                            })
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                }
+                literal_cond_with(expr, &|id| self.ints.get(&id).copied())
             }
 
             fn join_ints(&mut self, other: &HashMap<LocalId, i64>) {
@@ -2113,10 +2095,12 @@ impl SkeletonBuilder {
                 let entry_aliases = self.aliases.clone();
                 let entry_ints = self.ints.clone();
                 self.closure_depth = self.closure_depth.saturating_add(1);
+                self.closure_assigned.push(HashSet::new());
                 self.visit_stmts(body);
                 self.closure_depth = self.closure_depth.saturating_sub(1);
+                let assigned = self.closure_assigned.pop().unwrap_or_default();
                 let effect = ClosureEffect {
-                    aliases: alias_effect(&entry_aliases, &self.aliases),
+                    aliases: alias_effect(&entry_aliases, &self.aliases, &assigned),
                     ints: int_effect(&entry_ints, &self.ints),
                 };
                 self.aliases = entry_aliases;
@@ -2139,7 +2123,8 @@ impl SkeletonBuilder {
 
             fn bind_closure(&mut self, id: LocalId, expr: &HirExpr) {
                 let effect = self.scan_closure(expr);
-                self.aliases.forget(id);
+                self.note_alias_write(id);
+                self.aliases.set_object(id, object_token(expr));
                 self.ints.remove(&id);
                 self.closure_effects.insert(id, effect);
             }
@@ -2166,10 +2151,8 @@ impl SkeletonBuilder {
                 }
             }
 
-            fn begin_loop(&mut self) {
-                let id = self.next_loop_id;
-                self.next_loop_id = self.next_loop_id.saturating_add(1);
-                self.loops.push(id);
+            fn begin_loop(&mut self, stmt: &HirStmt) {
+                self.loops.push(loop_identity(stmt));
             }
 
             fn end_loop(&mut self) {
@@ -2237,7 +2220,6 @@ impl SkeletonBuilder {
                     self.visit_expr(cond);
                     return;
                 }
-                let body_next = self.next_loop_id;
                 let may_skip = match iter {
                     Some(iter) => !iter_definitely_non_empty(iter),
                     None => match cond_before {
@@ -2248,9 +2230,6 @@ impl SkeletonBuilder {
                 let entry_aliases = self.aliases.clone();
                 let entry_ints = self.ints.clone();
                 let mutation_base = self.mutations.len();
-                self.next_loop_id = body_next;
-                self.aliases = entry_aliases.clone();
-                self.ints = entry_ints.clone();
                 self.run_loop_body(binding, iter, cond_before, body, cond_after);
                 let mut exit_aliases = self.aliases.clone();
                 let mut exit_ints = self.ints.clone();
@@ -2258,7 +2237,6 @@ impl SkeletonBuilder {
                     let observed = self.mutations.len() - mutation_base;
                     let mut merge_site = Some((mutation_base, observed));
                     loop {
-                        self.next_loop_id = body_next;
                         self.aliases = exit_aliases.clone();
                         self.ints = exit_ints.clone();
                         self.run_loop_body(binding, iter, cond_before, body, cond_after);
@@ -2355,12 +2333,12 @@ impl SkeletonBuilder {
                         }
                     }
                     HirStmt::While { cond, body } => {
-                        self.begin_loop();
+                        self.begin_loop(stmt);
                         self.run_loop(None, None, Some(cond), body, None);
                         self.end_loop();
                     }
                     HirStmt::DoWhile { body, cond } => {
-                        self.begin_loop();
+                        self.begin_loop(stmt);
                         self.run_loop(None, None, None, body, Some(cond));
                         self.end_loop();
                     }
@@ -2379,7 +2357,7 @@ impl SkeletonBuilder {
                         iter,
                         body,
                     } => {
-                        self.begin_loop();
+                        self.begin_loop(stmt);
                         self.run_loop(Some(*binding), Some(iter), None, body, None);
                         self.end_loop();
                     }
@@ -2504,15 +2482,18 @@ impl SkeletonBuilder {
                         if let Some(finally) = finally {
                             self.aliases = after.clone();
                             self.ints.clone_from(&after_ints);
-                            if handled && abrupt && !transfers && !stmt_may_return(body) {
-                                if let Some((catch_aliases, catch_ints)) = &caught {
-                                    self.aliases = catch_aliases.clone();
-                                    self.ints.clone_from(catch_ints);
-                                }
-                                for (aliases, ints) in &escaping {
-                                    self.aliases.join(aliases);
-                                    self.join_ints(ints);
-                                }
+                            if handled
+                                && abrupt
+                                && !transfers
+                                && !stmt_may_return(body)
+                                && let Some((catch_aliases, catch_ints)) = &caught
+                            {
+                                self.aliases = catch_aliases.clone();
+                                self.ints.clone_from(catch_ints);
+                            }
+                            for (aliases, ints) in &escaping {
+                                self.aliases.join(aliases);
+                                self.join_ints(ints);
                             }
                             self.collect_throws = true;
                             self.visit_stmt(finally);
@@ -2571,12 +2552,13 @@ impl SkeletonBuilder {
                             } else {
                                 self.visit_expr(value);
                                 self.closure_effects.remove(id);
+                                self.note_alias_write(*id);
                                 match value.as_ref() {
                                     HirExpr::Local { id: source, .. } => {
                                         self.aliases.bind(*id, *source);
                                         self.inherit_closure_effect(*id, value);
                                     }
-                                    _ => self.aliases.forget(*id),
+                                    other => self.aliases.set_object(*id, object_token(other)),
                                 }
                                 self.set_int(*id, None);
                                 if let HirExpr::Int(value, _) = value.as_ref() {
@@ -2680,7 +2662,6 @@ impl SkeletonBuilder {
             writes: Vec::new(),
             closure_depth: 0,
             loops: Vec::new(),
-            next_loop_id: 0,
         };
         for stmt in body {
             scan.visit_stmt(stmt);
@@ -2691,8 +2672,8 @@ impl SkeletonBuilder {
             ints: HashMap::new(),
             closure_effects: HashMap::new(),
             closure_depth: 0,
+            closure_assigned: Vec::new(),
             loops: Vec::new(),
-            next_loop_id: 0,
             collect_throws: false,
             throw_states: Vec::new(),
         };
@@ -2704,7 +2685,6 @@ impl SkeletonBuilder {
             bases: &bases,
             first: HashMap::new(),
             loops: Vec::new(),
-            next_loop_id: 0,
         };
         for stmt in body {
             constructions.visit_stmt(stmt);
@@ -2878,7 +2858,212 @@ impl SkeletonBuilder {
                 ));
                 continue;
             }
+            let declaration_count = senv.program.decl_count();
+            let diagnostic_count = senv.diagnostics.len();
             let walked = self.walk_expr(senv, value, scope);
+            let mut walked = walked;
+            if let Some(field_ty) = field_ty {
+                if let Some(Type::Array { element }) = senv.types.resolve(field_ty) {
+                    self.array_literal_hints
+                        .insert(value.span().start, *element);
+                }
+                crate::skeleton::coerce_array_literal_to_declared(
+                    &mut walked,
+                    field_ty,
+                    senv.types,
+                );
+            }
+            if field_init_throw_escapes(&walked, senv.types) {
+                senv.report_unsupported(
+                    "E0416",
+                    format!(
+                        "the initializer of `{display_name}` contains a closure that throws, and a \
+                         field initializer cannot propagate an error; move the initializer into the \
+                         constructor, or handle the error inside the closure"
+                    )
+                    .as_str(),
+                    value.span(),
+                );
+                continue;
+            }
+            if field_init_calls_a_closure_without_a_return_type(&walked, senv.types) {
+                senv.report_unsupported(
+                    "E0416",
+                    format!(
+                        "the initializer of `{display_name}` calls a closure whose return type \
+                         cannot be inferred, so the AOT lowering cannot type the error slots of its \
+                         `try` statements and the generated crate would not compile; annotate the \
+                         closure's return type, or move the initializer into the constructor"
+                    )
+                    .as_str(),
+                    value.span(),
+                );
+                continue;
+            }
+            if field_init_iterates_over_an_untyped_value(&walked, senv.types) {
+                senv.report_unsupported(
+                    "E0416",
+                    format!(
+                        "the initializer of `{display_name}` iterates over a value the AOT \
+                         frontend cannot type (for example an array spread whose element type is \
+                         unknown), so the generated crate would not compile; give the iterated \
+                         value a concrete array type, or move the loop into the constructor"
+                    )
+                    .as_str(),
+                    value.span(),
+                );
+                continue;
+            }
+            let unannotated_arrows: Vec<CoreSpan> = senv
+                .diagnostics
+                .iter()
+                .skip(diagnostic_count)
+                .filter(|diagnostic| {
+                    diagnostic.code.as_str() == RETURN_TYPE_INFERENCE_CODE
+                        && diagnostic.severity == Severity::Warning
+                })
+                .map(|diagnostic| diagnostic.span)
+                .collect();
+            if let Some(defect) = field_init_declares_a_closure_without_a_return_type(
+                &walked,
+                senv.types,
+                senv.program,
+                &unannotated_arrows,
+            ) {
+                let message = match defect {
+                    DeclarationDefect::UninferrableReturnType => format!(
+                        "the initializer of `{display_name}` declares a closure whose return type \
+                         cannot be inferred, so the AOT lowering cannot type the error slots of its \
+                         `try` statements and the generated crate would not compile; annotate the \
+                         closure's return type, or move the initializer into the constructor"
+                    ),
+                    DeclarationDefect::ReturnValueDoesNotFitTheReturnType => format!(
+                        "the initializer of `{display_name}` selects between closures with a ternary, \
+                         and one of them returns a value its annotated return type cannot hold, so \
+                         the generated crate would not compile; make every returned value match the \
+                         annotated return type, or move the initializer into the constructor"
+                    ),
+                    DeclarationDefect::VoidValueWrapperUse => format!(
+                        "the initializer of `{display_name}` selects between closures with a ternary, \
+                         and the value of that closure is used even though its return type is `void`, \
+                         so the generated crate would not compile; call it as a statement and return a \
+                         value of the declared type instead"
+                    ),
+                    DeclarationDefect::NullishResultDoesNotFitTheDeclaredType { source } => {
+                        match describe_nullish_kinds(nullish_kinds_of(senv.types, source)) {
+                            Some(kinds) => format!(
+                                "the initializer of `{display_name}` stores a closure value whose \
+                                 declared return type may be {kinds}, where the surrounding type \
+                                 cannot hold {kinds} or cannot be represented in Rust, so the \
+                                 generated crate would not compile; handle the nullish case first, \
+                                 or declare the local with a type the AOT frontend can represent"
+                            ),
+                            None => format!(
+                                "the initializer of `{display_name}` stores a closure value whose \
+                                 declared return type cannot be represented in Rust, so the \
+                                 generated crate would not compile; declare the local with a type \
+                                 the AOT frontend can represent"
+                            ),
+                        }
+                    }
+                    DeclarationDefect::NullishKindDoesNotMatchTheDeclaredType {
+                        source,
+                        target,
+                        can_produce,
+                    } => {
+                        let source_desc =
+                            describe_nullish_kinds(source).unwrap_or("a nullish value");
+                        let missing = describe_nullish_kinds(missing_nullish_kinds(source, target))
+                            .unwrap_or("the nullish value");
+                        let stored_as =
+                            describe_nullish_kinds(target).unwrap_or("the other nullish kind");
+                        if can_produce {
+                            format!(
+                                "the initializer of `{display_name}` stores a closure value whose \
+                                 declared return type may be {source_desc}, where the declared \
+                                 local's type cannot hold {missing} as the same nullish kind, so a \
+                                 stored {missing} would be represented as {stored_as} and the \
+                                 generated crate would compute a different result; handle the \
+                                 nullish case first, or declare the local with the same nullish kind"
+                            )
+                        } else {
+                            format!(
+                                "the initializer of `{display_name}` stores a closure value whose \
+                                 declared return type may be {source_desc}, where the declared \
+                                 local's type cannot hold {missing} as the same nullish kind, so a \
+                                 stored {missing} cannot be represented correctly; the closure's \
+                                 body never produces {missing}, so the generated crate would \
+                                 compute the same result; handle the nullish case first, or declare \
+                                 the local with the same nullish kind"
+                            )
+                        }
+                    }
+                    DeclarationDefect::ValueThatIsNotCallable(defect) => callee_defect_message(
+                        defect,
+                        &format!("the initializer of `{display_name}`"),
+                    ),
+                };
+                senv.report_unsupported("E0416", message.as_str(), value.span());
+                continue;
+            }
+            if field_init_returns_a_nullish_value_the_ret_cannot_hold(&walked, senv.types) {
+                senv.report_unsupported(
+                    "E0416",
+                    format!(
+                        "the initializer of `{display_name}` returns a `void` or possibly-`undefined` \
+                         value where the enclosing closure's annotated return type cannot hold it, so \
+                         the generated crate would not compile; return a value of the declared type \
+                         instead"
+                    )
+                    .as_str(),
+                    value.span(),
+                );
+                continue;
+            }
+            let lifts_a_throwing_generator = field_init_lifts_a_throwing_generator(
+                &senv.program.declarations[declaration_count..],
+                senv.types,
+            );
+            let async_marks: Vec<CoreSpan> = senv
+                .diagnostics
+                .iter()
+                .skip(diagnostic_count)
+                .filter(|diagnostic| {
+                    diagnostic.code.as_str() == "E0502" && diagnostic.severity == Severity::Warning
+                })
+                .map(|diagnostic| diagnostic.span)
+                .collect();
+            let lowers_an_unannotated_async_closure =
+                field_init_lowers_an_unannotated_async_closure(&walked, &async_marks, senv.types);
+            if lifts_a_throwing_generator {
+                senv.report_unsupported(
+                    "E0416",
+                    format!(
+                        "the initializer of `{display_name}` declares a generator whose body \
+                         throws; this AOT target lowers such a generator into a wrapper the field \
+                         initializer cannot represent, so the generated crate would not compile; \
+                         move the generator out of the initializer, or handle the error inside it"
+                    )
+                    .as_str(),
+                    value.span(),
+                );
+                continue;
+            }
+            if lowers_an_unannotated_async_closure {
+                senv.report_unsupported(
+                    "E0416",
+                    format!(
+                        "the initializer of `{display_name}` declares an async function whose \
+                         return type cannot be inferred; this AOT target lowers such a function \
+                         into a closure value the field initializer cannot represent, so the \
+                         generated crate would not compile; annotate the async function's return \
+                         type, or move it out of the initializer"
+                    )
+                    .as_str(),
+                    value.span(),
+                );
+                continue;
+            }
             if field_init_reads_the_instance(&walked) {
                 senv.report_unsupported(
                     "E0419",
@@ -2948,8 +3133,10 @@ impl SkeletonBuilder {
             if !is_static {
                 continue;
             }
-            if method.name.as_str().starts_with("__get_")
-                || method.name.as_str().starts_with("__set_")
+            if self
+                .class_accessor_names
+                .get(&hir_class.ty)
+                .is_some_and(|names| names.contains(&method.name))
             {
                 continue;
             }
@@ -3333,6 +3520,8 @@ impl SkeletonBuilder {
         self.type_param_stack.pop();
         self.strict = prev_strict;
 
+        report_calls_of_values_that_are_not_callable(senv, &body);
+
         let ret = if value.return_type.is_none() {
             Self::infer_or_report_return_ty(
                 &body,
@@ -3342,7 +3531,7 @@ impl SkeletonBuilder {
                 senv,
             )
         } else {
-            ret
+            crate::expr::widen_absent_optional_return(ret, &body, senv.types)
         };
         self.class_method_rets
             .insert((class_ty, method_name.clone(), md.r#static), ret);
@@ -3449,13 +3638,12 @@ impl SkeletonBuilder {
     ) {
         let mut ty = ty;
         let mut init = init;
-        if let Some(HirExpr::ArrayLiteral { ty: arr_ty, .. }) = init.as_mut()
-            && matches!(
-                senv.types.resolve(ty),
-                Some(ts_aot_core::Type::Array { .. })
-            )
+        if matches!(
+            senv.types.resolve(ty),
+            Some(ts_aot_core::Type::Array { .. })
+        ) && let Some(init_expr) = init.as_mut()
         {
-            *arr_ty = ty;
+            crate::skeleton::coerce_array_literal_to_declared(init_expr, ty, senv.types);
         }
         let generic_class = matches!(
             &init,
@@ -3870,6 +4058,190 @@ fn collect_class_parents(decls: &[HirDecl]) -> HashMap<TypeId, TypeId> {
     out
 }
 
+fn field_init_returns_a_nullish_value_the_ret_cannot_hold(
+    expr: &HirExpr,
+    types: &TypeTable,
+) -> bool {
+    struct NullishReturnScan<'a> {
+        types: &'a TypeTable,
+        wrappers: HashMap<LocalId, TypeId>,
+        found: bool,
+    }
+    impl Visitor for NullishReturnScan<'_> {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.found {
+                return;
+            }
+            if let HirExpr::Closure { ty, body, .. } = expr {
+                if let Some(ret) = closure_ret(*ty, self.types)
+                    && !matches!(self.types.resolve(ret), Some(Type::Void))
+                    && body_returns_a_nullish_value_the_ret_cannot_hold(
+                        body,
+                        ret,
+                        self.types,
+                        &mut self.wrappers,
+                    )
+                {
+                    self.found = true;
+                    return;
+                }
+                for stmt in body {
+                    self.visit_stmt(stmt);
+                    if self.found {
+                        return;
+                    }
+                }
+                return;
+            }
+            walk_expr(self, expr);
+        }
+
+        fn visit_stmt(&mut self, stmt: &HirStmt) {
+            if !self.found {
+                walk_stmt(self, stmt);
+            }
+        }
+    }
+    let mut scan = NullishReturnScan {
+        types,
+        wrappers: HashMap::new(),
+        found: false,
+    };
+    scan.visit_expr(expr);
+    scan.found
+}
+
+fn body_returns_a_nullish_value_the_ret_cannot_hold(
+    stmts: &[HirStmt],
+    ret: TypeId,
+    types: &TypeTable,
+    wrappers: &mut HashMap<LocalId, TypeId>,
+) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| stmt_returns_a_nullish_value_the_ret_cannot_hold(stmt, ret, types, wrappers))
+}
+
+fn stmt_returns_a_nullish_value_the_ret_cannot_hold(
+    stmt: &HirStmt,
+    ret: TypeId,
+    types: &TypeTable,
+    wrappers: &mut HashMap<LocalId, TypeId>,
+) -> bool {
+    match stmt {
+        HirStmt::Let {
+            id,
+            init: Some(init),
+            ..
+        } => {
+            if let Some(source) = nullish_wrapper_ret(init, types) {
+                wrappers.insert(*id, source);
+            }
+            false
+        }
+        HirStmt::Return {
+            value: Some(value), ..
+        } => returned_value_carries_a_nullish_the_ret_cannot_hold(types, ret, value, wrappers),
+        HirStmt::Block(stmts) => {
+            body_returns_a_nullish_value_the_ret_cannot_hold(stmts, ret, types, wrappers)
+        }
+        HirStmt::If {
+            then, otherwise, ..
+        } => {
+            stmt_returns_a_nullish_value_the_ret_cannot_hold(then, ret, types, wrappers)
+                || otherwise.as_deref().is_some_and(|otherwise| {
+                    stmt_returns_a_nullish_value_the_ret_cannot_hold(
+                        otherwise, ret, types, wrappers,
+                    )
+                })
+        }
+        HirStmt::While { body, .. }
+        | HirStmt::DoWhile { body, .. }
+        | HirStmt::ForOf { body, .. }
+        | HirStmt::ForAwaitOf { body, .. }
+        | HirStmt::ForIn { body, .. } => {
+            stmt_returns_a_nullish_value_the_ret_cannot_hold(body, ret, types, wrappers)
+        }
+        HirStmt::Switch { cases, .. } => cases.iter().any(|case| {
+            body_returns_a_nullish_value_the_ret_cannot_hold(&case.body, ret, types, wrappers)
+        }),
+        HirStmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            stmt_returns_a_nullish_value_the_ret_cannot_hold(body, ret, types, wrappers)
+                || catch.as_ref().is_some_and(|clause| {
+                    stmt_returns_a_nullish_value_the_ret_cannot_hold(
+                        &clause.body,
+                        ret,
+                        types,
+                        wrappers,
+                    )
+                })
+                || finally.as_deref().is_some_and(|finally| {
+                    stmt_returns_a_nullish_value_the_ret_cannot_hold(finally, ret, types, wrappers)
+                })
+        }
+        HirStmt::Expr { .. }
+        | HirStmt::Let { .. }
+        | HirStmt::Return { value: None }
+        | HirStmt::Break { .. }
+        | HirStmt::Continue { .. }
+        | HirStmt::Throw { .. }
+        | HirStmt::Decl(_) => false,
+    }
+}
+
+fn returned_value_carries_a_nullish_the_ret_cannot_hold(
+    types: &TypeTable,
+    ret: TypeId,
+    value: &HirExpr,
+    wrappers: &HashMap<LocalId, TypeId>,
+) -> bool {
+    let value_ty = call_of_a_nullish_wrapper(value, wrappers).unwrap_or_else(|| value.ty());
+    if types.resolve(ret) == types.resolve(value_ty) || ret_admits_a_void_value(types, ret) {
+        return false;
+    }
+    matches!(value, HirExpr::Undefined(_)) || ret_admits_a_void_value(types, value_ty)
+}
+
+fn ret_admits_a_void_value(types: &TypeTable, ret: TypeId) -> bool {
+    match types.resolve(ret) {
+        Some(Type::Void) => true,
+        Some(Type::Optional { nullish, .. }) => nullish.undefined,
+        Some(Type::Union { variants }) => variants
+            .iter()
+            .any(|variant| ret_admits_a_void_value(types, *variant)),
+        _ => false,
+    }
+}
+
+fn body_references_a_local(body: &HirStmt, binding: LocalId) -> bool {
+    struct BindingScan {
+        binding: LocalId,
+        found: bool,
+    }
+    impl Visitor for BindingScan {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.found {
+                return;
+            }
+            if matches!(expr, HirExpr::Local { id, .. } if id.raw() == self.binding.raw()) {
+                self.found = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = BindingScan {
+        binding,
+        found: false,
+    };
+    scan.visit_stmt(body);
+    scan.found
+}
+
 fn field_init_reads_the_instance(expr: &HirExpr) -> bool {
     struct ReceiverScan {
         found: bool,
@@ -3891,6 +4263,4195 @@ fn field_init_reads_the_instance(expr: &HirExpr) -> bool {
     let mut scan = ReceiverScan { found: false };
     scan.visit_expr(expr);
     scan.found
+}
+
+fn field_init_throw_escapes(expr: &HirExpr, types: &TypeTable) -> bool {
+    let mut scan = ThrowEscapeScan::new(types);
+    scan.expr_throws(expr) || scan.stores_a_throwing_closure(expr)
+}
+
+fn field_init_iterates_over_an_untyped_value(expr: &HirExpr, types: &TypeTable) -> bool {
+    struct IterableScan<'a> {
+        types: &'a TypeTable,
+        sparse: HashSet<LocalId>,
+        found: bool,
+    }
+    impl IterableScan<'_> {
+        fn element_is_aggregate(&self, iter: &HirExpr) -> bool {
+            matches!(
+                self.types.resolve(iter.ty()),
+                Some(Type::Array { element })
+                    if matches!(self.types.resolve(*element), Some(Type::Array { .. }))
+            )
+        }
+    }
+    impl Visitor for IterableScan<'_> {
+        fn visit_stmt(&mut self, stmt: &HirStmt) {
+            if self.found {
+                return;
+            }
+            if let HirStmt::Let {
+                id,
+                init: Some(init),
+                ..
+            } = stmt
+                && is_a_sparse_array_literal(init)
+            {
+                self.sparse.insert(*id);
+            }
+            if let HirStmt::ForOf {
+                binding,
+                iter,
+                body,
+            }
+            | HirStmt::ForAwaitOf {
+                binding,
+                iter,
+                body,
+            }
+            | HirStmt::ForIn {
+                binding,
+                iter,
+                body,
+            } = stmt
+            {
+                let untyped = match iter {
+                    HirExpr::Unit(_) | HirExpr::Sequence { .. } => true,
+                    HirExpr::ArrayLiteral { elements, .. } => {
+                        elements.is_empty() || elements_hold_a_hole(elements)
+                    }
+                    HirExpr::Local { id, .. } => self.sparse.contains(id),
+                    _ => false,
+                };
+                let aggregate_binding = matches!(iter, HirExpr::ArrayLiteral { .. })
+                    && self.element_is_aggregate(iter)
+                    && body_references_a_local(body, *binding);
+                let array_iterable = match iter {
+                    HirExpr::ArrayLiteral { elements, .. } => !elements_hold_a_hole(elements),
+                    _ => matches!(self.types.resolve(iter.ty()), Some(Type::Array { .. })),
+                };
+                let for_in_refused = matches!(stmt, HirStmt::ForIn { .. })
+                    && (!array_iterable || body_references_a_local(body, *binding));
+                if untyped || aggregate_binding || for_in_refused {
+                    self.found = true;
+                    return;
+                }
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut scan = IterableScan {
+        types,
+        sparse: HashSet::new(),
+        found: false,
+    };
+    scan.visit_expr(expr);
+    scan.found
+}
+
+fn elements_hold_a_hole(elements: &[HirExpr]) -> bool {
+    elements
+        .iter()
+        .any(|element| matches!(element, HirExpr::Undefined(_) | HirExpr::Unit(_)))
+}
+
+fn is_a_sparse_array_literal(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::ArrayLiteral { elements, .. } => elements_hold_a_hole(elements),
+        HirExpr::TypeAssertion { expr, .. } => is_a_sparse_array_literal(expr),
+        _ => false,
+    }
+}
+
+fn field_init_calls_a_closure_without_a_return_type(expr: &HirExpr, types: &TypeTable) -> bool {
+    struct LocalInitScan {
+        inits: HashMap<LocalId, HirExpr>,
+    }
+    impl Visitor for LocalInitScan {
+        fn visit_stmt(&mut self, stmt: &HirStmt) {
+            if let HirStmt::Let {
+                id,
+                init: Some(init),
+                ..
+            } = stmt
+            {
+                self.inits.insert(*id, init.clone());
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    struct UninferredCalleeScan<'a> {
+        types: &'a TypeTable,
+        inits: &'a HashMap<LocalId, HirExpr>,
+        found: bool,
+    }
+    impl UninferredCalleeScan<'_> {
+        fn cannot_be_typed(&self, expr: &HirExpr, seen: &mut Vec<LocalId>) -> bool {
+            match expr {
+                HirExpr::Closure { .. } => closure_call_cannot_be_typed(expr, self.types),
+                HirExpr::Local { id, .. } => self.local_cannot_be_typed(*id, seen),
+                HirExpr::TypeAssertion { expr, .. } => self.cannot_be_typed(expr, seen),
+                HirExpr::Sequence { exprs, .. } => exprs
+                    .last()
+                    .is_some_and(|last| self.cannot_be_typed(last, seen)),
+                HirExpr::OptionalChain { base, .. } => self.cannot_be_typed(base, seen),
+                _ => false,
+            }
+        }
+
+        fn local_cannot_be_typed(&self, id: LocalId, seen: &mut Vec<LocalId>) -> bool {
+            if seen.contains(&id) {
+                return false;
+            }
+            let Some(init) = self.inits.get(&id) else {
+                return false;
+            };
+            seen.push(id);
+            let untypable = self.cannot_be_typed(init, seen);
+            seen.pop();
+            untypable
+        }
+
+        fn callee_cannot_be_typed(&self, callee: &HirCallee, seen: &mut Vec<LocalId>) -> bool {
+            match callee {
+                HirCallee::Indirect(inner) => self.cannot_be_typed(inner, seen),
+                HirCallee::Closure(id) => self.local_cannot_be_typed(*id, seen),
+                HirCallee::Function(_) | HirCallee::Runtime { .. } => false,
+            }
+        }
+    }
+    impl Visitor for UninferredCalleeScan<'_> {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.found {
+                return;
+            }
+            if let HirExpr::Call { callee, .. } = expr
+                && self.callee_cannot_be_typed(callee, &mut Vec::new())
+            {
+                self.found = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut local_inits = LocalInitScan {
+        inits: HashMap::new(),
+    };
+    local_inits.visit_expr(expr);
+    let mut scan = UninferredCalleeScan {
+        types,
+        inits: &local_inits.inits,
+        found: false,
+    };
+    scan.visit_expr(expr);
+    scan.found
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeclarationDefect {
+    UninferrableReturnType,
+    ReturnValueDoesNotFitTheReturnType,
+    VoidValueWrapperUse,
+    NullishResultDoesNotFitTheDeclaredType {
+        source: TypeId,
+    },
+    NullishKindDoesNotMatchTheDeclaredType {
+        source: NullishKinds,
+        target: NullishKinds,
+        can_produce: bool,
+    },
+    ValueThatIsNotCallable(CalleeDefect),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalleeDefect {
+    NotAFunction,
+    NotAConstructor,
+    ConstructsACallResult,
+    StringKeyedCallee,
+    OptionalIndexedCallee,
+    OptionalIndexOutOfBounds,
+    IndexedNullishCallee,
+    UntypedIndexedCallee,
+    UntypedCallee,
+    UnresolvedGlobal,
+}
+
+fn callee_defect_message(defect: CalleeDefect, subject: &str) -> String {
+    match defect {
+        CalleeDefect::NotAFunction => format!(
+            "{subject} calls a value that is not a function, so the generated crate would not \
+             compile; call a function directly, or give the callee an explicit function type"
+        ),
+        CalleeDefect::NotAConstructor => format!(
+            "{subject} constructs a value that is not a constructor, so the generated crate would \
+             not compile; construct a class directly"
+        ),
+        CalleeDefect::ConstructsACallResult => format!(
+            "{subject} constructs the result of a call, so the generated crate would not compile; \
+             construct a class directly"
+        ),
+        CalleeDefect::StringKeyedCallee => format!(
+            "{subject} calls a member through a string key, which this AOT target cannot resolve \
+             to a function, so the generated crate would not compile; call the member with a static \
+             name, or store the function in a local"
+        ),
+        CalleeDefect::OptionalIndexedCallee => format!(
+            "{subject} calls through an optional index whose result may be nullish (the indexed \
+             value is not known to be present, or the element may be nullish), which this AOT \
+             target cannot represent, so the generated crate would not compile; handle the nullish \
+             case first, or read the element into a local of a non-optional type"
+        ),
+        CalleeDefect::OptionalIndexOutOfBounds => format!(
+            "{subject} calls through an optional index of an array that is known to hold fewer \
+             elements than the index reads, which this AOT target cannot represent without a \
+             bounds panic, so the generated crate would panic; handle the missing element first, \
+             or pass an array that holds the indexed element"
+        ),
+        CalleeDefect::IndexedNullishCallee => format!(
+            "{subject} calls an index of a value that may be nullish, which this AOT target cannot \
+             represent, so the generated crate would not compile; handle the nullish case first, or \
+             read the element into a local of a non-optional type"
+        ),
+        CalleeDefect::UntypedIndexedCallee => format!(
+            "{subject} reads an element of a value whose type the AOT frontend cannot determine, \
+             so the generated crate would not compile; annotate the value with the array type it \
+             holds (an object-literal field or a parameter needs an explicit type)"
+        ),
+        CalleeDefect::UntypedCallee => format!(
+            "{subject} calls a local whose value the AOT frontend cannot type, so the generated \
+             crate would not compile; call the function directly, or give the callee an explicit \
+             function type"
+        ),
+        CalleeDefect::UnresolvedGlobal => format!(
+            "{subject} calls a name the AOT frontend cannot resolve to a function, so the \
+             generated crate would not compile; declare the function, or call a function directly"
+        ),
+    }
+}
+
+fn field_init_declares_a_closure_without_a_return_type(
+    expr: &HirExpr,
+    types: &TypeTable,
+    program: &HirProgram,
+    unannotated_arrows: &[CoreSpan],
+) -> Option<DeclarationDefect> {
+    struct DeclarationScan<'a> {
+        types: &'a TypeTable,
+        program: &'a HirProgram,
+        enclosing_arrow_unannotated: bool,
+        void_wrappers: HashMap<LocalId, TypeId>,
+        void_locals: HashSet<LocalId>,
+        nullish_wrappers: HashMap<LocalId, TypeId>,
+        nullish_can_produce: HashMap<LocalId, bool>,
+        defect: Option<DeclarationDefect>,
+    }
+    impl Visitor for DeclarationScan<'_> {
+        fn visit_stmt(&mut self, stmt: &HirStmt) {
+            if self.defect.is_some() {
+                return;
+            }
+            if let HirStmt::Let {
+                id,
+                ty,
+                init: Some(init),
+                ..
+            } = stmt
+            {
+                if let Some(defect) = declaration_holds_a_closure_that_cannot_be_typed(
+                    init,
+                    self.types,
+                    self.enclosing_arrow_unannotated,
+                ) {
+                    self.defect = Some(defect);
+                    return;
+                }
+                let nullish_ret = nullish_wrapper_ret(init, self.types).or_else(|| {
+                    stored_closure_ret(init, self.types)
+                        .filter(|ret| closure_ret_needs_a_store_check(self.types, *ret))
+                });
+                if let Some(ret) = nullish_ret {
+                    self.nullish_wrappers.insert(*id, ret);
+                    self.nullish_can_produce.insert(
+                        *id,
+                        nullish_wrapper_can_produce(
+                            init,
+                            nullish_kinds_of(self.types, ret),
+                            self.types,
+                            self.program,
+                        ),
+                    );
+                }
+                if let Some(ret) = void_wrapper_ret(init, self.types) {
+                    self.void_wrappers.insert(*id, ret);
+                }
+                if matches!(self.types.resolve(*ty), Some(Type::Void)) {
+                    self.void_locals.insert(*id);
+                }
+            }
+            if stmt_uses_a_void_wrapper_as_a_value(
+                stmt,
+                &self.void_wrappers,
+                &self.nullish_wrappers,
+                &self.void_locals,
+                self.types,
+            ) {
+                self.defect = Some(DeclarationDefect::VoidValueWrapperUse);
+                return;
+            }
+            if let HirStmt::Let {
+                ty,
+                init: Some(init),
+                ..
+            } = stmt
+                && let Some(ret) = call_of_a_nullish_wrapper(init, &self.nullish_wrappers)
+                && declared_type_cannot_hold(self.types, *ty, ret)
+            {
+                let can_produce = nullish_wrapper_local(init, &self.nullish_wrappers)
+                    .and_then(|wrapper| self.nullish_can_produce.get(&wrapper).copied())
+                    .unwrap_or(true);
+                let defect =
+                    if let Some((source, target)) = nullish_kind_mismatch(self.types, *ty, ret) {
+                        DeclarationDefect::NullishKindDoesNotMatchTheDeclaredType {
+                            source,
+                            target,
+                            can_produce,
+                        }
+                    } else {
+                        DeclarationDefect::NullishResultDoesNotFitTheDeclaredType { source: ret }
+                    };
+                self.defect = Some(defect);
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let enclosing_arrow_unannotated = enclosing_arrow_is_unannotated(expr, unannotated_arrows);
+    let mut scan = DeclarationScan {
+        types,
+        program,
+        enclosing_arrow_unannotated,
+        void_wrappers: HashMap::new(),
+        void_locals: HashSet::new(),
+        nullish_wrappers: HashMap::new(),
+        nullish_can_produce: HashMap::new(),
+        defect: None,
+    };
+    scan.visit_expr(expr);
+    if let Some(defect) = scan.defect {
+        return Some(defect);
+    }
+    field_init_calls_a_value_that_is_not_callable(expr, types, program, enclosing_arrow_unannotated)
+        .map(DeclarationDefect::ValueThatIsNotCallable)
+}
+
+fn callable_value(ty: TypeId, types: &TypeTable) -> bool {
+    match types.resolve(ty) {
+        None | Some(Type::Error | Type::GenericParam { .. }) => true,
+        Some(Type::Fn { .. }) => true,
+        Some(Type::Optional { inner, .. }) => callable_value(*inner, types),
+        _ => false,
+    }
+}
+
+fn optional_call_result_ty(expr: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    let HirExpr::Call {
+        callee: HirCallee::Indirect(inner),
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let HirExpr::OptionalChain { base, .. } = inner.as_ref() else {
+        return None;
+    };
+    let fn_ty = match types.resolve(base.ty()) {
+        Some(Type::Fn { .. }) => base.ty(),
+        Some(Type::Optional { inner: fn_ty, .. }) => *fn_ty,
+        _ => return None,
+    };
+    match types.resolve(fn_ty) {
+        Some(Type::Fn { ret, .. }) => Some(*ret),
+        _ => None,
+    }
+}
+
+fn indirect_callee_defect(
+    inner: &HirExpr,
+    types: &TypeTable,
+    program: &HirProgram,
+    inits: &HashMap<LocalId, HirExpr>,
+    reassigned: &HashSet<LocalId>,
+    value_is_discarded: bool,
+) -> Option<CalleeDefect> {
+    if let Some(defect) =
+        optional_chain_index_defect(inner, types, program, inits, reassigned, value_is_discarded)
+    {
+        return Some(defect);
+    }
+    match inner {
+        HirExpr::Undefined(_)
+        | HirExpr::Null(_)
+        | HirExpr::Unit(_)
+        | HirExpr::Bool(..)
+        | HirExpr::Int(..)
+        | HirExpr::Float(..)
+        | HirExpr::String(..)
+        | HirExpr::ArrayLiteral { .. }
+        | HirExpr::ObjectLiteral { .. }
+        | HirExpr::Template { .. }
+        | HirExpr::RegExp { .. }
+        | HirExpr::BigInt { .. } => Some(CalleeDefect::NotAFunction),
+        HirExpr::Index { owner, index, .. } => indexed_callee_defect(inner, owner, index, types),
+        HirExpr::TypeAssertion { expr, .. } => {
+            if let HirExpr::Index { owner, index, .. } = strip_assertions(expr) {
+                if string_keyed_callee(index, types) {
+                    return Some(CalleeDefect::StringKeyedCallee);
+                }
+                if index_owner_is_a_nullable_array(owner, types) {
+                    return Some(indexed_nullable_owner_defect(owner));
+                }
+            }
+            callable_or_not(inner.ty(), types)
+        }
+        HirExpr::Local { id, ty, .. } => local_callee_defect(*id, *ty, types, inits),
+        HirExpr::Call { .. } => match optional_call_result_ty(inner, types) {
+            Some(result) => callable_or_not(result, types),
+            None => callable_or_not(inner.ty(), types),
+        },
+        HirExpr::Global { name, ty, .. } => {
+            let name = name.as_str();
+            if name.contains("::") {
+                return None;
+            }
+            if name.starts_with("__") {
+                let known = (callable_value(*ty, types)
+                    && !matches!(types.resolve(*ty), None | Some(Type::Error)))
+                    || program.declares_hoisted_function(&Atom::from(name))
+                    || program
+                        .find_function_by_qualified_name(&Atom::from(name))
+                        .is_some();
+                if known {
+                    None
+                } else {
+                    Some(CalleeDefect::UnresolvedGlobal)
+                }
+            } else {
+                callable_or_not(*ty, types)
+            }
+        }
+        _ => callable_or_not(inner.ty(), types),
+    }
+}
+
+fn callable_or_not(ty: TypeId, types: &TypeTable) -> Option<CalleeDefect> {
+    if callable_value(ty, types) {
+        None
+    } else {
+        Some(CalleeDefect::NotAFunction)
+    }
+}
+
+fn strip_assertions(expr: &HirExpr) -> &HirExpr {
+    match expr {
+        HirExpr::TypeAssertion { expr, .. } => strip_assertions(expr),
+        _ => expr,
+    }
+}
+
+fn optional_chain_index_defect(
+    inner: &HirExpr,
+    types: &TypeTable,
+    program: &HirProgram,
+    inits: &HashMap<LocalId, HirExpr>,
+    reassigned: &HashSet<LocalId>,
+    value_is_discarded: bool,
+) -> Option<CalleeDefect> {
+    let HirExpr::OptionalChain { base, ty, .. } = strip_assertions(inner) else {
+        return None;
+    };
+    let HirExpr::Index { owner, index, .. } = strip_assertions(base) else {
+        return None;
+    };
+    if index_owner_is_a_nullable_array(owner, types) {
+        return Some(CalleeDefect::OptionalIndexedCallee);
+    }
+    let context = ArrayLiteralContext { program, inits };
+    if literal_index_is_out_of_bounds(owner, index, &context, reassigned) {
+        return Some(CalleeDefect::OptionalIndexOutOfBounds);
+    }
+    match types.resolve(*ty) {
+        None | Some(Type::Error) => untyped_index_defect(owner, types, inits),
+        Some(Type::Optional { .. } | Type::Null | Type::Void) if !value_is_discarded => {
+            Some(CalleeDefect::OptionalIndexedCallee)
+        }
+        _ => None,
+    }
+}
+
+fn untyped_index_defect(
+    owner: &HirExpr,
+    types: &TypeTable,
+    inits: &HashMap<LocalId, HirExpr>,
+) -> Option<CalleeDefect> {
+    if matches!(
+        types.resolve(index_owner_static_ty(owner, types)),
+        Some(Type::Tuple { .. })
+    ) {
+        return None;
+    }
+    if let Some(id) = owner_local_id(owner)
+        && inits.contains_key(&id)
+    {
+        return None;
+    }
+    Some(CalleeDefect::UntypedIndexedCallee)
+}
+
+fn owner_local_id(owner: &HirExpr) -> Option<LocalId> {
+    match strip_assertions(owner) {
+        HirExpr::Local { id, .. } => Some(*id),
+        HirExpr::OptionalChain { base, .. } => owner_local_id(base),
+        _ => None,
+    }
+}
+
+fn index_owner_static_ty(owner: &HirExpr, types: &TypeTable) -> TypeId {
+    let ty = match owner {
+        HirExpr::OptionalChain { base, .. } => base.ty(),
+        other => other.ty(),
+    };
+    match types.resolve(ty) {
+        Some(Type::Optional { inner, .. }) => *inner,
+        _ => ty,
+    }
+}
+
+fn literal_index_is_out_of_bounds(
+    owner: &HirExpr,
+    index: &HirExpr,
+    context: &ArrayLiteralContext<'_>,
+    reassigned: &HashSet<LocalId>,
+) -> bool {
+    let HirExpr::Int(index, _) = index else {
+        return false;
+    };
+    if owner_has_a_reassigned_local(owner, reassigned) {
+        return false;
+    }
+    match array_elements(owner, context, &mut Vec::new(), &mut Vec::new()) {
+        Some(ArrayElements::Absent) => true,
+        Some(ArrayElements::Known(elements)) => {
+            usize::try_from(*index).map_or(true, |index| index >= elements.len())
+        }
+        None => false,
+    }
+}
+
+fn owner_has_a_reassigned_local(owner: &HirExpr, reassigned: &HashSet<LocalId>) -> bool {
+    match strip_assertions(owner) {
+        HirExpr::Local { id, .. } => reassigned.contains(id),
+        HirExpr::OptionalChain { base, .. } => owner_has_a_reassigned_local(base, reassigned),
+        HirExpr::Index { owner, .. } => owner_has_a_reassigned_local(owner, reassigned),
+        _ => false,
+    }
+}
+
+struct ArrayLiteralContext<'a> {
+    program: &'a HirProgram,
+    inits: &'a HashMap<LocalId, HirExpr>,
+}
+
+enum ArrayElements<'a> {
+    Known(&'a [HirExpr]),
+    Absent,
+}
+
+fn array_literal_elements<'a>(
+    owner: &'a HirExpr,
+    context: &ArrayLiteralContext<'a>,
+) -> Option<&'a [HirExpr]> {
+    match array_elements(owner, context, &mut Vec::new(), &mut Vec::new())? {
+        ArrayElements::Known(elements) => Some(elements),
+        ArrayElements::Absent => None,
+    }
+}
+
+fn declared_callee_name(callee: &HirCallee) -> Option<&str> {
+    let HirCallee::Indirect(inner) = callee else {
+        return None;
+    };
+    match strip_assertions(inner) {
+        HirExpr::Global { name, .. } => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn array_elements<'a>(
+    owner: &'a HirExpr,
+    context: &ArrayLiteralContext<'a>,
+    seen: &mut Vec<LocalId>,
+    seen_functions: &mut Vec<&'a str>,
+) -> Option<ArrayElements<'a>> {
+    match owner {
+        HirExpr::TypeAssertion { expr, .. } | HirExpr::OptionalChain { base: expr, .. } => {
+            array_elements(expr, context, seen, seen_functions)
+        }
+        HirExpr::Local { id, .. } => {
+            if seen.contains(id) {
+                return None;
+            }
+            seen.push(*id);
+            array_elements(context.inits.get(id)?, context, seen, seen_functions)
+        }
+        HirExpr::ArrayLiteral { elements, .. } => Some(ArrayElements::Known(elements)),
+        HirExpr::Index { owner, index, .. } => {
+            let elements = match array_elements(owner, context, seen, seen_functions)? {
+                ArrayElements::Known(elements) => elements,
+                ArrayElements::Absent => return Some(ArrayElements::Absent),
+            };
+            let HirExpr::Int(index, _) = strip_assertions(index) else {
+                return None;
+            };
+            let Some(index) = usize::try_from(*index).ok() else {
+                return Some(ArrayElements::Absent);
+            };
+            let Some(element) = elements.get(index) else {
+                return Some(ArrayElements::Absent);
+            };
+            array_elements(element, context, seen, seen_functions)
+        }
+        HirExpr::Field {
+            owner,
+            field,
+            field_name,
+            ..
+        } => {
+            let value = literal_field_value(owner, *field, field_name, context)?;
+            array_elements(value, context, seen, seen_functions)
+        }
+        HirExpr::Call { callee, .. } => {
+            let Some(name) = declared_callee_name(callee) else {
+                let value = returned_value(callee, context)?;
+                return array_elements(value, context, seen, seen_functions);
+            };
+            if seen_functions.contains(&name) {
+                return None;
+            }
+            seen_functions.push(name);
+            let result = returned_value(callee, context)
+                .and_then(|value| array_elements(value, context, seen, seen_functions));
+            seen_functions.pop();
+            result
+        }
+        HirExpr::Binary {
+            op: HirBinaryOp::Coalesce,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if is_nullish_literal(lhs) {
+                return array_elements(rhs, context, seen, seen_functions);
+            }
+            if is_nullish_literal(rhs) {
+                return array_elements(lhs, context, seen, seen_functions);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn is_nullish_literal(expr: &HirExpr) -> bool {
+    matches!(
+        strip_assertions(expr),
+        HirExpr::Null(_) | HirExpr::Undefined(_) | HirExpr::Unit(_)
+    )
+}
+
+fn literal_field_value<'a>(
+    owner: &'a HirExpr,
+    field: FieldId,
+    field_name: &Atom,
+    context: &ArrayLiteralContext<'a>,
+) -> Option<&'a HirExpr> {
+    match resolve_init_chain(owner, context.inits, &mut Vec::new())? {
+        HirExpr::StructLiteral { fields, .. } => fields
+            .iter()
+            .find_map(|(id, value)| (*id == field).then_some(value)),
+        HirExpr::ObjectLiteral { fields, .. } => fields.iter().find_map(|entry| match entry {
+            ts_aot_ir_hir::ObjectLiteralField::Property { name, value } if name == field_name => {
+                Some(value)
+            }
+            _ => None,
+        }),
+        HirExpr::New { ty, .. } => context
+            .program
+            .class_field_inits
+            .get(ty)?
+            .iter()
+            .find_map(|(name, value)| (name == field_name).then_some(value)),
+        _ => None,
+    }
+}
+
+fn returned_value<'a>(
+    callee: &'a HirCallee,
+    context: &ArrayLiteralContext<'a>,
+) -> Option<&'a HirExpr> {
+    let body = match callee {
+        HirCallee::Indirect(inner) => match strip_assertions(inner) {
+            HirExpr::Closure { body, .. } => body.as_slice(),
+            HirExpr::Global { name, .. } => declared_function_body(context.program, name)?,
+            HirExpr::Local { id, .. } => {
+                resolve_closure_body(context.inits.get(id)?, context.inits, context.program)?
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    single_return_value(body)
+}
+
+fn declared_function_body<'a>(program: &'a HirProgram, name: &Atom) -> Option<&'a [HirStmt]> {
+    program
+        .find_function_by_name(name)
+        .or_else(|| program.find_function_by_qualified_name(name))
+        .map(|function| function.body.as_slice())
+}
+
+fn single_return_value(body: &[HirStmt]) -> Option<&HirExpr> {
+    match body {
+        [HirStmt::Return { value: Some(value) }] => Some(value),
+        _ => None,
+    }
+}
+
+fn indexed_nullable_owner_defect(owner: &HirExpr) -> CalleeDefect {
+    if matches!(owner, HirExpr::OptionalChain { .. }) {
+        CalleeDefect::OptionalIndexedCallee
+    } else {
+        CalleeDefect::IndexedNullishCallee
+    }
+}
+
+fn indexed_callee_defect(
+    inner: &HirExpr,
+    owner: &HirExpr,
+    index: &HirExpr,
+    types: &TypeTable,
+) -> Option<CalleeDefect> {
+    if string_keyed_callee(index, types) {
+        return Some(CalleeDefect::StringKeyedCallee);
+    }
+    if index_owner_is_a_nullable_array(owner, types) {
+        return Some(indexed_nullable_owner_defect(owner));
+    }
+    if indexed_callee_is_callable(inner, owner, index, types) {
+        None
+    } else {
+        Some(CalleeDefect::NotAFunction)
+    }
+}
+
+fn string_keyed_callee(index: &HirExpr, types: &TypeTable) -> bool {
+    matches!(index, HirExpr::String(..) | HirExpr::Template { .. })
+        || (index.has_static_type() && matches!(types.resolve(index.ty()), Some(Type::String)))
+}
+
+fn index_owner_is_a_nullable_array(owner: &HirExpr, types: &TypeTable) -> bool {
+    match owner {
+        HirExpr::TypeAssertion { expr, .. } => index_owner_is_a_nullable_array(expr, types),
+        HirExpr::OptionalChain { base, .. } => {
+            matches!(types.resolve(base.ty()), Some(Type::Optional { .. }))
+        }
+        other => matches!(
+            types.resolve(other.ty()),
+            Some(Type::Optional { inner, .. })
+                if matches!(types.resolve(*inner), Some(Type::Array { .. }))
+        ),
+    }
+}
+
+fn local_callee_defect(
+    id: LocalId,
+    ty: TypeId,
+    types: &TypeTable,
+    inits: &HashMap<LocalId, HirExpr>,
+) -> Option<CalleeDefect> {
+    match types.resolve(ty) {
+        None | Some(Type::Error) => {
+            if !inits.contains_key(&id) {
+                return Some(CalleeDefect::UntypedCallee);
+            }
+            let mut seen = Vec::new();
+            if local_holds_a_callable_value(id, types, inits, &mut seen) {
+                None
+            } else {
+                Some(CalleeDefect::UntypedCallee)
+            }
+        }
+        _ if callable_value(ty, types) => None,
+        _ => Some(CalleeDefect::NotAFunction),
+    }
+}
+
+fn local_holds_a_callable_value(
+    id: LocalId,
+    types: &TypeTable,
+    inits: &HashMap<LocalId, HirExpr>,
+    seen: &mut Vec<LocalId>,
+) -> bool {
+    if seen.contains(&id) {
+        return false;
+    }
+    let Some(init) = inits.get(&id) else {
+        return true;
+    };
+    seen.push(id);
+    let holds = init_holds_a_callable_value(init, types, inits, seen);
+    seen.pop();
+    holds
+}
+
+fn init_holds_a_callable_value(
+    init: &HirExpr,
+    types: &TypeTable,
+    inits: &HashMap<LocalId, HirExpr>,
+    seen: &mut Vec<LocalId>,
+) -> bool {
+    match init {
+        HirExpr::Closure { .. } => true,
+        HirExpr::Local { id, .. } => local_holds_a_callable_value(*id, types, inits, seen),
+        HirExpr::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            init_holds_a_callable_value(then_branch, types, inits, seen)
+                && init_holds_a_callable_value(else_branch, types, inits, seen)
+        }
+        HirExpr::TypeAssertion { expr, .. } | HirExpr::OptionalChain { base: expr, .. } => {
+            init_holds_a_callable_value(expr, types, inits, seen)
+        }
+        HirExpr::Sequence { exprs, .. } => exprs
+            .last()
+            .is_some_and(|last| init_holds_a_callable_value(last, types, inits, seen)),
+        _ => {
+            callable_value(init.ty(), types)
+                && !matches!(types.resolve(init.ty()), None | Some(Type::Error))
+        }
+    }
+}
+
+struct LocalInitCollector {
+    inits: HashMap<LocalId, HirExpr>,
+    reassigned: HashSet<LocalId>,
+}
+
+impl Visitor for LocalInitCollector {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        match expr {
+            HirExpr::Assignment { target, .. } | HirExpr::CompoundUpdate { target, .. } => {
+                if let HirExpr::Local { id, .. } = strip_assertions(target) {
+                    self.reassigned.insert(*id);
+                }
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+
+    fn visit_stmt(&mut self, stmt: &HirStmt) {
+        if let HirStmt::Let {
+            id,
+            init: Some(init),
+            ..
+        } = stmt
+        {
+            self.inits.insert(*id, init.clone());
+        }
+        walk_stmt(self, stmt);
+    }
+}
+
+fn indexed_callee_is_callable(
+    inner: &HirExpr,
+    owner: &HirExpr,
+    index: &HirExpr,
+    types: &TypeTable,
+) -> bool {
+    if matches!(index, HirExpr::String(..))
+        || (index.has_static_type() && matches!(types.resolve(index.ty()), Some(Type::String)))
+    {
+        return false;
+    }
+    let owner_ty = match owner {
+        HirExpr::OptionalChain { base, .. } => {
+            if matches!(types.resolve(base.ty()), Some(Type::Optional { .. })) {
+                return false;
+            }
+            base.ty()
+        }
+        _ => owner.ty(),
+    };
+    let owner_ty = match types.resolve(owner_ty) {
+        Some(Type::Optional { inner, .. }) => *inner,
+        _ => owner_ty,
+    };
+    match types.resolve(owner_ty) {
+        Some(Type::Array { element }) => callable_value(*element, types),
+        Some(Type::Tuple { .. }) => callable_value(inner.ty(), types),
+        None | Some(Type::Error) => true,
+        _ => false,
+    }
+}
+
+fn new_callee_defect(
+    new_ty: TypeId,
+    callee: &HirExpr,
+    types: &TypeTable,
+    inits: &HashMap<LocalId, HirExpr>,
+) -> Option<CalleeDefect> {
+    if constructs_a_call_result(callee) {
+        return Some(CalleeDefect::ConstructsACallResult);
+    }
+    if !matches!(types.resolve(new_ty), None | Some(Type::Error)) {
+        return None;
+    }
+    if new_callee_holds_a_plain_value(callee, types, inits) {
+        return Some(CalleeDefect::NotAConstructor);
+    }
+    None
+}
+
+fn new_callee_holds_a_plain_value(
+    callee: &HirExpr,
+    types: &TypeTable,
+    inits: &HashMap<LocalId, HirExpr>,
+) -> bool {
+    match callee {
+        HirExpr::Local { id, .. } => inits.get(id).is_some_and(holds_a_plain_value),
+        HirExpr::TypeAssertion { expr, .. } | HirExpr::OptionalChain { base: expr, .. } => {
+            new_callee_holds_a_plain_value(expr, types, inits)
+        }
+        HirExpr::Sequence { exprs, .. } => exprs
+            .last()
+            .is_some_and(|last| new_callee_holds_a_plain_value(last, types, inits)),
+        HirExpr::Index { owner, index, .. } => {
+            !string_keyed_callee(index, types)
+                && !indexed_callee_is_callable(callee, owner, index, types)
+        }
+        other => is_a_plain_literal(other),
+    }
+}
+
+fn is_a_plain_literal(expr: &HirExpr) -> bool {
+    matches!(
+        expr,
+        HirExpr::Unit(_)
+            | HirExpr::Bool(..)
+            | HirExpr::Int(..)
+            | HirExpr::Float(..)
+            | HirExpr::String(..)
+            | HirExpr::Null(_)
+            | HirExpr::Undefined(_)
+            | HirExpr::ArrayLiteral { .. }
+            | HirExpr::ObjectLiteral { .. }
+            | HirExpr::Template { .. }
+            | HirExpr::RegExp { .. }
+            | HirExpr::BigInt { .. }
+    )
+}
+
+fn holds_a_plain_value(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::TypeAssertion { expr, .. } => holds_a_plain_value(expr),
+        HirExpr::Sequence { exprs, .. } => exprs.last().is_some_and(holds_a_plain_value),
+        HirExpr::Closure { .. } => true,
+        other => is_a_plain_literal(other),
+    }
+}
+
+fn callee_kind_is_checked(inner: &HirExpr) -> bool {
+    match inner {
+        HirExpr::Global { name, .. } => !name.as_str().contains("::"),
+        HirExpr::TypeAssertion { .. }
+        | HirExpr::Call { .. }
+        | HirExpr::OptionalChain { .. }
+        | HirExpr::Sequence { .. }
+        | HirExpr::Local { .. }
+        | HirExpr::Index { .. }
+        | HirExpr::Undefined(_)
+        | HirExpr::Null(_)
+        | HirExpr::Unit(_)
+        | HirExpr::Bool(..)
+        | HirExpr::Int(..)
+        | HirExpr::Float(..)
+        | HirExpr::String(..)
+        | HirExpr::ArrayLiteral { .. }
+        | HirExpr::ObjectLiteral { .. }
+        | HirExpr::Template { .. }
+        | HirExpr::RegExp { .. }
+        | HirExpr::BigInt { .. } => true,
+        _ => false,
+    }
+}
+
+fn constructs_a_call_result(callee: &HirExpr) -> bool {
+    match callee {
+        HirExpr::Call { .. } => true,
+        HirExpr::TypeAssertion { expr, .. } => constructs_a_call_result(expr),
+        HirExpr::Sequence { exprs, .. } => exprs.last().is_some_and(constructs_a_call_result),
+        HirExpr::OptionalChain { base, .. } => constructs_a_call_result(base),
+        _ => false,
+    }
+}
+
+fn stmt_uses_a_called_non_null_assertion(stmt: &HirStmt) -> bool {
+    struct AssertionCallScan {
+        found: bool,
+    }
+    impl Visitor for AssertionCallScan {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.found {
+                return;
+            }
+            if let HirExpr::Call {
+                callee: HirCallee::Indirect(inner),
+                ..
+            } = expr
+                && let HirExpr::TypeAssertion {
+                    expr: operand,
+                    target,
+                    span,
+                } = inner.as_ref()
+                && is_non_null_assertion(operand, *target, *span)
+            {
+                self.found = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = AssertionCallScan { found: false };
+    scan.visit_stmt(stmt);
+    scan.found
+}
+
+fn field_init_calls_a_value_that_is_not_callable(
+    expr: &HirExpr,
+    types: &TypeTable,
+    program: &HirProgram,
+    enclosing_arrow_unannotated: bool,
+) -> Option<CalleeDefect> {
+    struct CallableScan<'a> {
+        types: &'a TypeTable,
+        program: &'a HirProgram,
+        inits: &'a HashMap<LocalId, HirExpr>,
+        reassigned: &'a HashSet<LocalId>,
+        enclosing_arrow_unannotated: bool,
+        value_is_discarded: bool,
+        found: Option<CalleeDefect>,
+    }
+    impl CallableScan<'_> {
+        fn walk_children(&mut self, expr: &HirExpr) {
+            let outer = std::mem::replace(&mut self.value_is_discarded, false);
+            match expr {
+                HirExpr::Sequence { exprs, .. } => {
+                    let last = exprs.len().saturating_sub(1);
+                    for (index, item) in exprs.iter().enumerate() {
+                        self.value_is_discarded = index != last || outer;
+                        self.visit_expr(item);
+                    }
+                }
+                _ => walk_expr(self, expr),
+            }
+            self.value_is_discarded = outer;
+        }
+    }
+    impl Visitor for CallableScan<'_> {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.found.is_some() {
+                return;
+            }
+            match expr {
+                HirExpr::Call {
+                    callee: HirCallee::Indirect(inner),
+                    ..
+                } => {
+                    if let Some(defect) = indirect_callee_defect(
+                        inner,
+                        self.types,
+                        self.program,
+                        self.inits,
+                        self.reassigned,
+                        self.value_is_discarded,
+                    ) {
+                        self.found = Some(defect);
+                        return;
+                    }
+                }
+                HirExpr::New { ty, callee, .. } => {
+                    if let Some(defect) = new_callee_defect(*ty, callee, self.types, self.inits) {
+                        self.found = Some(defect);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            self.walk_children(expr);
+        }
+
+        fn visit_stmt(&mut self, stmt: &HirStmt) {
+            if self.found.is_some() {
+                return;
+            }
+            if self.enclosing_arrow_unannotated && stmt_uses_a_called_non_null_assertion(stmt) {
+                self.found = Some(CalleeDefect::NotAFunction);
+                return;
+            }
+            if let HirStmt::Expr { expr } = stmt {
+                let outer = std::mem::replace(&mut self.value_is_discarded, true);
+                self.visit_expr(expr);
+                self.value_is_discarded = outer;
+                return;
+            }
+            let outer = std::mem::replace(&mut self.value_is_discarded, false);
+            walk_stmt(self, stmt);
+            self.value_is_discarded = outer;
+        }
+    }
+    let mut collector = LocalInitCollector {
+        inits: HashMap::new(),
+        reassigned: HashSet::new(),
+    };
+    collector.visit_expr(expr);
+    let mut scan = CallableScan {
+        types,
+        program,
+        inits: &collector.inits,
+        reassigned: &collector.reassigned,
+        enclosing_arrow_unannotated,
+        value_is_discarded: false,
+        found: None,
+    };
+    scan.visit_expr(expr);
+    scan.found
+}
+
+pub(crate) fn report_calls_of_values_that_are_not_callable(
+    senv: &mut SkeletonEnv,
+    body: &[HirStmt],
+) {
+    let Some((span, defect)) =
+        first_call_of_a_value_that_is_not_callable(body, senv.types, senv.program)
+    else {
+        return;
+    };
+    let message = callee_defect_message(defect, "this call site");
+    senv.report_unsupported("E0416", message.as_str(), span);
+}
+
+pub(crate) fn report_optional_index_calls_over_a_known_empty_array(senv: &mut SkeletonEnv) {
+    let Some((span, defect)) =
+        first_optional_index_call_over_a_known_empty_array(senv.program, senv.types)
+    else {
+        return;
+    };
+    let message = callee_defect_message(defect, "this call site");
+    senv.report_unsupported("E0416", message.as_str(), span);
+}
+
+fn first_optional_index_call_over_a_known_empty_array(
+    program: &HirProgram,
+    types: &TypeTable,
+) -> Option<(CoreSpan, CalleeDefect)> {
+    for decl in &program.declarations {
+        let HirDecl::Function(function) = decl else {
+            continue;
+        };
+        let mut collector = LocalInitCollector {
+            inits: HashMap::new(),
+            reassigned: HashSet::new(),
+        };
+        collector.visit_block(&function.body);
+        let mut scan = EmptyArrayCallScan {
+            program,
+            types,
+            inits: &collector.inits,
+            found: None,
+        };
+        scan.visit_block(&function.body);
+        if let Some(found) = scan.found {
+            return Some(found);
+        }
+    }
+    None
+}
+
+struct EmptyArrayCallScan<'a> {
+    program: &'a HirProgram,
+    types: &'a TypeTable,
+    inits: &'a HashMap<LocalId, HirExpr>,
+    found: Option<(CoreSpan, CalleeDefect)>,
+}
+
+impl Visitor for EmptyArrayCallScan<'_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if self.found.is_some() {
+            return;
+        }
+        if let HirExpr::Call {
+            callee: HirCallee::Indirect(inner),
+            args,
+            span,
+            ..
+        } = expr
+            && let Some(function) = resolve_called_function(inner, self.program)
+            && call_reads_an_absent_element(
+                function,
+                args,
+                &ArrayLiteralContext {
+                    program: self.program,
+                    inits: self.inits,
+                },
+                self.types,
+            )
+        {
+            self.found = Some((*span, CalleeDefect::OptionalIndexOutOfBounds));
+            return;
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn resolve_called_function<'a>(
+    inner: &HirExpr,
+    program: &'a HirProgram,
+) -> Option<&'a HirFunction> {
+    let HirExpr::Global { name, .. } = strip_assertions(inner) else {
+        return None;
+    };
+    program
+        .find_function_by_name(name)
+        .or_else(|| program.find_function_by_qualified_name(name))
+}
+
+fn call_reads_an_absent_element<'a>(
+    function: &'a HirFunction,
+    args: &'a [HirExpr],
+    context: &ArrayLiteralContext<'a>,
+    types: &TypeTable,
+) -> bool {
+    for (param, arg) in function.params.iter().zip(args) {
+        if !matches!(types.resolve(param.ty), Some(Type::Array { .. })) {
+            continue;
+        }
+        let Some(elements) = array_literal_elements(arg, context) else {
+            continue;
+        };
+        let mut scan = ParamOptionalIndexScan {
+            param: param.id,
+            elements,
+            found: false,
+        };
+        scan.visit_block(&function.body);
+        if scan.found {
+            return true;
+        }
+    }
+    false
+}
+
+struct ParamOptionalIndexScan<'a> {
+    param: LocalId,
+    elements: &'a [HirExpr],
+    found: bool,
+}
+
+impl Visitor for ParamOptionalIndexScan<'_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if self.found {
+            return;
+        }
+        if let HirExpr::OptionalChain { base, .. } = strip_assertions(expr)
+            && let Some(path) = optional_index_path(base, self.param)
+            && path_is_out_of_bounds(self.elements, &path)
+        {
+            self.found = true;
+            return;
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn optional_index_path(expr: &HirExpr, param: LocalId) -> Option<Vec<Option<i64>>> {
+    match strip_assertions(expr) {
+        HirExpr::OptionalChain { base, .. } => optional_index_path(base, param),
+        HirExpr::Index { owner, index, .. } => {
+            let mut path = optional_index_path(owner, param)?;
+            path.push(literal_int(index, &|_| None));
+            Some(path)
+        }
+        HirExpr::Local { id, .. } if *id == param => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+fn path_is_out_of_bounds(elements: &[HirExpr], path: &[Option<i64>]) -> bool {
+    let mut current = elements;
+    let last = path.len().saturating_sub(1);
+    for (position, index) in path.iter().enumerate() {
+        let Some(index) = index.and_then(|index| usize::try_from(index).ok()) else {
+            return true;
+        };
+        let Some(element) = current.get(index) else {
+            return true;
+        };
+        if position == last {
+            return false;
+        }
+        let HirExpr::ArrayLiteral { elements, .. } = strip_assertions(element) else {
+            return true;
+        };
+        current = elements;
+    }
+    false
+}
+
+pub(crate) fn report_array_literals_that_do_not_fit_their_declared_type(senv: &mut SkeletonEnv) {
+    let Some(span) = first_array_literal_that_does_not_fit(senv.program, senv.types) else {
+        return;
+    };
+    senv.report_unsupported(
+        "E0416",
+        "this array literal contains an element of a different type than the declared element \
+         type, so the generated crate would not compile; give every element the declared element \
+         type, or declare the array with a type that admits the elements",
+        span,
+    );
+}
+
+struct ArrayLiteralFitScan<'a> {
+    types: &'a TypeTable,
+    parents: &'a HashMap<TypeId, TypeId>,
+    found: Option<oxc_span::Span>,
+}
+
+impl Visitor for ArrayLiteralFitScan<'_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if self.found.is_some() {
+            return;
+        }
+        if let HirExpr::ArrayLiteral { elements, ty, .. } = expr
+            && let Some(element) = declared_array_element(self.types, *ty)
+            && let Some(span) =
+                array_literal_elements_mismatch(elements, element, self.types, self.parents)
+        {
+            self.found = Some(span);
+            return;
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn first_array_literal_that_does_not_fit(
+    program: &HirProgram,
+    types: &TypeTable,
+) -> Option<oxc_span::Span> {
+    let parents = collect_class_parents(&program.declarations);
+    let mut scan = ArrayLiteralFitScan {
+        types,
+        parents: &parents,
+        found: None,
+    };
+    for inits in program.class_field_inits.values() {
+        for (_, value) in inits {
+            scan.visit_expr(value);
+            if scan.found.is_some() {
+                return scan.found;
+            }
+        }
+    }
+    scan_declarations(&program.declarations, &mut scan);
+    scan.found
+}
+
+fn scan_declarations(decls: &[HirDecl], scan: &mut ArrayLiteralFitScan<'_>) {
+    for decl in decls {
+        if scan.found.is_some() {
+            return;
+        }
+        match decl {
+            HirDecl::Function(function) => scan.visit_block(&function.body),
+            HirDecl::Class(class) => {
+                for method in &class.methods {
+                    scan.visit_block(&method.body);
+                }
+            }
+            HirDecl::Global {
+                init: Some(init), ..
+            } => scan.visit_expr(init),
+            HirDecl::Namespace { members, .. } => scan_declarations(members, scan),
+            _ => {}
+        }
+    }
+}
+
+fn declared_array_element(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    match types.resolve(ty) {
+        Some(Type::Array { element }) => Some(*element),
+        _ => None,
+    }
+}
+
+fn array_literal_elements_mismatch(
+    elements: &[HirExpr],
+    expected_element: TypeId,
+    types: &TypeTable,
+    parents: &HashMap<TypeId, TypeId>,
+) -> Option<oxc_span::Span> {
+    for element in elements {
+        if let Some(span) = array_element_mismatch(element, expected_element, types, parents) {
+            return Some(span);
+        }
+    }
+    None
+}
+
+fn array_element_mismatch(
+    element: &HirExpr,
+    expected: TypeId,
+    types: &TypeTable,
+    parents: &HashMap<TypeId, TypeId>,
+) -> Option<oxc_span::Span> {
+    if let HirExpr::ArrayLiteral { elements, .. } = element {
+        if let Some(inner) = declared_array_element(types, expected) {
+            return array_literal_elements_mismatch(elements, inner, types, parents);
+        }
+        if matches!(types.resolve(expected), Some(Type::Tuple { .. })) {
+            return None;
+        }
+    }
+    if matches!(types.resolve(expected), Some(Type::Tuple { .. })) {
+        return None;
+    }
+    if !array_element_fits(element, expected, types) {
+        return Some(element.span());
+    }
+    if element.has_static_type() && !element_type_can_fit(types, parents, expected, element.ty()) {
+        return Some(element.span());
+    }
+    None
+}
+
+fn element_type_can_fit(
+    types: &TypeTable,
+    parents: &HashMap<TypeId, TypeId>,
+    expected: TypeId,
+    actual: TypeId,
+) -> bool {
+    if expected == actual {
+        return true;
+    }
+    match (types.resolve(expected), types.resolve(actual)) {
+        (None | Some(Type::Error), _) | (_, None | Some(Type::Error)) => true,
+        (Some(Type::GenericParam { .. }), _) | (_, Some(Type::GenericParam { .. })) => true,
+        (Some(expected), Some(actual)) if is_numeric_type(expected) && is_numeric_type(actual) => {
+            true
+        }
+        (Some(Type::Array { element }), Some(Type::Array { element: actual })) => {
+            element_type_can_fit(types, parents, *element, *actual)
+        }
+        (Some(Type::Tuple { elements }), Some(Type::Tuple { elements: actual })) => {
+            elements.len() == actual.len()
+                && elements.iter().zip(actual).all(|(expected, actual)| {
+                    element_type_can_fit(types, parents, *expected, *actual)
+                })
+        }
+        (Some(Type::Struct { .. }), Some(Type::Struct { .. })) => {
+            is_ancestor_or_self(parents, actual, expected)
+                || is_ancestor_or_self(parents, expected, actual)
+        }
+        (Some(Type::Fn { .. }), Some(Type::Fn { .. })) => true,
+        (Some(Type::Named { .. }), _) | (_, Some(Type::Named { .. })) => true,
+        (Some(Type::Intersection { .. }), _) | (_, Some(Type::Intersection { .. })) => true,
+        (_, Some(Type::Union { variants })) => variants
+            .iter()
+            .all(|variant| element_type_can_fit(types, parents, expected, *variant)),
+        (Some(Type::Union { variants }), _) => variants
+            .iter()
+            .any(|variant| element_type_can_fit(types, parents, *variant, actual)),
+        _ => declared_type_admits(types, expected, actual),
+    }
+}
+
+fn is_ancestor_or_self(parents: &HashMap<TypeId, TypeId>, ty: TypeId, ancestor: TypeId) -> bool {
+    let mut current = ty;
+    for _ in 0..64 {
+        if current == ancestor {
+            return true;
+        }
+        match parents.get(&current) {
+            Some(parent) => current = *parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn is_numeric_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+    )
+}
+
+fn is_scalar_literal(element: &HirExpr) -> bool {
+    matches!(
+        element,
+        HirExpr::Bool(..)
+            | HirExpr::Int(..)
+            | HirExpr::Float(..)
+            | HirExpr::String(..)
+            | HirExpr::Template { .. }
+            | HirExpr::BigInt { .. }
+            | HirExpr::Null(_)
+            | HirExpr::Undefined(_)
+            | HirExpr::Unit(_)
+    )
+}
+
+fn is_aggregate_literal(element: &HirExpr) -> bool {
+    matches!(
+        element,
+        HirExpr::ArrayLiteral { .. } | HirExpr::ObjectLiteral { .. } | HirExpr::Closure { .. }
+    )
+}
+
+fn array_element_fits(element: &HirExpr, expected: TypeId, types: &TypeTable) -> bool {
+    let Some(expected) = types.resolve(expected) else {
+        return true;
+    };
+    match expected {
+        Type::Error => true,
+        Type::Optional { inner, nullish } => match element {
+            HirExpr::Null(_) => nullish.null,
+            HirExpr::Undefined(_) | HirExpr::Unit(_) => nullish.undefined,
+            _ => array_element_fits(element, *inner, types),
+        },
+        Type::Union { variants } => variants
+            .iter()
+            .any(|variant| array_element_fits(element, *variant, types)),
+        Type::Array { element: inner } => match element {
+            HirExpr::ArrayLiteral { elements, .. } => elements
+                .iter()
+                .all(|element| array_element_fits(element, *inner, types)),
+            other if is_scalar_literal(other) || is_aggregate_literal(other) => false,
+            _ => true,
+        },
+        Type::I8
+        | Type::I16
+        | Type::I32
+        | Type::I64
+        | Type::U8
+        | Type::U16
+        | Type::U32
+        | Type::U64
+        | Type::F32
+        | Type::F64 => match element {
+            HirExpr::Int(..) | HirExpr::Float(..) => true,
+            other if is_scalar_literal(other) || is_aggregate_literal(other) => false,
+            _ => true,
+        },
+        Type::String => match element {
+            HirExpr::String(..) | HirExpr::Template { .. } => true,
+            other if is_scalar_literal(other) || is_aggregate_literal(other) => false,
+            _ => true,
+        },
+        Type::Bool => match element {
+            HirExpr::Bool(..) => true,
+            other if is_scalar_literal(other) || is_aggregate_literal(other) => false,
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
+fn first_call_of_a_value_that_is_not_callable(
+    body: &[HirStmt],
+    types: &TypeTable,
+    program: &HirProgram,
+) -> Option<(oxc_span::Span, CalleeDefect)> {
+    struct CallableScan<'a> {
+        types: &'a TypeTable,
+        program: &'a HirProgram,
+        inits: &'a HashMap<LocalId, HirExpr>,
+        reassigned: &'a HashSet<LocalId>,
+        value_is_discarded: bool,
+        found: Option<(oxc_span::Span, CalleeDefect)>,
+    }
+    impl CallableScan<'_> {
+        fn walk_children(&mut self, expr: &HirExpr) {
+            let outer = std::mem::replace(&mut self.value_is_discarded, false);
+            match expr {
+                HirExpr::Sequence { exprs, .. } => {
+                    let last = exprs.len().saturating_sub(1);
+                    for (index, item) in exprs.iter().enumerate() {
+                        self.value_is_discarded = index != last || outer;
+                        self.visit_expr(item);
+                    }
+                }
+                _ => walk_expr(self, expr),
+            }
+            self.value_is_discarded = outer;
+        }
+    }
+    impl Visitor for CallableScan<'_> {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.found.is_some() {
+                return;
+            }
+            match expr {
+                HirExpr::Call {
+                    callee: HirCallee::Indirect(inner),
+                    span,
+                    ..
+                } => {
+                    if callee_kind_is_checked(inner)
+                        && let Some(defect) = indirect_callee_defect(
+                            inner,
+                            self.types,
+                            self.program,
+                            self.inits,
+                            self.reassigned,
+                            self.value_is_discarded,
+                        )
+                    {
+                        self.found = Some((*span, defect));
+                        return;
+                    }
+                }
+                HirExpr::New {
+                    ty, callee, span, ..
+                } => {
+                    if let Some(defect) = new_callee_defect(*ty, callee, self.types, self.inits) {
+                        self.found = Some((*span, defect));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            self.walk_children(expr);
+        }
+
+        fn visit_stmt(&mut self, stmt: &HirStmt) {
+            if self.found.is_some() {
+                return;
+            }
+            if let HirStmt::Expr { expr } = stmt {
+                let outer = std::mem::replace(&mut self.value_is_discarded, true);
+                self.visit_expr(expr);
+                self.value_is_discarded = outer;
+                return;
+            }
+            let outer = std::mem::replace(&mut self.value_is_discarded, false);
+            walk_stmt(self, stmt);
+            self.value_is_discarded = outer;
+        }
+    }
+    let mut collector = LocalInitCollector {
+        inits: HashMap::new(),
+        reassigned: HashSet::new(),
+    };
+    collector.visit_block(body);
+    let mut scan = CallableScan {
+        types,
+        program,
+        inits: &collector.inits,
+        reassigned: &collector.reassigned,
+        value_is_discarded: false,
+        found: None,
+    };
+    scan.visit_block(body);
+    scan.found
+}
+
+fn declared_type_cannot_hold(types: &TypeTable, ty: TypeId, source: TypeId) -> bool {
+    !matches!(types.resolve(ty), None | Some(Type::Error))
+        && !declared_type_admits(types, ty, source)
+}
+
+fn nullish_kind_mismatch(
+    types: &TypeTable,
+    ty: TypeId,
+    source: TypeId,
+) -> Option<(NullishKinds, NullishKinds)> {
+    let (
+        Some(Type::Optional {
+            inner: target_inner,
+            nullish: target_kinds,
+        }),
+        Some(Type::Optional {
+            inner: source_inner,
+            nullish: source_kinds,
+        }),
+    ) = (types.resolve(ty), types.resolve(source))
+    else {
+        return None;
+    };
+    (target_kinds != source_kinds && declared_type_admits(types, *target_inner, *source_inner))
+        .then_some((*source_kinds, *target_kinds))
+}
+
+fn nullish_kinds_of(types: &TypeTable, ty: TypeId) -> NullishKinds {
+    match types.resolve(ty) {
+        Some(Type::Optional { nullish, .. }) => *nullish,
+        Some(Type::Null) => NullishKinds::NULL_ONLY,
+        Some(Type::Void) => NullishKinds::UNDEFINED_ONLY,
+        Some(Type::Union { variants }) => variants.iter().fold(
+            NullishKinds {
+                null: false,
+                undefined: false,
+            },
+            |acc, variant| {
+                let kinds = nullish_kinds_of(types, *variant);
+                NullishKinds {
+                    null: acc.null || kinds.null,
+                    undefined: acc.undefined || kinds.undefined,
+                }
+            },
+        ),
+        _ => NullishKinds {
+            null: false,
+            undefined: false,
+        },
+    }
+}
+
+fn describe_nullish_kinds(kinds: NullishKinds) -> Option<&'static str> {
+    match (kinds.null, kinds.undefined) {
+        (true, true) => Some("`null` or `undefined`"),
+        (true, false) => Some("`null`"),
+        (false, true) => Some("`undefined`"),
+        (false, false) => None,
+    }
+}
+
+fn missing_nullish_kinds(source: NullishKinds, target: NullishKinds) -> NullishKinds {
+    NullishKinds {
+        null: source.null && !target.null,
+        undefined: source.undefined && !target.undefined,
+    }
+}
+
+fn nullish_wrapper_can_produce(
+    init: &HirExpr,
+    kinds: NullishKinds,
+    types: &TypeTable,
+    program: &HirProgram,
+) -> bool {
+    match init {
+        HirExpr::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            closure_can_produce(then_branch, kinds, types, program)
+                || closure_can_produce(else_branch, kinds, types, program)
+        }
+        _ => closure_can_produce(init, kinds, types, program),
+    }
+}
+
+struct NullishLiteralScan {
+    kinds: NullishKinds,
+    found: bool,
+}
+
+impl Visitor for NullishLiteralScan {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if self.found {
+            return;
+        }
+        match expr {
+            HirExpr::Closure { .. } => return,
+            HirExpr::Undefined(_) | HirExpr::Unit(_) => {
+                if self.kinds.undefined {
+                    self.found = true;
+                }
+                return;
+            }
+            HirExpr::Null(_) => {
+                if self.kinds.null {
+                    self.found = true;
+                }
+                return;
+            }
+            _ => {}
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn resolve_init_chain<'a>(
+    expr: &'a HirExpr,
+    inits: &'a HashMap<LocalId, HirExpr>,
+    seen: &mut Vec<LocalId>,
+) -> Option<&'a HirExpr> {
+    match expr {
+        HirExpr::TypeAssertion { expr, .. } | HirExpr::OptionalChain { base: expr, .. } => {
+            resolve_init_chain(expr, inits, seen)
+        }
+        HirExpr::Local { id, .. } => {
+            if seen.contains(id) {
+                return None;
+            }
+            seen.push(*id);
+            resolve_init_chain(inits.get(id)?, inits, seen)
+        }
+        other => Some(other),
+    }
+}
+
+fn object_literal_field<'a>(
+    owner: &'a HirExpr,
+    field_name: &Atom,
+    inits: &'a HashMap<LocalId, HirExpr>,
+) -> Option<&'a HirExpr> {
+    let HirExpr::ObjectLiteral { fields, .. } = resolve_init_chain(owner, inits, &mut Vec::new())?
+    else {
+        return None;
+    };
+    fields.iter().find_map(|field| match field {
+        ts_aot_ir_hir::ObjectLiteralField::Property { name, value } if name == field_name => {
+            Some(value)
+        }
+        _ => None,
+    })
+}
+
+fn resolve_closure_body<'a>(
+    expr: &'a HirExpr,
+    inits: &'a HashMap<LocalId, HirExpr>,
+    program: &'a HirProgram,
+) -> Option<&'a [HirStmt]> {
+    match strip_assertions(expr) {
+        HirExpr::Closure { body, .. } => Some(body),
+        HirExpr::Global { name, .. } => program
+            .find_function_by_name(name)
+            .map(|function| function.body.as_slice()),
+        HirExpr::Local { id, .. } => resolve_closure_body(inits.get(id)?, inits, program),
+        _ => None,
+    }
+}
+
+fn generator_element_ty(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    match types.resolve(ty) {
+        Some(Type::Generator { inner, .. } | Type::AsyncGenYield { inner }) => Some(*inner),
+        _ => None,
+    }
+}
+
+struct NullishValueScan<'a> {
+    kinds: NullishKinds,
+    types: &'a TypeTable,
+    program: &'a HirProgram,
+    inits: &'a HashMap<LocalId, HirExpr>,
+    bindings: &'a HashSet<LocalId>,
+    map_writes: &'a MapWrites,
+    in_loops: bool,
+    seen: Vec<LocalId>,
+}
+
+#[derive(Clone)]
+struct MapWrite {
+    key: HirExpr,
+    value: HirExpr,
+    position: u32,
+    looped: bool,
+}
+
+type MapWrites = HashMap<LocalId, Vec<MapWrite>>;
+
+fn map_receiver_local(owner: &HirExpr) -> Option<LocalId> {
+    match strip_assertions(owner) {
+        HirExpr::Local { id, .. } => Some(*id),
+        HirExpr::OptionalChain { base, .. } => map_receiver_local(base),
+        _ => None,
+    }
+}
+
+fn is_a_map_constructor(callee: &HirExpr) -> bool {
+    matches!(
+        strip_assertions(callee),
+        HirExpr::Global { name, .. }
+            if matches!(name.as_str(), "Map" | "WeakMap" | "ReadonlyMap")
+    )
+}
+
+fn collect_map_writes(stmts: &[HirStmt]) -> MapWrites {
+    struct MapWriteScan {
+        writes: MapWrites,
+        loops: usize,
+    }
+    impl Visitor for MapWriteScan {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if let HirExpr::Call {
+                callee: HirCallee::Indirect(inner),
+                args,
+                span,
+                ..
+            } = expr
+                && let HirExpr::Field {
+                    owner, field_name, ..
+                } = strip_assertions(inner)
+                && field_name.as_str() == "set"
+                && let Some(id) = map_receiver_local(owner)
+                && args.len() >= 2
+            {
+                self.writes.entry(id).or_default().push(MapWrite {
+                    key: args[0].clone(),
+                    value: args[1].clone(),
+                    position: span.start,
+                    looped: self.loops > 0,
+                });
+            }
+            walk_expr(self, expr);
+        }
+
+        fn visit_stmt(&mut self, stmt: &HirStmt) {
+            match stmt {
+                HirStmt::If {
+                    cond,
+                    then,
+                    otherwise,
+                } => match literal_cond_with(cond, &|_| None) {
+                    Some(true) => self.visit_stmt(then),
+                    Some(false) => {
+                        if let Some(otherwise) = otherwise {
+                            self.visit_stmt(otherwise);
+                        }
+                    }
+                    None => walk_stmt(self, stmt),
+                },
+                HirStmt::While { cond, .. } => {
+                    if literal_cond_with(cond, &|_| None) != Some(false) {
+                        self.loops += 1;
+                        walk_stmt(self, stmt);
+                        self.loops -= 1;
+                    }
+                }
+                HirStmt::DoWhile { .. }
+                | HirStmt::ForOf { .. }
+                | HirStmt::ForAwaitOf { .. }
+                | HirStmt::ForIn { .. } => {
+                    self.loops += 1;
+                    walk_stmt(self, stmt);
+                    self.loops -= 1;
+                }
+                HirStmt::Switch { disc, cases } => match constant_value(disc) {
+                    Some(disc) => {
+                        let live = live_switch_cases(&disc, cases);
+                        for (index, case) in cases.iter().enumerate() {
+                            if !live[index] {
+                                continue;
+                            }
+                            for stmt in &case.body {
+                                self.visit_stmt(stmt);
+                            }
+                        }
+                    }
+                    None => walk_stmt(self, stmt),
+                },
+                _ => walk_stmt(self, stmt),
+            }
+        }
+    }
+    let mut scan = MapWriteScan {
+        writes: HashMap::new(),
+        loops: 0,
+    };
+    for stmt in stmts {
+        scan.visit_stmt(stmt);
+    }
+    scan.writes
+}
+
+impl NullishValueScan<'_> {
+    fn may_produce(&mut self, value: &HirExpr) -> bool {
+        match value {
+            HirExpr::Null(_) => self.kinds.null,
+            HirExpr::Undefined(_) | HirExpr::Unit(_) => self.kinds.undefined,
+            HirExpr::Local { id, ty, .. } => self.local_may_produce(*id, *ty),
+            HirExpr::Field {
+                owner,
+                field_name,
+                ty,
+                ..
+            } => {
+                if let Some(field) = object_literal_field(owner, field_name, self.inits)
+                    && self.may_produce(field)
+                {
+                    return true;
+                }
+                self.type_may_produce(*ty)
+            }
+            HirExpr::Index {
+                owner, index, ty, ..
+            } => {
+                match resolve_init_chain(owner, self.inits, &mut Vec::new()) {
+                    Some(HirExpr::ArrayLiteral { elements, .. }) => {
+                        let produced = if let HirExpr::Int(index, _) = index.as_ref() {
+                            usize::try_from(*index)
+                                .ok()
+                                .and_then(|index| elements.get(index))
+                                .is_some_and(|element| self.may_produce(element))
+                        } else {
+                            elements.iter().any(|element| self.may_produce(element))
+                        };
+                        if produced {
+                            return true;
+                        }
+                    }
+                    Some(resolved) if self.may_produce(resolved) => return true,
+                    Some(_) | None => {}
+                }
+                self.type_may_produce(*ty)
+            }
+            HirExpr::Closure { body, .. } => {
+                closure_body_can_produce(body, self.kinds, self.types, self.program)
+            }
+            HirExpr::Call {
+                callee,
+                args,
+                ty,
+                span,
+                ..
+            } => {
+                if self.map_call_may_produce(callee, args)
+                    || self.called_closure_may_produce(callee)
+                {
+                    return true;
+                }
+                if let Some(produced) = self.map_get_may_produce(callee, args, span.start) {
+                    return produced;
+                }
+                self.literal_may_produce(value) || self.type_may_produce(*ty)
+            }
+            HirExpr::Yield {
+                expr: Some(inner), ..
+            } => self.may_produce(inner),
+            HirExpr::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => match literal_cond_with(cond, &|_| None) {
+                Some(true) => self.may_produce(then_branch),
+                Some(false) => self.may_produce(else_branch),
+                None => self.may_produce(then_branch) || self.may_produce(else_branch),
+            },
+            HirExpr::Binary {
+                op: HirBinaryOp::And | HirBinaryOp::Or | HirBinaryOp::Coalesce,
+                lhs,
+                rhs,
+                ..
+            } => self.may_produce(lhs) || self.may_produce(rhs),
+            HirExpr::Sequence { exprs, .. } => {
+                exprs.last().is_some_and(|last| self.may_produce(last))
+            }
+            HirExpr::TypeAssertion { expr, .. } | HirExpr::OptionalChain { base: expr, .. } => {
+                self.may_produce(expr)
+            }
+            other => self.literal_may_produce(other) || self.type_may_produce(other.ty()),
+        }
+    }
+
+    fn local_may_produce(&mut self, id: LocalId, ty: TypeId) -> bool {
+        if self.bindings.contains(&id) || self.type_may_produce(ty) {
+            return true;
+        }
+        if self.seen.contains(&id) {
+            return false;
+        }
+        let inits = self.inits;
+        let Some(init) = inits.get(&id) else {
+            return matches!(self.types.resolve(ty), None | Some(Type::Error));
+        };
+        self.seen.push(id);
+        let produced = self.may_produce(init);
+        self.seen.pop();
+        produced
+    }
+
+    fn map_get_may_produce(
+        &mut self,
+        callee: &HirCallee,
+        args: &[HirExpr],
+        position: u32,
+    ) -> Option<bool> {
+        let HirCallee::Indirect(inner) = callee else {
+            return None;
+        };
+        let HirExpr::Field {
+            owner, field_name, ..
+        } = strip_assertions(inner)
+        else {
+            return None;
+        };
+        if field_name.as_str() != "get" || !self.is_a_known_map_source(owner) {
+            return None;
+        }
+        if self.kinds.undefined {
+            return Some(true);
+        }
+        let Some(key) = args.first().and_then(constant_value) else {
+            return Some(true);
+        };
+        let Some(values) = self.map_get_values(owner, &key, position) else {
+            return Some(true);
+        };
+        Some(values.iter().any(|value| self.may_produce(value)))
+    }
+
+    fn is_a_known_map_source(&self, owner: &HirExpr) -> bool {
+        match resolve_init_chain(owner, self.inits, &mut Vec::new()) {
+            Some(HirExpr::New { callee, .. }) => is_a_map_constructor(callee),
+            Some(HirExpr::Call {
+                callee: HirCallee::Indirect(inner),
+                args,
+                ..
+            }) => {
+                let HirExpr::Field {
+                    owner, field_name, ..
+                } = strip_assertions(inner)
+                else {
+                    return false;
+                };
+                field_name.as_str() == "get"
+                    && !args.is_empty()
+                    && self.is_a_known_map_source(owner)
+            }
+            _ => false,
+        }
+    }
+
+    fn map_get_values(
+        &self,
+        owner: &HirExpr,
+        key: &ConstantValue,
+        position: u32,
+    ) -> Option<Vec<HirExpr>> {
+        match resolve_init_chain(owner, self.inits, &mut Vec::new())? {
+            HirExpr::New { callee, .. } => {
+                if !is_a_map_constructor(callee) {
+                    return None;
+                }
+                let id = map_receiver_local(owner)?;
+                self.stored_map_values(id, key, position)
+            }
+            HirExpr::Call {
+                callee: HirCallee::Indirect(inner),
+                args,
+                ..
+            } => {
+                let HirExpr::Field {
+                    owner, field_name, ..
+                } = strip_assertions(inner)
+                else {
+                    return None;
+                };
+                if field_name.as_str() != "get" {
+                    return None;
+                }
+                let inner_key = args.first().and_then(constant_value)?;
+                let maps = self.map_get_values(owner, &inner_key, position)?;
+                let mut values = Vec::new();
+                for map in &maps {
+                    values.extend(self.map_get_values(map, key, position)?);
+                }
+                Some(values)
+            }
+            _ => None,
+        }
+    }
+
+    fn stored_map_values(
+        &self,
+        id: LocalId,
+        key: &ConstantValue,
+        position: u32,
+    ) -> Option<Vec<HirExpr>> {
+        let writes = match self.map_writes.get(&id) {
+            Some(writes) => writes.as_slice(),
+            None => &[],
+        };
+        let mut values = Vec::new();
+        for write in writes {
+            if !self.in_loops && !write.looped && write.position >= position {
+                continue;
+            }
+            let write_key = constant_value(&write.key)?;
+            if write_key == *key {
+                values.push(write.value.clone());
+            }
+        }
+        Some(values)
+    }
+
+    fn called_closure_may_produce(&mut self, callee: &HirCallee) -> bool {
+        let HirCallee::Indirect(inner) = callee else {
+            return false;
+        };
+        let mut seen = Vec::new();
+        self.closure_value_may_produce(inner, &mut seen)
+    }
+
+    fn closure_value_may_produce(&mut self, value: &HirExpr, seen: &mut Vec<LocalId>) -> bool {
+        match strip_assertions(value) {
+            HirExpr::Closure { body, .. } => {
+                closure_body_can_produce(body, self.kinds, self.types, self.program)
+            }
+            HirExpr::Local { id, .. } => {
+                if seen.contains(id) {
+                    return false;
+                }
+                let inits = self.inits;
+                let Some(init) = inits.get(id) else {
+                    return false;
+                };
+                seen.push(*id);
+                let produced = self.closure_value_may_produce(init, seen);
+                seen.pop();
+                produced
+            }
+            HirExpr::Ternary {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.closure_value_may_produce(then_branch, seen)
+                    || self.closure_value_may_produce(else_branch, seen)
+            }
+            HirExpr::Sequence { exprs, .. } => exprs
+                .last()
+                .is_some_and(|last| self.closure_value_may_produce(last, seen)),
+            _ => false,
+        }
+    }
+
+    fn map_call_may_produce(&mut self, callee: &HirCallee, args: &[HirExpr]) -> bool {
+        let HirCallee::Indirect(inner) = callee else {
+            return false;
+        };
+        let HirExpr::Field { field_name, .. } = strip_assertions(inner) else {
+            return false;
+        };
+        if field_name.as_str() != "map" {
+            return false;
+        }
+        let Some(mapper) = args.first() else {
+            return false;
+        };
+        let Some(body) = resolve_closure_body(mapper, self.inits, self.program) else {
+            return false;
+        };
+        closure_body_can_produce(body, self.kinds, self.types, self.program)
+    }
+
+    fn literal_may_produce(&self, value: &HirExpr) -> bool {
+        let mut scan = NullishLiteralScan {
+            kinds: self.kinds,
+            found: false,
+        };
+        scan.visit_expr(value);
+        scan.found
+    }
+
+    fn type_may_produce(&self, ty: TypeId) -> bool {
+        value_type_may_be_nullish_of(ty, self.kinds, self.types)
+    }
+}
+
+fn value_type_may_be_nullish_of(ty: TypeId, kinds: NullishKinds, types: &TypeTable) -> bool {
+    let produced = nullish_kinds_of(types, ty);
+    (kinds.null && produced.null) || (kinds.undefined && produced.undefined)
+}
+
+struct NullishReturnScan<'a> {
+    kinds: NullishKinds,
+    types: &'a TypeTable,
+    program: &'a HirProgram,
+    inits: HashMap<LocalId, HirExpr>,
+    bindings: HashSet<LocalId>,
+    map_writes: MapWrites,
+    in_loops: bool,
+    returns_a_value: bool,
+    may_produce: bool,
+}
+
+impl NullishReturnScan<'_> {
+    fn block(&mut self, stmts: &[HirStmt]) -> bool {
+        for stmt in stmts {
+            if self.stmt(stmt) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn loop_body(&mut self, body: &HirStmt) {
+        let outer = std::mem::replace(&mut self.in_loops, true);
+        self.stmt(body);
+        self.in_loops = outer;
+    }
+
+    fn stmt(&mut self, stmt: &HirStmt) -> bool {
+        match stmt {
+            HirStmt::Return { value } => {
+                self.returns_a_value = true;
+                match value {
+                    Some(value) => {
+                        if self.value_may_produce(value) {
+                            self.may_produce = true;
+                        }
+                    }
+                    None => self.may_produce = true,
+                }
+                true
+            }
+            HirStmt::Throw { .. } => true,
+            HirStmt::Break { .. } | HirStmt::Continue { .. } => true,
+            HirStmt::Block(stmts) => self.block(stmts),
+            HirStmt::If {
+                cond,
+                then,
+                otherwise,
+            } => match literal_cond_with(cond, &|_| None) {
+                Some(false) => otherwise
+                    .as_ref()
+                    .is_some_and(|otherwise| self.stmt(otherwise)),
+                Some(true) => self.stmt(then),
+                None => {
+                    let then_transfers = self.stmt(then);
+                    let otherwise_transfers = otherwise
+                        .as_ref()
+                        .is_some_and(|otherwise| self.stmt(otherwise));
+                    then_transfers && otherwise_transfers
+                }
+            },
+            HirStmt::ForOf {
+                binding,
+                iter,
+                body,
+                ..
+            } => {
+                let nullable = self.iter_may_produce(iter);
+                if nullable {
+                    self.bindings.insert(*binding);
+                }
+                self.loop_body(body);
+                if nullable {
+                    self.bindings.remove(binding);
+                }
+                false
+            }
+            HirStmt::While { cond, body } => {
+                if literal_cond_with(cond, &|_| None) == Some(false) {
+                    return false;
+                }
+                self.loop_body(body);
+                false
+            }
+            HirStmt::DoWhile { body, .. }
+            | HirStmt::ForAwaitOf { body, .. }
+            | HirStmt::ForIn { body, .. } => {
+                self.loop_body(body);
+                false
+            }
+            HirStmt::Switch { disc, cases } => {
+                let live = constant_value(disc).map(|disc| live_switch_cases(&disc, cases));
+                for (index, case) in cases.iter().enumerate() {
+                    if live.as_ref().is_none_or(|live| live[index]) && self.block(&case.body) {
+                        return true;
+                    }
+                }
+                false
+            }
+            HirStmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                let body_transfers = self.stmt(body);
+                let marked_binding = catch
+                    .as_ref()
+                    .and_then(|clause| clause.binding.as_ref())
+                    .filter(|_| self.throw_may_produce(body))
+                    .map(|binding| binding.id);
+                if let Some(id) = marked_binding {
+                    self.bindings.insert(id);
+                }
+                let catch_transfers = catch.as_ref().is_some_and(|clause| self.stmt(&clause.body));
+                if let Some(id) = marked_binding {
+                    self.bindings.remove(&id);
+                }
+                let finally_transfers = finally.as_ref().is_some_and(|stmt| self.stmt(stmt));
+                finally_transfers || (body_transfers && catch_transfers)
+            }
+            HirStmt::Let { .. } | HirStmt::Expr { .. } | HirStmt::Decl(_) => false,
+        }
+    }
+
+    fn value_may_produce(&self, value: &HirExpr) -> bool {
+        let mut scan = NullishValueScan {
+            kinds: self.kinds,
+            types: self.types,
+            program: self.program,
+            inits: &self.inits,
+            bindings: &self.bindings,
+            map_writes: &self.map_writes,
+            in_loops: self.in_loops,
+            seen: Vec::new(),
+        };
+        scan.may_produce(value)
+    }
+
+    fn iter_may_produce(&self, iter: &HirExpr) -> bool {
+        if let Some(inner) = generator_element_ty(self.types, iter.ty())
+            && value_type_may_be_nullish_of(inner, self.kinds, self.types)
+        {
+            return true;
+        }
+        self.value_may_produce(iter)
+    }
+
+    fn throw_may_produce(&self, stmt: &HirStmt) -> bool {
+        let mut scan = ThrowValueScan {
+            kinds: self.kinds,
+            types: self.types,
+            program: self.program,
+            inits: &self.inits,
+            bindings: &self.bindings,
+            map_writes: &self.map_writes,
+            in_loops: self.in_loops,
+            found: false,
+        };
+        scan.visit_stmt(stmt);
+        scan.found
+    }
+}
+
+struct ThrowValueScan<'a> {
+    kinds: NullishKinds,
+    types: &'a TypeTable,
+    program: &'a HirProgram,
+    inits: &'a HashMap<LocalId, HirExpr>,
+    bindings: &'a HashSet<LocalId>,
+    map_writes: &'a MapWrites,
+    in_loops: bool,
+    found: bool,
+}
+
+impl Visitor for ThrowValueScan<'_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if self.found || matches!(expr, HirExpr::Closure { .. }) {
+            return;
+        }
+        walk_expr(self, expr);
+    }
+
+    fn visit_stmt(&mut self, stmt: &HirStmt) {
+        if self.found {
+            return;
+        }
+        if let HirStmt::Throw { expr } = stmt {
+            let mut scan = NullishValueScan {
+                kinds: self.kinds,
+                types: self.types,
+                program: self.program,
+                inits: self.inits,
+                bindings: self.bindings,
+                map_writes: self.map_writes,
+                in_loops: self.in_loops,
+                seen: Vec::new(),
+            };
+            self.found = scan.may_produce(expr);
+            return;
+        }
+        walk_stmt(self, stmt);
+    }
+}
+
+fn closure_body_can_produce(
+    body: &[HirStmt],
+    kinds: NullishKinds,
+    types: &TypeTable,
+    program: &HirProgram,
+) -> bool {
+    let mut collector = LocalInitCollector {
+        inits: HashMap::new(),
+        reassigned: HashSet::new(),
+    };
+    collector.visit_block(body);
+    let mut scan = NullishReturnScan {
+        kinds,
+        types,
+        program,
+        inits: collector.inits,
+        bindings: HashSet::new(),
+        map_writes: collect_map_writes(body),
+        in_loops: false,
+        returns_a_value: false,
+        may_produce: false,
+    };
+    scan.block(body);
+    !scan.returns_a_value || scan.may_produce
+}
+
+fn closure_can_produce(
+    expr: &HirExpr,
+    kinds: NullishKinds,
+    types: &TypeTable,
+    program: &HirProgram,
+) -> bool {
+    let HirExpr::Closure { body, .. } = expr else {
+        return true;
+    };
+    closure_body_can_produce(body, kinds, types, program)
+}
+
+fn declared_type_admits(types: &TypeTable, ty: TypeId, source: TypeId) -> bool {
+    if ty == source
+        && !matches!(
+            types.resolve(source),
+            Some(Type::Union { .. } | Type::Tuple { .. })
+        )
+    {
+        return true;
+    }
+    match types.resolve(source) {
+        None | Some(Type::Error) => false,
+        Some(Type::Null) => admits_null(types, ty),
+        Some(Type::Void) => ret_admits_a_void_value(types, ty),
+        Some(Type::Optional { inner, nullish }) => {
+            let inner_ok = declared_type_admits(types, ty, *inner);
+            inner_ok
+                && (!nullish.null || admits_null(types, ty))
+                && (!nullish.undefined || ret_admits_a_void_value(types, ty))
+        }
+        Some(Type::Union { variants }) => variants
+            .iter()
+            .all(|variant| declared_type_admits(types, ty, *variant)),
+        _ => match types.resolve(ty) {
+            Some(Type::Optional { inner, .. }) => declared_type_admits(types, *inner, source),
+            Some(Type::Union { variants }) if emits_a_unit_value(types, source) => variants
+                .iter()
+                .any(|variant| declared_type_admits(types, *variant, source)),
+            _ => false,
+        },
+    }
+}
+
+fn emits_a_unit_value(types: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        types.resolve(ty),
+        Some(
+            Type::Void
+                | Type::Null
+                | Type::Error
+                | Type::Union { .. }
+                | Type::Intersection { .. }
+                | Type::Tuple { .. }
+        )
+    )
+}
+
+fn admits_null(types: &TypeTable, ty: TypeId) -> bool {
+    match types.resolve(ty) {
+        Some(Type::Null) => true,
+        Some(Type::Optional { nullish, .. }) => nullish.null,
+        Some(Type::Union { variants }) => {
+            variants.iter().any(|variant| admits_null(types, *variant))
+        }
+        _ => false,
+    }
+}
+
+fn void_wrapper_ret(init: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    let ret = nullish_wrapper_ret(init, types)?;
+    matches!(types.resolve(ret), Some(Type::Void)).then_some(ret)
+}
+
+fn nullish_wrapper_ret(init: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    let HirExpr::Ternary {
+        then_branch,
+        else_branch,
+        ..
+    } = init
+    else {
+        return None;
+    };
+    let then_ret = nullish_closure_ret(then_branch, types)?;
+    let else_ret = nullish_closure_ret(else_branch, types)?;
+    (then_ret == else_ret).then_some(then_ret)
+}
+
+fn nullish_closure_ret(expr: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    let HirExpr::Closure { ty, .. } = expr else {
+        return None;
+    };
+    let ret = closure_ret(*ty, types)?;
+    closure_ret_needs_a_store_check(types, ret).then_some(ret)
+}
+
+fn stored_closure_ret(init: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    match init {
+        HirExpr::Closure { ty, .. } => closure_ret(*ty, types),
+        HirExpr::TypeAssertion { expr, .. } => stored_closure_ret(expr, types),
+        HirExpr::Sequence { exprs, .. } => exprs
+            .last()
+            .and_then(|last| stored_closure_ret(last, types)),
+        _ => None,
+    }
+}
+
+fn closure_ret_needs_a_store_check(types: &TypeTable, ret: TypeId) -> bool {
+    matches!(types.resolve(ret), Some(Type::Union { .. }))
+        || ret_admits_a_void_value(types, ret)
+        || admits_null(types, ret)
+        || matches!(types.resolve(ret), Some(Type::Tuple { .. }))
+}
+
+fn is_a_void_value_wrapper(init: &HirExpr, types: &TypeTable) -> bool {
+    void_wrapper_ret(init, types).is_some()
+}
+
+fn stmt_uses_a_void_wrapper_as_a_value(
+    stmt: &HirStmt,
+    wrappers: &HashMap<LocalId, TypeId>,
+    nullish_wrappers: &HashMap<LocalId, TypeId>,
+    void_locals: &HashSet<LocalId>,
+    types: &TypeTable,
+) -> bool {
+    match stmt {
+        HirStmt::Expr { expr } => {
+            expr_uses_a_void_wrapper_as_a_value(expr, wrappers, void_locals, types, false)
+        }
+        HirStmt::Let {
+            id,
+            ty,
+            init: Some(init),
+            ..
+        } => {
+            if wrappers.contains_key(id) && is_a_void_value_wrapper(init, types) {
+                false
+            } else {
+                expr_uses_a_void_wrapper_as_a_value(
+                    init,
+                    wrappers,
+                    void_locals,
+                    types,
+                    wrappers_hold_a_value(init, *ty, types, nullish_wrappers),
+                )
+            }
+        }
+        HirStmt::Let { .. } => false,
+        HirStmt::Return { value } => value.as_ref().is_some_and(|value| {
+            expr_uses_a_void_wrapper_as_a_value(value, wrappers, void_locals, types, true)
+        }),
+        HirStmt::Throw { expr } => {
+            expr_uses_a_void_wrapper_as_a_value(expr, wrappers, void_locals, types, true)
+        }
+        HirStmt::Block(stmts) => stmts.iter().any(|stmt| {
+            stmt_uses_a_void_wrapper_as_a_value(
+                stmt,
+                wrappers,
+                nullish_wrappers,
+                void_locals,
+                types,
+            )
+        }),
+        HirStmt::If {
+            cond,
+            then,
+            otherwise,
+        } => {
+            expr_uses_a_void_wrapper_as_a_value(cond, wrappers, void_locals, types, true)
+                || stmt_uses_a_void_wrapper_as_a_value(
+                    then,
+                    wrappers,
+                    nullish_wrappers,
+                    void_locals,
+                    types,
+                )
+                || otherwise.as_deref().is_some_and(|otherwise| {
+                    stmt_uses_a_void_wrapper_as_a_value(
+                        otherwise,
+                        wrappers,
+                        nullish_wrappers,
+                        void_locals,
+                        types,
+                    )
+                })
+        }
+        HirStmt::While { cond, body } => {
+            expr_uses_a_void_wrapper_as_a_value(cond, wrappers, void_locals, types, true)
+                || stmt_uses_a_void_wrapper_as_a_value(
+                    body,
+                    wrappers,
+                    nullish_wrappers,
+                    void_locals,
+                    types,
+                )
+        }
+        HirStmt::DoWhile { body, cond } => {
+            stmt_uses_a_void_wrapper_as_a_value(
+                body,
+                wrappers,
+                nullish_wrappers,
+                void_locals,
+                types,
+            ) || expr_uses_a_void_wrapper_as_a_value(cond, wrappers, void_locals, types, true)
+        }
+        HirStmt::ForOf { iter, body, .. }
+        | HirStmt::ForAwaitOf { iter, body, .. }
+        | HirStmt::ForIn { iter, body, .. } => {
+            expr_uses_a_void_wrapper_as_a_value(iter, wrappers, void_locals, types, true)
+                || stmt_uses_a_void_wrapper_as_a_value(
+                    body,
+                    wrappers,
+                    nullish_wrappers,
+                    void_locals,
+                    types,
+                )
+        }
+        HirStmt::Switch { disc, cases } => {
+            expr_uses_a_void_wrapper_as_a_value(disc, wrappers, void_locals, types, true)
+                || cases.iter().any(|case| {
+                    case.test.as_ref().is_some_and(|test| {
+                        expr_uses_a_void_wrapper_as_a_value(
+                            test,
+                            wrappers,
+                            void_locals,
+                            types,
+                            true,
+                        )
+                    }) || case.body.iter().any(|stmt| {
+                        stmt_uses_a_void_wrapper_as_a_value(
+                            stmt,
+                            wrappers,
+                            nullish_wrappers,
+                            void_locals,
+                            types,
+                        )
+                    })
+                })
+        }
+        HirStmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            stmt_uses_a_void_wrapper_as_a_value(
+                body,
+                wrappers,
+                nullish_wrappers,
+                void_locals,
+                types,
+            ) || catch.as_ref().is_some_and(|clause| {
+                stmt_uses_a_void_wrapper_as_a_value(
+                    &clause.body,
+                    wrappers,
+                    nullish_wrappers,
+                    void_locals,
+                    types,
+                )
+            }) || finally.as_deref().is_some_and(|stmt| {
+                stmt_uses_a_void_wrapper_as_a_value(
+                    stmt,
+                    wrappers,
+                    nullish_wrappers,
+                    void_locals,
+                    types,
+                )
+            })
+        }
+        HirStmt::Break { .. } | HirStmt::Continue { .. } | HirStmt::Decl(_) => false,
+    }
+}
+
+fn wrappers_hold_a_value(
+    init: &HirExpr,
+    ty: TypeId,
+    types: &TypeTable,
+    nullish_wrappers: &HashMap<LocalId, TypeId>,
+) -> bool {
+    let target = types.resolve(ty);
+    if matches!(target, None | Some(Type::Error)) {
+        return false;
+    }
+    if let Some(source) = call_of_a_nullish_wrapper(init, nullish_wrappers) {
+        target != types.resolve(source)
+    } else {
+        !matches!(target, Some(Type::Void))
+    }
+}
+
+fn call_of_a_nullish_wrapper(
+    init: &HirExpr,
+    wrappers: &HashMap<LocalId, TypeId>,
+) -> Option<TypeId> {
+    nullish_wrapper_local(init, wrappers).and_then(|id| wrappers.get(&id).copied())
+}
+
+fn nullish_wrapper_local(init: &HirExpr, wrappers: &HashMap<LocalId, TypeId>) -> Option<LocalId> {
+    let HirExpr::Call { callee, .. } = init else {
+        return None;
+    };
+    let id = match callee {
+        HirCallee::Closure(id) => *id,
+        HirCallee::Indirect(inner) => match inner.as_ref() {
+            HirExpr::Local { id, .. } => *id,
+            _ => return None,
+        },
+        HirCallee::Function(_) | HirCallee::Runtime { .. } => return None,
+    };
+    wrappers.contains_key(&id).then_some(id)
+}
+
+fn binary_operands_need_a_plain_value(op: HirBinaryOp, lhs: &HirExpr, rhs: &HirExpr) -> bool {
+    match op {
+        HirBinaryOp::Coalesce => false,
+        HirBinaryOp::Eq | HirBinaryOp::Ne | HirBinaryOp::StrictEq | HirBinaryOp::StrictNe => {
+            !matches!(lhs, HirExpr::Null(_) | HirExpr::Undefined(_))
+                && !matches!(rhs, HirExpr::Null(_) | HirExpr::Undefined(_))
+        }
+        _ => true,
+    }
+}
+
+fn expr_uses_a_void_wrapper_as_a_value(
+    expr: &HirExpr,
+    wrappers: &HashMap<LocalId, TypeId>,
+    void_locals: &HashSet<LocalId>,
+    types: &TypeTable,
+    value_used: bool,
+) -> bool {
+    match expr {
+        HirExpr::Local { id, .. } if wrappers.contains_key(id) || void_locals.contains(id) => {
+            value_used
+        }
+        HirExpr::Sequence { exprs, .. } => exprs.iter().enumerate().any(|(index, expr)| {
+            let is_last = index + 1 == exprs.len();
+            expr_uses_a_void_wrapper_as_a_value(
+                expr,
+                wrappers,
+                void_locals,
+                types,
+                value_used && is_last,
+            )
+        }),
+        HirExpr::TypeAssertion { expr, .. } => {
+            expr_uses_a_void_wrapper_as_a_value(expr, wrappers, void_locals, types, value_used)
+        }
+        HirExpr::Call { callee, args, .. } => {
+            let callee_used = match callee {
+                HirCallee::Indirect(inner) => {
+                    expr_uses_a_void_wrapper_as_a_value(
+                        inner,
+                        wrappers,
+                        void_locals,
+                        types,
+                        value_used,
+                    ) || matches!(inner.as_ref(), HirExpr::Local { id, .. } if void_locals.contains(id))
+                }
+                HirCallee::Closure(id) => {
+                    (wrappers.contains_key(id) && value_used) || void_locals.contains(id)
+                }
+                HirCallee::Function(_) | HirCallee::Runtime { .. } => false,
+            };
+            callee_used
+                || args.iter().any(|arg| {
+                    expr_uses_a_void_wrapper_as_a_value(arg, wrappers, void_locals, types, true)
+                })
+        }
+        HirExpr::Binary { op, lhs, rhs, .. } => {
+            let operands_used = binary_operands_need_a_plain_value(*op, lhs, rhs);
+            expr_uses_a_void_wrapper_as_a_value(lhs, wrappers, void_locals, types, operands_used)
+                || expr_uses_a_void_wrapper_as_a_value(
+                    rhs,
+                    wrappers,
+                    void_locals,
+                    types,
+                    operands_used,
+                )
+        }
+        HirExpr::Ternary {
+            cond,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expr_uses_a_void_wrapper_as_a_value(cond, wrappers, void_locals, types, true)
+                || expr_uses_a_void_wrapper_as_a_value(
+                    then_branch,
+                    wrappers,
+                    void_locals,
+                    types,
+                    value_used,
+                )
+                || expr_uses_a_void_wrapper_as_a_value(
+                    else_branch,
+                    wrappers,
+                    void_locals,
+                    types,
+                    value_used,
+                )
+        }
+        HirExpr::Unary { op, expr, .. } => expr_uses_a_void_wrapper_as_a_value(
+            expr,
+            wrappers,
+            void_locals,
+            types,
+            matches!(op, HirUnaryOp::Not) || value_used,
+        ),
+        HirExpr::Template { expressions, .. } => expressions.iter().any(|expr| {
+            expr_uses_a_void_wrapper_as_a_value(expr, wrappers, void_locals, types, true)
+        }),
+        _ if value_used => expr_mentions_a_void_wrapper(expr, wrappers, void_locals, types),
+        _ => false,
+    }
+}
+
+fn expr_mentions_a_void_wrapper(
+    expr: &HirExpr,
+    wrappers: &HashMap<LocalId, TypeId>,
+    void_locals: &HashSet<LocalId>,
+    types: &TypeTable,
+) -> bool {
+    struct MentionScan<'a> {
+        wrappers: &'a HashMap<LocalId, TypeId>,
+        void_locals: &'a HashSet<LocalId>,
+        types: &'a TypeTable,
+        found: bool,
+    }
+    impl Visitor for MentionScan<'_> {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.found {
+                return;
+            }
+            if matches!(expr, HirExpr::Local { id, .. }
+                if self.wrappers.contains_key(id) || self.void_locals.contains(id))
+                || is_a_void_value_wrapper(expr, self.types)
+            {
+                self.found = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = MentionScan {
+        wrappers,
+        void_locals,
+        types,
+        found: false,
+    };
+    scan.visit_expr(expr);
+    scan.found
+}
+
+fn enclosing_arrow_is_unannotated(expr: &HirExpr, unannotated_arrows: &[CoreSpan]) -> bool {
+    match expr {
+        HirExpr::Call {
+            callee: HirCallee::Indirect(inner),
+            ..
+        } => matches!(
+            inner.as_ref(),
+            HirExpr::Closure { span, .. } if unannotated_arrows.contains(span)
+        ),
+        _ => false,
+    }
+}
+
+fn closure_call_cannot_be_typed(expr: &HirExpr, types: &TypeTable) -> bool {
+    let HirExpr::Closure { ty, body, .. } = expr else {
+        return false;
+    };
+    body.iter().any(stmt_contains_a_try) && closure_ret_cannot_be_typed(*ty, types)
+}
+
+fn closure_ret_cannot_be_typed(ty: TypeId, types: &TypeTable) -> bool {
+    matches!(
+        types.resolve(ty),
+        Some(Type::Fn { ret, .. })
+            if matches!(types.resolve(*ret), None | Some(Type::Error))
+    )
+}
+
+fn closure_ret(ty: TypeId, types: &TypeTable) -> Option<TypeId> {
+    match types.resolve(ty) {
+        Some(Type::Fn { ret, .. }) => Some(*ret),
+        _ => None,
+    }
+}
+
+fn closure_body_returns_a_value_the_ret_cannot_hold(
+    body: &[HirStmt],
+    ty: TypeId,
+    types: &TypeTable,
+) -> bool {
+    let Some(ret) = closure_ret(ty, types) else {
+        return false;
+    };
+    body.iter()
+        .any(|stmt| stmt_returns_a_value_the_ret_cannot_hold(stmt, ret, types))
+}
+
+fn stmt_returns_a_value_the_ret_cannot_hold(
+    stmt: &HirStmt,
+    ret: TypeId,
+    types: &TypeTable,
+) -> bool {
+    match stmt {
+        HirStmt::Return {
+            value: Some(value), ..
+        } => !returned_value_fits_ret(types, ret, value),
+        HirStmt::Block(stmts) => stmts
+            .iter()
+            .any(|stmt| stmt_returns_a_value_the_ret_cannot_hold(stmt, ret, types)),
+        HirStmt::If {
+            then, otherwise, ..
+        } => {
+            stmt_returns_a_value_the_ret_cannot_hold(then, ret, types)
+                || otherwise.as_deref().is_some_and(|otherwise| {
+                    stmt_returns_a_value_the_ret_cannot_hold(otherwise, ret, types)
+                })
+        }
+        HirStmt::While { body, .. }
+        | HirStmt::DoWhile { body, .. }
+        | HirStmt::ForOf { body, .. }
+        | HirStmt::ForAwaitOf { body, .. }
+        | HirStmt::ForIn { body, .. } => stmt_returns_a_value_the_ret_cannot_hold(body, ret, types),
+        HirStmt::Switch { cases, .. } => cases.iter().any(|case| {
+            case.body
+                .iter()
+                .any(|stmt| stmt_returns_a_value_the_ret_cannot_hold(stmt, ret, types))
+        }),
+        HirStmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            stmt_returns_a_value_the_ret_cannot_hold(body, ret, types)
+                || catch.as_ref().is_some_and(|clause| {
+                    stmt_returns_a_value_the_ret_cannot_hold(&clause.body, ret, types)
+                })
+                || finally.as_deref().is_some_and(|finally| {
+                    stmt_returns_a_value_the_ret_cannot_hold(finally, ret, types)
+                })
+        }
+        HirStmt::Let { .. }
+        | HirStmt::Expr { .. }
+        | HirStmt::Return { value: None }
+        | HirStmt::Break { .. }
+        | HirStmt::Continue { .. }
+        | HirStmt::Throw { .. }
+        | HirStmt::Decl(_) => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LiteralKind {
+    Number,
+    Text,
+    Boolean,
+}
+
+fn literal_kind(value: &HirExpr) -> Option<LiteralKind> {
+    match value {
+        HirExpr::Int(..) | HirExpr::Float(..) => Some(LiteralKind::Number),
+        HirExpr::String(..) => Some(LiteralKind::Text),
+        HirExpr::Bool(..) => Some(LiteralKind::Boolean),
+        _ => None,
+    }
+}
+
+fn literal_fits_ret(types: &TypeTable, ret: TypeId, literal: LiteralKind) -> bool {
+    match types.resolve(ret) {
+        Some(Type::Void) => true,
+        Some(
+            Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64,
+        ) => matches!(literal, LiteralKind::Number),
+        Some(Type::String) => matches!(literal, LiteralKind::Text),
+        Some(Type::Bool) => matches!(literal, LiteralKind::Boolean),
+        Some(Type::Optional { inner, .. }) => literal_fits_ret(types, *inner, literal),
+        Some(Type::Union { variants }) => variants
+            .iter()
+            .any(|variant| literal_fits_ret(types, *variant, literal)),
+        _ => true,
+    }
+}
+
+fn returned_value_fits_ret(types: &TypeTable, ret: TypeId, value: &HirExpr) -> bool {
+    if value.ty() == ret {
+        return true;
+    }
+    if let Some(literal) = literal_kind(value) {
+        return literal_fits_ret(types, ret, literal);
+    }
+    if !value.has_static_type() {
+        return true;
+    }
+    match (types.resolve(ret), types.resolve(value.ty())) {
+        (None | Some(Type::Error), _) | (_, None | Some(Type::Error)) => true,
+        (Some(Type::Void), _) => true,
+        (Some(Type::Optional { inner, .. }), _) if *inner == value.ty() => true,
+        (Some(Type::Union { variants }), _) => variants.contains(&value.ty()),
+        _ => false,
+    }
+}
+
+fn declaration_holds_a_closure_that_cannot_be_typed(
+    init: &HirExpr,
+    types: &TypeTable,
+    enclosing_arrow_unannotated: bool,
+) -> Option<DeclarationDefect> {
+    let mut walk = DeclarationWalk {
+        types,
+        seen: Vec::new(),
+        enclosing_arrow_unannotated,
+        defect: None,
+    };
+    if walk.holds(init, false) {
+        walk.defect
+            .or(Some(DeclarationDefect::UninferrableReturnType))
+    } else {
+        None
+    }
+}
+
+struct DeclarationWalk<'a> {
+    types: &'a TypeTable,
+    seen: Vec<*const HirExpr>,
+    enclosing_arrow_unannotated: bool,
+    defect: Option<DeclarationDefect>,
+}
+
+impl DeclarationWalk<'_> {
+    fn holds(&mut self, expr: &HirExpr, inside_value_wrapper: bool) -> bool {
+        let address = std::ptr::from_ref(expr);
+        if self.seen.contains(&address) {
+            return false;
+        }
+        self.seen.push(address);
+        let types = self.types;
+        let found = match expr {
+            HirExpr::TypeAssertion { expr, .. } => self.holds(expr, inside_value_wrapper),
+            HirExpr::Sequence { exprs, .. } => exprs
+                .last()
+                .is_some_and(|last| self.holds(last, inside_value_wrapper)),
+            HirExpr::Ternary {
+                then_branch,
+                else_branch,
+                ..
+            } => self.holds(then_branch, true) || self.holds(else_branch, true),
+            HirExpr::Binary {
+                op: HirBinaryOp::And | HirBinaryOp::Or | HirBinaryOp::Coalesce,
+                lhs,
+                rhs,
+                ..
+            } => self.holds(lhs, inside_value_wrapper) || self.holds(rhs, inside_value_wrapper),
+            HirExpr::ArrayLiteral { elements, .. } => elements
+                .iter()
+                .any(|element| self.holds(element, inside_value_wrapper)),
+            HirExpr::Index { owner, .. } => self.holds(owner, inside_value_wrapper),
+            HirExpr::Closure { body, ty, .. } if inside_value_wrapper => {
+                if !body.iter().any(stmt_contains_a_try) {
+                    false
+                } else if self.enclosing_arrow_unannotated
+                    || closure_ret_cannot_be_typed(*ty, types)
+                {
+                    self.defect = Some(DeclarationDefect::UninferrableReturnType);
+                    true
+                } else if closure_body_returns_a_value_the_ret_cannot_hold(body, *ty, types) {
+                    self.defect = Some(DeclarationDefect::ReturnValueDoesNotFitTheReturnType);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                if closure_call_cannot_be_typed(expr, types) {
+                    self.defect = Some(DeclarationDefect::UninferrableReturnType);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        self.seen.pop();
+        found
+    }
+}
+
+fn copies_a_local(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Local { .. } => true,
+        HirExpr::TypeAssertion { expr, .. } => copies_a_local(expr),
+        _ => false,
+    }
+}
+
+fn stmt_contains_a_try(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Try { .. } => true,
+        HirStmt::Block(stmts) => stmts.iter().any(stmt_contains_a_try),
+        HirStmt::If {
+            then, otherwise, ..
+        } => stmt_contains_a_try(then) || otherwise.as_deref().is_some_and(stmt_contains_a_try),
+        HirStmt::While { body, .. }
+        | HirStmt::DoWhile { body, .. }
+        | HirStmt::ForOf { body, .. }
+        | HirStmt::ForAwaitOf { body, .. }
+        | HirStmt::ForIn { body, .. } => stmt_contains_a_try(body),
+        HirStmt::Switch { cases, .. } => cases
+            .iter()
+            .any(|case| case.body.iter().any(stmt_contains_a_try)),
+        HirStmt::Let { .. }
+        | HirStmt::Expr { .. }
+        | HirStmt::Return { .. }
+        | HirStmt::Break { .. }
+        | HirStmt::Continue { .. }
+        | HirStmt::Throw { .. }
+        | HirStmt::Decl(_) => false,
+    }
+}
+
+fn field_init_lifts_a_throwing_generator(decls: &[HirDecl], types: &TypeTable) -> bool {
+    decls.iter().any(|decl| match decl {
+        HirDecl::Function(function) => {
+            function.is_generator && body_has_uncaught_throw(&function.body, types)
+        }
+        _ => false,
+    })
+}
+
+fn body_has_uncaught_throw(stmts: &[HirStmt], types: &TypeTable) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| stmt_has_uncaught_throw(stmt, types))
+}
+
+fn stmt_has_uncaught_throw(stmt: &HirStmt, types: &TypeTable) -> bool {
+    match stmt {
+        HirStmt::Throw { .. } => true,
+        HirStmt::Block(stmts) => body_has_uncaught_throw(stmts, types),
+        HirStmt::If {
+            then, otherwise, ..
+        } => {
+            stmt_has_uncaught_throw(then, types)
+                || otherwise
+                    .as_deref()
+                    .is_some_and(|otherwise| stmt_has_uncaught_throw(otherwise, types))
+        }
+        HirStmt::While { body, .. }
+        | HirStmt::DoWhile { body, .. }
+        | HirStmt::ForOf { body, .. }
+        | HirStmt::ForAwaitOf { body, .. }
+        | HirStmt::ForIn { body, .. } => stmt_has_uncaught_throw(body, types),
+        HirStmt::Switch { cases, .. } => cases
+            .iter()
+            .any(|case| body_has_uncaught_throw(&case.body, types)),
+        HirStmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            (catch.is_none() && stmt_has_uncaught_throw(body, types))
+                || catch
+                    .as_ref()
+                    .is_some_and(|clause| stmt_has_uncaught_throw(&clause.body, types))
+                || finally
+                    .as_deref()
+                    .is_some_and(|finally| stmt_has_uncaught_throw(finally, types))
+        }
+        HirStmt::Let { init, .. } => init
+            .as_ref()
+            .is_some_and(|init| expr_has_uncaught_throw(init, types)),
+        HirStmt::Expr { expr } => expr_has_uncaught_throw(expr, types),
+        HirStmt::Return { value } => value
+            .as_ref()
+            .is_some_and(|value| expr_has_uncaught_throw(value, types)),
+        HirStmt::Break { .. } | HirStmt::Continue { .. } | HirStmt::Decl(_) => false,
+    }
+}
+
+fn expr_has_uncaught_throw(expr: &HirExpr, types: &TypeTable) -> bool {
+    let mut scan = ThrowEscapeScan::new(types);
+    scan.expr_throws(expr)
+}
+
+fn field_init_lowers_an_unannotated_async_closure(
+    expr: &HirExpr,
+    async_marks: &[CoreSpan],
+    types: &TypeTable,
+) -> bool {
+    struct AsyncClosureScan<'a> {
+        marks: &'a [CoreSpan],
+        types: &'a TypeTable,
+        found: bool,
+    }
+    impl Visitor for AsyncClosureScan<'_> {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.found {
+                return;
+            }
+            if let HirExpr::Closure { ty, span, .. } = expr
+                && self.marks.contains(span)
+                && matches!(
+                    self.types.resolve(*ty),
+                    Some(Type::Fn { ret, .. })
+                        if matches!(self.types.resolve(*ret), None | Some(Type::Error))
+                )
+            {
+                self.found = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = AsyncClosureScan {
+        marks: async_marks,
+        types,
+        found: false,
+    };
+    scan.visit_expr(expr);
+    scan.found
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureKind {
+    Throws,
+    Thrower,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LocalClosureKind {
+    kind: ClosureKind,
+    copied: bool,
+    loses_static_type: bool,
+}
+
+struct ThrowEscapeScan<'a> {
+    types: &'a TypeTable,
+    closure_kinds: HashMap<LocalId, LocalClosureKind>,
+    ints: HashMap<LocalId, i64>,
+}
+
+impl<'a> ThrowEscapeScan<'a> {
+    fn new(types: &'a TypeTable) -> Self {
+        Self {
+            types,
+            closure_kinds: HashMap::new(),
+            ints: HashMap::new(),
+        }
+    }
+}
+
+impl ThrowEscapeScan<'_> {
+    fn body_escapes(&mut self, stmts: &[HirStmt]) -> bool {
+        let saved = self.closure_kinds.clone();
+        let escapes = self.stmts_escape(stmts);
+        self.closure_kinds = saved;
+        escapes
+    }
+
+    fn closure_kind(&mut self, body: &[HirStmt]) -> Option<ClosureKind> {
+        let saved = self.closure_kinds.clone();
+        let escapes = self.stmts_escape(body);
+        let returns_thrower = self.stmts_return_a_throwing_closure(body);
+        self.closure_kinds = saved;
+        if escapes {
+            Some(ClosureKind::Throws)
+        } else if returns_thrower {
+            Some(ClosureKind::Thrower)
+        } else {
+            None
+        }
+    }
+
+    fn stmts_escape(&mut self, stmts: &[HirStmt]) -> bool {
+        let mut escapes = false;
+        for stmt in stmts {
+            if self.stmt_escapes(stmt) {
+                escapes = true;
+            }
+            if stmt_abruptly_transfers(stmt) {
+                break;
+            }
+        }
+        escapes
+    }
+
+    fn nested_body_escapes(&mut self, stmt: &HirStmt) -> bool {
+        match stmt {
+            HirStmt::Block(stmts) => self.body_escapes(stmts),
+            other => self.stmt_escapes(other),
+        }
+    }
+
+    fn stmt_escapes(&mut self, stmt: &HirStmt) -> bool {
+        let mut writes = IntWriteScan { scan: self };
+        walk_stmt(&mut writes, stmt);
+        match stmt {
+            HirStmt::Throw { .. } => true,
+            HirStmt::Block(stmts) => self.body_escapes(stmts),
+            HirStmt::Let { id, ty, init, .. } => {
+                let Some(init) = init else {
+                    self.closure_kinds.remove(id);
+                    self.ints.remove(id);
+                    return false;
+                };
+                match self.aliased_kind(init) {
+                    Some(kind) => {
+                        let copied = copies_a_local(init);
+                        let loses_static_type = self.loses_static_type(init)
+                            || !self.type_can_be_restored_to_a_closure(*ty);
+                        self.closure_kinds.insert(
+                            *id,
+                            LocalClosureKind {
+                                kind,
+                                copied,
+                                loses_static_type,
+                            },
+                        );
+                    }
+                    None => {
+                        self.closure_kinds.remove(id);
+                    }
+                }
+                match self.eval_int(init) {
+                    Some(value) => {
+                        self.ints.insert(*id, value);
+                    }
+                    None => {
+                        self.ints.remove(id);
+                    }
+                }
+                self.expr_throws(init)
+            }
+            HirStmt::Expr { expr } => self.expr_throws(expr),
+            HirStmt::Return { value } => {
+                value.as_ref().is_some_and(|value| self.expr_throws(value))
+            }
+            HirStmt::If {
+                cond,
+                then,
+                otherwise,
+            } => match self.eval_cond(cond) {
+                Some(true) => self.stmt_escapes(then),
+                Some(false) => otherwise
+                    .as_ref()
+                    .is_some_and(|otherwise| self.stmt_escapes(otherwise)),
+                None => {
+                    self.expr_throws(cond)
+                        || self.stmt_escapes(then)
+                        || otherwise
+                            .as_ref()
+                            .is_some_and(|otherwise| self.stmt_escapes(otherwise))
+                }
+            },
+            HirStmt::While { cond, body } => {
+                if self.eval_cond(cond) == Some(false) {
+                    false
+                } else {
+                    self.expr_throws(cond) || self.stmt_escapes(body)
+                }
+            }
+            HirStmt::DoWhile { body, cond } => self.stmt_escapes(body) || self.expr_throws(cond),
+            HirStmt::ForOf {
+                binding,
+                iter,
+                body,
+            }
+            | HirStmt::ForAwaitOf {
+                binding,
+                iter,
+                body,
+            }
+            | HirStmt::ForIn {
+                binding,
+                iter,
+                body,
+            } => {
+                self.closure_kinds.remove(binding);
+                self.ints.remove(binding);
+                self.expr_throws(iter)
+                    || self.iterates_a_type_losing_closure(iter)
+                    || self.stmt_escapes(body)
+            }
+            HirStmt::Switch { disc, cases } => self.switch_escapes(disc, cases),
+            HirStmt::Try {
+                body,
+                catch,
+                finally,
+            } => self.try_escapes(body, catch.as_ref(), finally.as_deref()),
+            HirStmt::Break { .. } | HirStmt::Continue { .. } | HirStmt::Decl(_) => false,
+        }
+    }
+
+    fn eval_int(&self, expr: &HirExpr) -> Option<i64> {
+        literal_int(expr, &|id| self.ints.get(&id).copied())
+    }
+
+    fn eval_cond(&self, expr: &HirExpr) -> Option<bool> {
+        literal_cond_with(expr, &|id| self.ints.get(&id).copied())
+    }
+
+    fn note_int_write(&mut self, expr: &HirExpr) {
+        match expr {
+            HirExpr::Assignment { target, .. } | HirExpr::CompoundUpdate { target, .. } => {
+                if let HirExpr::Local { id, .. } = target.as_ref() {
+                    self.ints.remove(id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn switch_escapes(&mut self, disc: &HirExpr, cases: &[HirSwitchCase]) -> bool {
+        if self.expr_throws(disc) {
+            return true;
+        }
+        let Some(live) = literal_int(disc, &|_| None)
+            .map(|disc| live_switch_cases(&ConstantValue::Int(disc), cases))
+        else {
+            return cases.iter().any(|case| {
+                case.test
+                    .as_ref()
+                    .is_some_and(|test| self.expr_throws(test))
+                    || self.stmts_escape(&case.body)
+            });
+        };
+        cases.iter().enumerate().any(|(index, case)| {
+            live[index]
+                && (case
+                    .test
+                    .as_ref()
+                    .is_some_and(|test| self.expr_throws(test))
+                    || self.stmts_escape(&case.body))
+        })
+    }
+
+    fn try_escapes(
+        &mut self,
+        body: &HirStmt,
+        catch: Option<&HirCatchClause>,
+        finally: Option<&HirStmt>,
+    ) -> bool {
+        let saved = self.closure_kinds.clone();
+        let body_escapes = self.nested_body_escapes(body);
+        let catch_escapes = catch.is_some_and(|clause| self.nested_body_escapes(&clause.body));
+        let (finally_escapes, finally_returns) = match finally {
+            Some(stmt) => {
+                let escapes = self.nested_body_escapes(stmt);
+                (escapes, stmt_always_returns(stmt))
+            }
+            None => (false, false),
+        };
+        self.closure_kinds = saved;
+        if finally_escapes {
+            return true;
+        }
+        if finally_returns {
+            return false;
+        }
+        let catch_reachable = body_escapes;
+        (body_escapes && catch.is_none()) || (catch_reachable && catch_escapes)
+    }
+
+    fn expr_throws(&mut self, expr: &HirExpr) -> bool {
+        match expr {
+            HirExpr::Closure { .. } => false,
+            HirExpr::Call { callee, args, .. } => {
+                if args.iter().any(|arg| self.holds_a_throwing_closure(arg)) {
+                    return true;
+                }
+                self.callee_throws(callee)
+            }
+            HirExpr::New { callee, args, .. } => {
+                if args.iter().any(|arg| self.holds_a_throwing_closure(arg)) {
+                    return true;
+                }
+                self.expr_throws(callee)
+            }
+            _ => {
+                let mut nested = NestedEscapeScan {
+                    scan: self,
+                    escapes: false,
+                };
+                walk_expr(&mut nested, expr);
+                nested.escapes
+            }
+        }
+    }
+
+    fn callee_throws(&mut self, callee: &HirCallee) -> bool {
+        match callee {
+            HirCallee::Closure(id) => self.local_throws(*id),
+            HirCallee::Indirect(inner) => self.indirect_callee_throws(inner),
+            HirCallee::Function(_) | HirCallee::Runtime { .. } => false,
+        }
+    }
+
+    fn indirect_callee_throws(&mut self, inner: &HirExpr) -> bool {
+        match inner {
+            HirExpr::Closure { body, .. } => self.closure_kind(body) == Some(ClosureKind::Throws),
+            HirExpr::Local { id, .. } => self.local_throws(*id),
+            HirExpr::OptionalChain { base, .. } => self.indirect_callee_throws(base),
+            HirExpr::Index { owner, .. } => {
+                self.iterates_a_type_losing_closure(owner) || self.expr_throws(inner)
+            }
+            HirExpr::TypeAssertion { expr, target, span } => {
+                if !self.asserted_callee_keeps_a_callable_type(expr, *target)
+                    || is_non_null_assertion(expr, *target, *span)
+                {
+                    self.aliased_kind(expr) == Some(ClosureKind::Throws)
+                        && !self.assertion_restores_a_callable_type(expr)
+                } else {
+                    let mut nested = NestedEscapeScan {
+                        scan: self,
+                        escapes: false,
+                    };
+                    nested.visit_expr(expr);
+                    nested.escapes
+                }
+            }
+            other => self.expr_throws(other),
+        }
+    }
+
+    fn local_throws(&self, id: LocalId) -> bool {
+        self.closure_kinds.get(&id).is_some_and(|kind| {
+            kind.kind == ClosureKind::Throws && (!kind.copied || kind.loses_static_type)
+        })
+    }
+
+    fn iterates_a_type_losing_closure(&mut self, iter: &HirExpr) -> bool {
+        match iter {
+            HirExpr::ArrayLiteral { elements, .. } => elements
+                .iter()
+                .any(|element| self.holds_a_type_losing_closure(element)),
+            HirExpr::TypeAssertion { expr, .. } => self.iterates_a_type_losing_closure(expr),
+            HirExpr::Index { owner, .. } => self.iterates_a_type_losing_closure(owner),
+            HirExpr::Sequence { exprs, .. } => exprs
+                .last()
+                .is_some_and(|last| self.iterates_a_type_losing_closure(last)),
+            HirExpr::Call {
+                callee: HirCallee::Runtime { name, .. },
+                args,
+                ..
+            } if name.as_str() == ARRAY_CONCAT_RUNTIME => {
+                args.iter().any(|arg| self.holds_a_type_losing_closure(arg))
+            }
+            _ => false,
+        }
+    }
+
+    fn holds_a_type_losing_closure(&mut self, element: &HirExpr) -> bool {
+        match element {
+            HirExpr::ArrayLiteral { .. }
+            | HirExpr::TypeAssertion { .. }
+            | HirExpr::Index { .. }
+            | HirExpr::Sequence { .. } => self.iterates_a_type_losing_closure(element),
+            HirExpr::Call {
+                callee: HirCallee::Runtime { name, .. },
+                ..
+            } if name.as_str() == ARRAY_CONCAT_RUNTIME => {
+                self.iterates_a_type_losing_closure(element)
+            }
+            _ => {
+                self.aliased_kind(element) == Some(ClosureKind::Throws)
+                    && self.loses_static_type(element)
+            }
+        }
+    }
+
+    fn value_kind(&mut self, expr: &HirExpr) -> Option<ClosureKind> {
+        match expr {
+            HirExpr::Closure { body, .. } => self.closure_kind(body),
+            HirExpr::TypeAssertion { expr, .. } => self.value_kind(expr),
+            HirExpr::Sequence { exprs, .. } => {
+                exprs.last().and_then(|last| self.aliased_kind(last))
+            }
+            HirExpr::Ternary {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let then_kind = self.aliased_kind(then_branch);
+                let else_kind = self.aliased_kind(else_branch);
+                match (then_kind, else_kind) {
+                    (Some(ClosureKind::Throws), _) | (_, Some(ClosureKind::Throws)) => {
+                        Some(ClosureKind::Throws)
+                    }
+                    (Some(ClosureKind::Thrower), Some(ClosureKind::Thrower)) => {
+                        Some(ClosureKind::Thrower)
+                    }
+                    _ => None,
+                }
+            }
+            HirExpr::Call { callee, .. } => match self.callee_kind(callee) {
+                Some(ClosureKind::Thrower) => Some(ClosureKind::Throws),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn callee_kind(&mut self, callee: &HirCallee) -> Option<ClosureKind> {
+        match callee {
+            HirCallee::Indirect(inner) => self.aliased_kind(inner),
+            HirCallee::Closure(id) => self.closure_kinds.get(id).map(|kind| kind.kind),
+            HirCallee::Function(_) | HirCallee::Runtime { .. } => None,
+        }
+    }
+
+    fn loses_static_type(&mut self, expr: &HirExpr) -> bool {
+        match expr {
+            HirExpr::Local { id, .. } => self
+                .closure_kinds
+                .get(id)
+                .is_some_and(|kind| kind.loses_static_type),
+            HirExpr::TypeAssertion {
+                expr: inner,
+                target,
+                span,
+            } => self.assertion_loses_static_type(inner, *target, *span),
+            HirExpr::Sequence { .. } | HirExpr::Ternary { .. } => true,
+            HirExpr::Call { callee, .. } => self.callee_kind(callee) == Some(ClosureKind::Thrower),
+            _ => false,
+        }
+    }
+
+    fn assertion_loses_static_type(
+        &mut self,
+        inner: &HirExpr,
+        target: TypeId,
+        span: CoreSpan,
+    ) -> bool {
+        if self.type_is_callable(target) {
+            return !self.type_can_be_restored_to_a_closure(inner.ty());
+        }
+        is_non_null_assertion(inner, target, span)
+            && (target != inner.ty() || self.loses_static_type(inner))
+    }
+
+    fn type_is_callable(&self, ty: TypeId) -> bool {
+        matches!(self.types.resolve(ty), Some(Type::Fn { .. }))
+    }
+
+    fn type_can_be_restored_to_a_closure(&self, ty: TypeId) -> bool {
+        match self.types.resolve(ty) {
+            None | Some(Type::Error | Type::Fn { .. }) => true,
+            Some(Type::Optional { inner, .. }) => self.type_can_be_restored_to_a_closure(*inner),
+            _ => false,
+        }
+    }
+
+    fn asserted_operand_loses_the_static_type(&mut self, value: &HirExpr) -> bool {
+        match value {
+            HirExpr::TypeAssertion { expr, .. } => self.loses_static_type(expr),
+            _ => false,
+        }
+    }
+
+    fn returns_a_nullable_closure_value(&self, value: &HirExpr) -> bool {
+        match value {
+            HirExpr::TypeAssertion { expr, target, span }
+                if is_non_null_assertion(expr, *target, *span) =>
+            {
+                self.type_is_a_nullable_closure(expr.ty())
+            }
+            _ => self.type_is_a_nullable_closure(value.ty()),
+        }
+    }
+
+    fn type_is_a_nullable_closure(&self, ty: TypeId) -> bool {
+        matches!(self.types.resolve(ty), Some(Type::Optional { .. }))
+            && self.type_can_be_restored_to_a_closure(ty)
+    }
+
+    fn asserted_callee_keeps_a_callable_type(&self, inner: &HirExpr, target: TypeId) -> bool {
+        if self.type_is_callable(target) && assertion_over_an_optional_operand(inner, self.types) {
+            return false;
+        }
+        let operand = self.types.resolve(inner.ty());
+        let operand_fits =
+            operand.is_none() || matches!(operand, Some(Type::Error | Type::Fn { .. }));
+        operand_fits && self.type_is_callable(target)
+    }
+
+    fn assertion_restores_a_callable_type(&self, operand: &HirExpr) -> bool {
+        let ty = operand.ty();
+        self.type_is_callable(ty) || self.type_is_a_nullable_closure(ty)
+    }
+
+    fn aliased_kind(&mut self, expr: &HirExpr) -> Option<ClosureKind> {
+        match expr {
+            HirExpr::Local { id, .. } => self.closure_kinds.get(id).map(|kind| kind.kind),
+            HirExpr::TypeAssertion { expr, .. } => self.aliased_kind(expr),
+            other => self.value_kind(other),
+        }
+    }
+
+    fn is_throwing_closure(&mut self, expr: &HirExpr) -> bool {
+        self.value_kind(expr) == Some(ClosureKind::Throws)
+    }
+
+    fn stores_a_throwing_closure(&mut self, expr: &HirExpr) -> bool {
+        match expr {
+            HirExpr::TypeAssertion { expr, .. } => self.stores_a_throwing_closure(expr),
+            HirExpr::Sequence { exprs, .. } => exprs
+                .last()
+                .is_some_and(|last| self.stores_a_throwing_closure(last)),
+            _ => self.is_throwing_closure(expr),
+        }
+    }
+
+    fn holds_a_throwing_closure(&mut self, expr: &HirExpr) -> bool {
+        if self.is_throwing_closure(expr) {
+            return true;
+        }
+        let mut nested = NestedEscapeScan {
+            scan: self,
+            escapes: false,
+        };
+        nested.visit_expr(expr);
+        nested.escapes
+    }
+
+    fn stmts_return_a_throwing_closure(&mut self, stmts: &[HirStmt]) -> bool {
+        stmts
+            .iter()
+            .any(|stmt| self.stmt_returns_a_throwing_closure(stmt))
+    }
+
+    fn stmt_returns_a_throwing_closure(&mut self, stmt: &HirStmt) -> bool {
+        match stmt {
+            HirStmt::Return {
+                value: Some(value), ..
+            } => {
+                self.aliased_kind(value) == Some(ClosureKind::Throws)
+                    && (self.loses_static_type(value)
+                        || self.asserted_operand_loses_the_static_type(value)
+                        || self.returns_a_nullable_closure_value(value))
+            }
+            HirStmt::Block(stmts) => self.stmts_return_a_throwing_closure(stmts),
+            HirStmt::If {
+                then, otherwise, ..
+            } => {
+                self.stmt_returns_a_throwing_closure(then)
+                    || otherwise
+                        .as_ref()
+                        .is_some_and(|otherwise| self.stmt_returns_a_throwing_closure(otherwise))
+            }
+            HirStmt::While { body, .. }
+            | HirStmt::DoWhile { body, .. }
+            | HirStmt::ForOf { body, .. }
+            | HirStmt::ForAwaitOf { body, .. }
+            | HirStmt::ForIn { body, .. } => self.stmt_returns_a_throwing_closure(body),
+            HirStmt::Switch { cases, .. } => cases
+                .iter()
+                .any(|case| self.stmts_return_a_throwing_closure(&case.body)),
+            HirStmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                self.stmt_returns_a_throwing_closure(body)
+                    || catch
+                        .as_ref()
+                        .is_some_and(|clause| self.stmt_returns_a_throwing_closure(&clause.body))
+                    || finally
+                        .as_ref()
+                        .is_some_and(|stmt| self.stmt_returns_a_throwing_closure(stmt))
+            }
+            _ => false,
+        }
+    }
+}
+
+struct IntWriteScan<'s, 'a> {
+    scan: &'s mut ThrowEscapeScan<'a>,
+}
+
+impl Visitor for IntWriteScan<'_, '_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        self.scan.note_int_write(expr);
+        walk_expr(self, expr);
+    }
+}
+
+struct NestedEscapeScan<'s, 'a> {
+    scan: &'s mut ThrowEscapeScan<'a>,
+    escapes: bool,
+}
+
+impl Visitor for NestedEscapeScan<'_, '_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if self.escapes {
+            return;
+        }
+        match expr {
+            HirExpr::Closure { body, .. } => {
+                if self.scan.body_escapes(body) {
+                    self.escapes = true;
+                    return;
+                }
+                walk_expr(self, expr);
+            }
+            HirExpr::Call { callee, args, .. } => {
+                if args
+                    .iter()
+                    .any(|arg| self.scan.holds_a_throwing_closure(arg))
+                    || self.scan.callee_throws(callee)
+                {
+                    self.escapes = true;
+                    return;
+                }
+                walk_expr(self, expr);
+            }
+            HirExpr::New { callee, args, .. } => {
+                if args
+                    .iter()
+                    .any(|arg| self.scan.holds_a_throwing_closure(arg))
+                    || self.scan.expr_throws(callee)
+                {
+                    self.escapes = true;
+                    return;
+                }
+                walk_expr(self, expr);
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+fn is_non_null_assertion(inner: &HirExpr, target: TypeId, span: CoreSpan) -> bool {
+    let operand_end = inner.span().end;
+    span.end > operand_end
+        && (target == inner.ty() || span.end - operand_end < MIN_TYPE_ASSERTION_CLAUSE_LEN)
+}
+
+fn assertion_over_an_optional_operand(expr: &HirExpr, types: &TypeTable) -> bool {
+    match expr {
+        HirExpr::TypeAssertion { expr, .. } => {
+            matches!(types.resolve(expr.ty()), Some(Type::Optional { .. }))
+        }
+        _ => false,
+    }
+}
+
+fn literal_cond_with<F: Fn(LocalId) -> Option<i64>>(expr: &HirExpr, ints: &F) -> Option<bool> {
+    match expr {
+        HirExpr::Bool(value, _) => Some(*value),
+        HirExpr::Int(value, _) => Some(*value != 0),
+        HirExpr::Float(value, _) => {
+            let value = f64::from_bits(*value);
+            Some(value != 0.0 && !value.is_nan())
+        }
+        HirExpr::String(value, _) => Some(!value.as_str().is_empty()),
+        HirExpr::Null(_) | HirExpr::Unit(_) | HirExpr::Undefined(_) => Some(false),
+        HirExpr::Global { name, .. } if name.as_str() == "NaN" => Some(false),
+        HirExpr::BigInt { value, .. } => bigint_truthiness(value.as_str()),
+        HirExpr::Local { id, .. } => ints(*id).map(|value| value != 0),
+        HirExpr::TypeAssertion { expr, .. } => literal_cond_with(expr, ints),
+        HirExpr::Unary {
+            op: HirUnaryOp::Not,
+            expr,
+            ..
+        } => Some(!literal_cond_with(expr, ints)?),
+        HirExpr::Unary {
+            op: HirUnaryOp::Void,
+            ..
+        } => Some(false),
+        HirExpr::Binary { op, lhs, rhs, .. } => match op {
+            HirBinaryOp::And => {
+                Some(literal_cond_with(lhs, ints)? && literal_cond_with(rhs, ints)?)
+            }
+            HirBinaryOp::Or => Some(literal_cond_with(lhs, ints)? || literal_cond_with(rhs, ints)?),
+            HirBinaryOp::Lt
+            | HirBinaryOp::Le
+            | HirBinaryOp::Gt
+            | HirBinaryOp::Ge
+            | HirBinaryOp::Eq
+            | HirBinaryOp::Ne
+            | HirBinaryOp::StrictEq
+            | HirBinaryOp::StrictNe => {
+                if is_nan_global(lhs) || is_nan_global(rhs) {
+                    return Some(matches!(op, HirBinaryOp::Ne | HirBinaryOp::StrictNe));
+                }
+                let lhs = literal_int(lhs, ints)?;
+                let rhs = literal_int(rhs, ints)?;
+                Some(match op {
+                    HirBinaryOp::Lt => lhs < rhs,
+                    HirBinaryOp::Le => lhs <= rhs,
+                    HirBinaryOp::Gt => lhs > rhs,
+                    HirBinaryOp::Ge => lhs >= rhs,
+                    HirBinaryOp::Eq | HirBinaryOp::StrictEq => lhs == rhs,
+                    _ => lhs != rhs,
+                })
+            }
+            _ => literal_int(expr, ints).map(|value| value != 0),
+        },
+        _ => literal_int(expr, ints).map(|value| value != 0),
+    }
+}
+
+fn bigint_truthiness(value: &str) -> Option<bool> {
+    let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.bytes().any(|byte| byte != b'0'))
+}
+
+fn is_nan_global(expr: &HirExpr) -> bool {
+    matches!(strip_assertions(expr), HirExpr::Global { name, .. } if name.as_str() == "NaN")
+}
+
+fn literal_int<F: Fn(LocalId) -> Option<i64>>(expr: &HirExpr, ints: &F) -> Option<i64> {
+    match expr {
+        HirExpr::Int(value, _) => Some(*value),
+        HirExpr::Local { id, .. } => ints(*id),
+        HirExpr::TypeAssertion { expr, .. } => literal_int(expr, ints),
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => literal_int(expr, ints)?.checked_neg(),
+        HirExpr::Binary { op, lhs, rhs, .. } => {
+            let lhs = literal_int(lhs, ints)?;
+            let rhs = literal_int(rhs, ints)?;
+            match op {
+                HirBinaryOp::Add => lhs.checked_add(rhs),
+                HirBinaryOp::Sub => lhs.checked_sub(rhs),
+                HirBinaryOp::Mul => lhs.checked_mul(rhs),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn stmt_abruptly_transfers(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Break { .. } | HirStmt::Continue { .. } => true,
+        HirStmt::Block(stmts) => stmts.last().is_some_and(stmt_abruptly_transfers),
+        HirStmt::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            if finally.as_deref().is_some_and(stmt_abruptly_transfers) {
+                true
+            } else if !stmt_abruptly_transfers(body) {
+                false
+            } else if !matches!(body.completion(), Completion::Throws) {
+                true
+            } else {
+                catch
+                    .as_ref()
+                    .is_none_or(|clause| stmt_abruptly_transfers(&clause.body))
+            }
+        }
+        _ => stmt.is_terminal(),
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum ConstantValue {
+    Int(i64),
+    Str(Atom),
+    Bool(bool),
+    Null,
+    Undefined,
+}
+
+fn constant_value(expr: &HirExpr) -> Option<ConstantValue> {
+    match strip_assertions(expr) {
+        HirExpr::Int(value, _) => Some(ConstantValue::Int(*value)),
+        HirExpr::String(value, _) => Some(ConstantValue::Str(value.clone())),
+        HirExpr::Bool(value, _) => Some(ConstantValue::Bool(*value)),
+        HirExpr::Null(_) => Some(ConstantValue::Null),
+        HirExpr::Undefined(_) | HirExpr::Unit(_) => Some(ConstantValue::Undefined),
+        _ => None,
+    }
+}
+
+fn live_switch_cases(disc: &ConstantValue, cases: &[HirSwitchCase]) -> Vec<bool> {
+    let mut live = vec![false; cases.len()];
+    let mut entries: Vec<usize> = Vec::new();
+    let mut constant_match = None;
+    for (index, case) in cases.iter().enumerate() {
+        match case.test.as_ref().map(constant_value) {
+            Some(Some(value)) => {
+                if value == *disc && constant_match.is_none() {
+                    constant_match = Some(index);
+                }
+            }
+            Some(None) => entries.push(index),
+            None => {}
+        }
+    }
+    if let Some(index) = constant_match {
+        entries.push(index);
+    } else if let Some(index) = cases.iter().position(HirSwitchCase::is_default) {
+        entries.push(index);
+    }
+    for entry in entries {
+        for index in entry..cases.len() {
+            live[index] = true;
+            if cases[index]
+                .body
+                .last()
+                .is_some_and(stmt_abruptly_transfers)
+            {
+                break;
+            }
+        }
+    }
+    live
+}
+
+fn stmt_always_returns(stmt: &HirStmt) -> bool {
+    match stmt {
+        HirStmt::Return { .. } | HirStmt::Throw { .. } => true,
+        HirStmt::Block(stmts) => stmts.last().is_some_and(stmt_always_returns),
+        _ => false,
+    }
 }
 
 fn is_field_initializer_capture(field_name: &Atom) -> bool {

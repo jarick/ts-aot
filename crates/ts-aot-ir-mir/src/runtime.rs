@@ -143,7 +143,22 @@ fn features_for(op: RuntimeOp) -> &'static [RuntimeFeature] {
         | RuntimeOp::MathAtan2
         | RuntimeOp::MathMax
         | RuntimeOp::MathMin
-        | RuntimeOp::MathRandom => &[Math],
+        | RuntimeOp::MathRandom
+        | RuntimeOp::MathCbrt
+        | RuntimeOp::MathExpm1
+        | RuntimeOp::MathLog1p
+        | RuntimeOp::MathLog2
+        | RuntimeOp::MathLog10
+        | RuntimeOp::MathFround
+        | RuntimeOp::MathImul
+        | RuntimeOp::MathClz32
+        | RuntimeOp::MathHypot
+        | RuntimeOp::MathSinh
+        | RuntimeOp::MathCosh
+        | RuntimeOp::MathTanh
+        | RuntimeOp::MathAsinh
+        | RuntimeOp::MathAcosh
+        | RuntimeOp::MathAtanh => &[Math],
         RuntimeOp::OpIn | RuntimeOp::OpInstanceof => &[],
         RuntimeOp::ObjectKeys
         | RuntimeOp::ObjectIs

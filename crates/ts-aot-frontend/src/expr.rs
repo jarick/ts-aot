@@ -13,8 +13,8 @@ use ts_aot_core::{
     Atom, Diagnostic, FieldId, LocalId, NullishKinds, Span, Type, TypeId, TypeTable,
 };
 use ts_aot_ir_hir::{
-    HirBinaryOp, HirCallee, HirClass, HirDecl, HirExpr, HirFunction, HirStmt, HirUnaryOp, Visitor,
-    walk_expr,
+    Completion, HirBinaryOp, HirCallee, HirClass, HirDecl, HirExpr, HirFunction, HirStmt,
+    HirUnaryOp, Visitor, walk_expr, walk_stmt,
 };
 
 use crate::body::FunctionBodyInput;
@@ -465,6 +465,129 @@ const ASSERT_SHIM_METHODS: &[(&str, &str)] = &[
     ("throws", "assertThrows"),
 ];
 
+pub(crate) fn widen_absent_optional_return(
+    ret: TypeId,
+    body: &[HirStmt],
+    types: &mut TypeTable,
+) -> TypeId {
+    let Some(Type::Optional { inner, nullish }) = types.resolve(ret) else {
+        return ret;
+    };
+    let (inner, nullish) = (*inner, *nullish);
+    if !nullish.null || nullish.undefined {
+        return ret;
+    }
+    if matches!(
+        types.resolve(inner),
+        None | Some(Type::Error | Type::Void | Type::Null)
+    ) {
+        return ret;
+    }
+    if body
+        .last()
+        .is_some_and(|last| last.completion() != Completion::MayFallThrough)
+    {
+        return ret;
+    }
+    if returns_may_be_null(body, types) {
+        return ret;
+    }
+    types.intern(&Type::Optional {
+        inner,
+        nullish: NullishKinds::UNDEFINED_ONLY,
+    })
+}
+
+fn returns_may_be_null(body: &[HirStmt], types: &TypeTable) -> bool {
+    let mut scan = NullReturnScan {
+        types,
+        found: false,
+    };
+    for stmt in body {
+        scan.visit_stmt(stmt);
+        if scan.found {
+            break;
+        }
+    }
+    scan.found
+}
+
+struct NullReturnScan<'a> {
+    types: &'a TypeTable,
+    found: bool,
+}
+
+impl Visitor for NullReturnScan<'_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if self.found || matches!(expr, HirExpr::Closure { .. }) {
+            return;
+        }
+        walk_expr(self, expr);
+    }
+
+    fn visit_stmt(&mut self, stmt: &HirStmt) {
+        if self.found {
+            return;
+        }
+        match stmt {
+            HirStmt::Return { value: Some(value) } => {
+                if expression_may_be_null(value, self.types) {
+                    self.found = true;
+                }
+            }
+            HirStmt::Return { value: None } | HirStmt::Decl(_) => {}
+            _ => walk_stmt(self, stmt),
+        }
+    }
+}
+
+fn expression_may_be_null(value: &HirExpr, types: &TypeTable) -> bool {
+    match value {
+        HirExpr::Null(_) => true,
+        HirExpr::Undefined(_) | HirExpr::Unit(_) => false,
+        HirExpr::Bool(..) | HirExpr::Int(..) | HirExpr::Float(..) | HirExpr::String(..) => false,
+        HirExpr::Binary {
+            op: HirBinaryOp::And | HirBinaryOp::Or | HirBinaryOp::Coalesce,
+            lhs,
+            rhs,
+            ..
+        } => expression_may_be_null(lhs, types) || expression_may_be_null(rhs, types),
+        HirExpr::Binary { .. } => false,
+        HirExpr::CompoundUpdate {
+            op: HirBinaryOp::And | HirBinaryOp::Or | HirBinaryOp::Coalesce,
+            target,
+            rhs,
+            ..
+        } => expression_may_be_null(target, types) || expression_may_be_null(rhs, types),
+        HirExpr::CompoundUpdate { .. } => false,
+        HirExpr::Unary { .. } => false,
+        HirExpr::Template { tag: None, .. } => false,
+        HirExpr::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            expression_may_be_null(then_branch, types) || expression_may_be_null(else_branch, types)
+        }
+        HirExpr::TypeAssertion { expr, .. } => expression_may_be_null(expr, types),
+        other => type_may_be_null(other.ty(), types),
+    }
+}
+
+fn type_may_be_null(ty: TypeId, types: &TypeTable) -> bool {
+    match types.resolve(ty) {
+        None | Some(Type::Error | Type::Null) => true,
+        Some(Type::Optional { inner, nullish }) => nullish.null || type_may_be_null(*inner, types),
+        Some(Type::Union { variants }) => variants
+            .iter()
+            .any(|variant| type_may_be_null(*variant, types)),
+        Some(Type::Intersection { parts }) => {
+            parts.iter().any(|part| type_may_be_null(*part, types))
+        }
+        _ => false,
+    }
+}
+
 impl SkeletonBuilder {
     fn identifier_expr(
         &mut self,
@@ -890,6 +1013,7 @@ impl SkeletonBuilder {
         } else {
             ret_ty
         };
+        let ret_ty = widen_absent_optional_return(ret_ty, &body, senv.types);
         let param_types: Vec<TypeId> = params.iter().map(|p| p.ty).collect();
         let param_optional: Vec<bool> = params.iter().map(|p| p.optional).collect();
         let fn_ty = senv.types.intern(&Type::Fn {
@@ -1038,6 +1162,7 @@ impl SkeletonBuilder {
         } else {
             ret_ty
         };
+        let ret_ty = widen_absent_optional_return(ret_ty, &body, senv.types);
         let param_types: Vec<TypeId> = params.iter().map(|p| p.ty).collect();
         let param_optional: Vec<bool> = params.iter().map(|p| p.optional).collect();
         let fn_ty = senv.types.intern(&Type::Fn {
@@ -1154,7 +1279,20 @@ impl SkeletonBuilder {
         let element_ty = if func.return_type.is_some() {
             element_ty
         } else {
-            infer_generator_element_ty(&body, senv.types).unwrap_or(element_ty)
+            match infer_generator_element_ty(&body, senv.types) {
+                Ok(Some(ty)) => ty,
+                Ok(None) => element_ty,
+                Err(()) => {
+                    senv.report_unsupported(
+                        crate::decl::RETURN_TYPE_INFERENCE_CODE,
+                        "the generator yields values of incompatible types, so its element type \
+                         cannot be inferred; annotate the return type explicitly or yield values \
+                         of one type",
+                        func.span,
+                    );
+                    return HirExpr::Unit(span);
+                }
+            }
         };
         let name = self.fresh_generator_expr_name(senv);
         let param_types: Vec<TypeId> = params.iter().map(|p| p.ty).collect();
@@ -2214,7 +2352,7 @@ impl SkeletonBuilder {
         let previous_callee_position = self.in_callee_position;
         self.in_callee_position = true;
         let callee_expr = self.walk_expr(senv, &call.callee, scope);
-        self.in_callee_position = previous_callee_position;
+        self.in_callee_position = false;
         let (callee_expr, static_owner) = self.resolve_static_method_callee(
             senv,
             callee_expr,
@@ -2243,6 +2381,7 @@ impl SkeletonBuilder {
                 }
             }
         }
+        self.in_callee_position = previous_callee_position;
         if let Some(static_name) = static_method_name.as_ref()
             && let Some(captures) = self.static_method_captures.get(static_name).cloned()
         {
@@ -2260,6 +2399,19 @@ impl SkeletonBuilder {
                     _ => None,
                 });
             if let Some(source_arity) = source_arity {
+                if args.len() > source_arity {
+                    senv.report_unsupported(
+                        "E0500",
+                        format!(
+                            "the lifted static method `{name}` takes {source_arity} argument(s), \
+                             but {} were supplied",
+                            args.len()
+                        )
+                        .as_str(),
+                        call.span,
+                    );
+                    return HirExpr::Unit(core_span_from_oxc(call.span));
+                }
                 while args.len() < source_arity {
                     args.push(HirExpr::Undefined(span));
                 }
@@ -2428,6 +2580,17 @@ impl SkeletonBuilder {
             },
             _ => senv.error_ty(),
         };
+        let ty = if matches!(
+            senv.types.resolve(ty),
+            None | Some(ts_aot_core::Type::Error)
+        ) {
+            match senv.types.resolve(callee_expr.ty()) {
+                Some(ts_aot_core::Type::Fn { ret, .. }) => *ret,
+                _ => ty,
+            }
+        } else {
+            ty
+        };
         let call_expr = HirExpr::Call {
             callee: HirCallee::Indirect(Box::new(callee_expr)),
             args,
@@ -2549,6 +2712,8 @@ impl SkeletonBuilder {
         scope: &mut BodyScope,
     ) -> HirExpr {
         let span = core_span_from_oxc(call.span);
+        let previous_callee_position = self.in_callee_position;
+        self.in_callee_position = false;
         let mut args = Vec::with_capacity(call.arguments.len());
         for arg in &call.arguments {
             match arg {
@@ -2563,6 +2728,7 @@ impl SkeletonBuilder {
                 }
             }
         }
+        self.in_callee_position = previous_callee_position;
         let Some(parent) = self.current_super_class.clone() else {
             senv.report_unsupported(
                 "E0500",
@@ -3165,7 +3331,9 @@ impl SkeletonBuilder {
                         && !SkeletonBuilder::captured_name_is_visible(senv, obj.name.as_str())
                         && self.class_types.get(obj.name.as_str()).copied() == Some(declaring_ty)
                 }
-                Expression::ThisExpression(_) => self.in_static_method,
+                Expression::ThisExpression(_) => {
+                    self.in_static_method && self.current_class_ty == Some(declaring_ty)
+                }
                 _ => false,
             };
             if !receiver_ok {
@@ -5127,7 +5295,10 @@ fn is_generator_wrapper_name(name: &str, is_async: bool) -> bool {
     }
 }
 
-fn infer_generator_element_ty(body: &[HirStmt], types: &mut TypeTable) -> Option<TypeId> {
+fn infer_generator_element_ty(
+    body: &[HirStmt],
+    types: &mut TypeTable,
+) -> Result<Option<TypeId>, ()> {
     struct YieldTyScan<'a> {
         types: &'a mut TypeTable,
         found: Vec<TypeId>,
@@ -5157,7 +5328,9 @@ fn infer_generator_element_ty(body: &[HirStmt], types: &mut TypeTable) -> Option
         scan.visit_stmt(stmt);
     }
     let YieldTyScan { types, found } = scan;
-    let first = *found.first()?;
+    let Some(first) = found.first().copied() else {
+        return Ok(None);
+    };
     let all_numeric = found.iter().all(|ty| {
         matches!(
             types.resolve(*ty),
@@ -5178,10 +5351,16 @@ fn infer_generator_element_ty(body: &[HirStmt], types: &mut TypeTable) -> Option
     let any_float = found
         .iter()
         .any(|ty| matches!(types.resolve(*ty), Some(Type::F32 | Type::F64)));
-    if all_numeric && any_float {
-        return Some(types.intern(&Type::F64));
+    if all_numeric {
+        if any_float {
+            return Ok(Some(types.intern(&Type::F64)));
+        }
+        return Ok(Some(first));
     }
-    Some(first)
+    if found.iter().all(|ty| *ty == first) {
+        return Ok(Some(first));
+    }
+    Err(())
 }
 
 fn declares_name(program: &ts_aot_ir_hir::HirProgram, name: &Atom) -> bool {

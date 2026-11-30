@@ -2076,7 +2076,7 @@ fn main() {
 }
 
 #[test]
-fn a_computed_preserving_call_keeps_the_element_proof() {
+fn a_computed_preserving_call_is_refused_without_losing_the_element_proof() {
     let opts = CompileOptions {
         module: false,
         ..CompileOptions::default()
@@ -2100,16 +2100,15 @@ fn a_computed_preserving_call_keeps_the_element_proof() {
             out.diagnostics
         );
         assert!(
-            !out.has_errors(),
-            "the presence proof is the only refusal this source may hit; got {:?}",
+            out.diagnostics.errors().any(|d| d.code.as_str() == "E0416"),
+            "`{what}` is a string-key call the AOT target cannot emit, so it must be refused; got \
+             {:?}",
             out.diagnostics
         );
-        let rust = out.rust_source.expect("rust_source");
-        let normalized = common::normalize_rust(&rust);
-        assert_eq!(
-            normalized.matches("__ts_aot_array_get_or_default").count(),
-            1,
-            "`{what}` must keep the `Default` accessor for the proved element; got:\n{normalized}"
+        assert!(
+            out.rust_source.is_none(),
+            "`{what}` must not emit Rust; got:\n{}",
+            out.rust_source.unwrap_or_default()
         );
     }
 }

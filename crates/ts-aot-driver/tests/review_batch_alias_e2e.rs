@@ -331,10 +331,12 @@ function f(flag: boolean): number {
   }
   class C { read(): number { return items[0]; } }
   const c = new C();
-  alias[0] = 9;
-  return c.read();
+  alias[0] = 5;
+  other[0] = 7;
+  return c.read() * 100 + other[0];
 }
 export function got0(): number { return f(true); }
+export function got1(): number { return f(false); }
 ";
 
 #[test]
@@ -347,7 +349,7 @@ fn the_else_arm_does_not_see_the_then_arms_closure_effects() {
     check(
         "if_else_else_only",
         IF_ELSE_ELSE_ARM_CALLS_THE_OLD_CLOSURE,
-        &[1.0],
+        &[107.0, 107.0],
     );
 }
 

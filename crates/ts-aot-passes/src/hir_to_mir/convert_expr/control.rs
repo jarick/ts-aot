@@ -355,7 +355,7 @@ impl ExprConverter {
                 self.resolve_accessor_setter(owner, field_name, shared_struct_ids, types)
         {
             let rhs_ty = hir_expr_type_id(value).unwrap_or(ty);
-            if !is_assignment_compatible(value, rhs_ty, value_ty, types, target.span(), ctx, self) {
+            if !check_assignment_value(value, rhs_ty, value_ty, types, target.span(), ctx, self) {
                 return MirExpr::Unit;
             }
             let receiver = self.convert_accessor_receiver(
@@ -408,7 +408,7 @@ impl ExprConverter {
         }
         let rhs_ty = hir_expr_type_id(value).unwrap_or(ty);
         let target_ty = self.assignment_target_ty(target, ty, types);
-        if !is_assignment_compatible(value, rhs_ty, target_ty, types, target.span(), ctx, self) {
+        if !check_assignment_value(value, rhs_ty, target_ty, types, target.span(), ctx, self) {
             return MirExpr::Unit;
         }
         let value_ty = match types.resolve(rhs_ty) {
@@ -501,7 +501,7 @@ impl ExprConverter {
 
         let target_ty = self.assignment_target_ty(target, ty, types);
         let rhs_ty = hir_expr_type_id(rhs).unwrap_or(ty);
-        if !is_assignment_compatible(rhs, rhs_ty, target_ty, types, target.span(), ctx, self) {
+        if !check_assignment_value(rhs, rhs_ty, target_ty, types, target.span(), ctx, self) {
             return MirExpr::Unit;
         }
 
@@ -710,7 +710,7 @@ impl ExprConverter {
         );
 
         let rhs_ty = hir_expr_type_id(rhs).unwrap_or(ty);
-        if !is_assignment_compatible(rhs, rhs_ty, value_ty, types, target.span(), ctx, self) {
+        if !check_assignment_value(rhs, rhs_ty, value_ty, types, target.span(), ctx, self) {
             return Some(MirExpr::Unit);
         }
 
@@ -1015,6 +1015,46 @@ fn optional_payload_ty(ty: TypeId, types: &TypeTable) -> Option<TypeId> {
     optional.then_some(current)
 }
 
+fn optional_depth(ty: TypeId, types: &TypeTable) -> usize {
+    let mut depth = 0;
+    let mut current = ty;
+    while let Some(Type::Optional { inner, .. }) = types.resolve(current) {
+        depth += 1;
+        current = *inner;
+    }
+    depth
+}
+
+fn report_nested_optional_numeric_error(ctx: &mut PassContext, span: Span) -> bool {
+    report_compat_error(
+        ctx,
+        "E0408",
+        "a doubly optional numeric argument cannot reach a doubly optional numeric parameter \
+         whose payload type this AOT target cannot match; the payload nested inside an optional \
+         is not cast, so the generated crate would not compile. Make both payloads the same \
+         numeric type, or unwrap one optional layer before the call",
+        span,
+    )
+}
+
+fn nested_optional_payload_needs_cast(
+    value_payload: TypeId,
+    target_payload: TypeId,
+    types: &TypeTable,
+) -> bool {
+    if value_payload == target_payload {
+        return false;
+    }
+    matches!(
+        (
+            types.resolve(value_payload),
+            types.resolve(target_payload)
+        ),
+        (Some(value), Some(target))
+            if is_primitive_cast_target(value) && is_primitive_cast_target(target)
+    )
+}
+
 fn classify_hir(
     value: &HirExpr,
     value_ty: TypeId,
@@ -1153,16 +1193,48 @@ pub(super) fn is_call_argument_compatible(
         );
     }
     if !is_primitive_category(value_cat) {
-        if value_cat == TypeCategory::Other
-            && param_optional
-            && let Some(payload_ty) = optional_payload_ty(value_ty, types)
-        {
-            let inner_cat = classify_hir(value, payload_ty, types, converter);
-            if is_primitive_category(inner_cat) {
-                return report_category_mismatch(target_cat, inner_cat, span, ctx);
+        if value_cat == TypeCategory::Other && param_optional {
+            let nested_target =
+                optional_depth(param_ty, types) >= 2 && matches!(target_cat, TypeCategory::Numeric);
+            if nested_target && matches!(types.resolve(value_ty), None | Some(Type::Error)) {
+                return report_nested_optional_numeric_error(ctx, span);
+            }
+            if let Some(payload_ty) = optional_payload_ty(value_ty, types) {
+                let inner_cat = classify_hir(value, payload_ty, types, converter);
+                if is_primitive_category(inner_cat) {
+                    if nested_target
+                        && optional_depth(value_ty, types) >= 2
+                        && nested_optional_payload_needs_cast(payload_ty, target_ty, types)
+                    {
+                        return report_nested_optional_numeric_error(ctx, span);
+                    }
+                    return report_category_mismatch(target_cat, inner_cat, span, ctx);
+                }
             }
         }
         return true;
+    }
+    is_assignment_compatible(value, value_ty, target_ty, types, span, ctx, converter)
+}
+
+pub(super) fn check_assignment_value(
+    value: &HirExpr,
+    value_ty: TypeId,
+    target_ty: TypeId,
+    types: &TypeTable,
+    span: Span,
+    ctx: &mut PassContext,
+    converter: &ExprConverter,
+) -> bool {
+    if !crate::hir_to_mir::nullish::check_assertion_nullish_write(
+        value,
+        target_ty,
+        types,
+        span,
+        ctx,
+        "the assignment target",
+    ) {
+        return false;
     }
     is_assignment_compatible(value, value_ty, target_ty, types, span, ctx, converter)
 }

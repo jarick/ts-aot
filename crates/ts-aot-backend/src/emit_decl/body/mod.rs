@@ -1,8 +1,11 @@
-use self::helpers::{as_promise_type, loop_label};
+use self::helpers::loop_label;
 use self::runtime_call::collections::emit_weakmap_liveness_binding;
 use self::self_env::emit_env_prelude;
 use self::stmt::emit_block_stmts;
-use self::stmt_flow::{block_contains_try, mir_block_has_value_return, mir_block_terminates};
+use self::stmt_flow::{
+    block_contains_try, mir_block_has_value_return, mir_block_terminates,
+    push_fallthrough_terminator,
+};
 use super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
@@ -93,35 +96,14 @@ pub(crate) fn emit_body(
         stmts = prelude;
     }
     if !body_ctx.is_generator() && !mir_block_terminates(&f.body.block) {
-        let (through_result, promise_ok) = match emit_env.types.resolve(f.ret) {
-            Some(Type::Result { ok, .. }) => (
-                true,
-                as_promise_type(*ok, emit_env).map(|(_, promise_ok)| promise_ok),
-            ),
-            _ => (
-                false,
-                as_promise_type(f.ret, emit_env).map(|(_, promise_ok)| promise_ok),
-            ),
-        };
-        let async_unit_completion = f.effects.is_async
-            && promise_ok.is_some_and(|ok| matches!(emit_env.types.resolve(ok), Some(Type::Void)));
-        let result_void = matches!(
-            emit_env.types.resolve(f.ret),
-            Some(Type::Result { ok, .. })
-                if matches!(emit_env.types.resolve(*ok), Some(Type::Void))
-        );
-        if async_unit_completion {
-            let unit = quote!(ts_aot_runtime::__ts_aot_promise_resolve_value::<()>(()));
-            if through_result {
-                stmts.push(quote!(return Ok(#unit);));
-            } else {
-                stmts.push(quote!(return #unit;));
-            }
-        } else if result_void {
-            stmts.push(quote!(return Ok(());));
-        } else if !matches!(emit_env.types.resolve(f.ret), Some(Type::Void)) {
-            stmts.push(quote!(unreachable!()));
-        }
+        push_fallthrough_terminator(
+            &mut stmts,
+            &f.body.block,
+            f.ret,
+            f.effects.is_async,
+            ctx,
+            emit_env,
+        )?;
     }
     if body_ctx.is_generator() {
         let co = body_ctx.gen_co().ok_or_else(|| {

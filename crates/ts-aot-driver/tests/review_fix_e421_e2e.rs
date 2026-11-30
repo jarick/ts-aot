@@ -1,3 +1,6 @@
+mod common;
+
+use common::normalize_rust;
 use ts_aot_driver::{CompileOptions, Driver, DriverOutput, EmitStage};
 use ts_aot_test_support::{check_generated_crate, run_generated_crate};
 
@@ -73,36 +76,35 @@ fn a_call_of_a_closure_field_written_by_a_free_function_returns_the_node_value()
     const SOURCE: &str = "class B { f: () => number; g(): number { return this.f(); } } \
          function init(b: B) { b.f = (): number => 9; } \
          export function got(): number { const b = new B(); init(b); return b.g(); }";
-    runs_to("e421_free_function_field_write", SOURCE, "9.0");
-}
-
-#[test]
-fn a_call_of_a_closure_field_written_by_a_free_function_after_construction_is_accepted() {
-    const SOURCE: &str = "class B { f: () => number; g(): number { return this.f(); } } \
-         function init(b: B) { b.f = (): number => 9; } \
-         export function got(): number { const b = new B(); init(b); return b.g(); }";
     let rust = rust_of(SOURCE);
     assert!(
-        rust.contains("__TsFnValue0 :: TsAotClosure0"),
+        normalize_rust(&rust).contains("__TsFnValue0::TsAotClosure0"),
         "the free function must emit the closure assignment into the field; got:\n{rust}"
     );
+    check_generated_crate("e421_free_function_field_write", &rust);
+    let stdout = run_generated_crate(
+        "e421_free_function_field_write",
+        &rust,
+        &main_that_asserts("e421_free_function_field_write", "9.0"),
+    );
+    assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
 
 #[test]
-fn a_call_of_a_closure_field_initialized_in_the_field_is_refused_without_rust() {
+fn a_call_of_a_closure_field_initialized_in_the_field_returns_the_node_value() {
     const SOURCE: &str = "class C { f: () => number = (): number => 5; \
          g(): number { return this.f(); } } \
          export function got(): number { return new C().g(); }";
-    assert_refused(SOURCE, "E0421", "unset function value");
+    runs_to("e421_field_initialized_closure", SOURCE, "5.0");
 }
 
 #[test]
-fn a_call_of_an_alias_shaped_closure_field_initialized_in_the_field_is_refused_without_rust() {
+fn a_call_of_an_alias_shaped_closure_field_initialized_in_the_field_returns_the_node_value() {
     const SOURCE: &str = "class A { m(): number { return 1; } } \
          class B extends A { __super_1_A_m: () => number = (): number => 3; \
          g(): number { return this.__super_1_A_m(); } } \
          export function got(): number { return new B().g(); }";
-    assert_refused(SOURCE, "E0421", "unset function value");
+    runs_to("e421_alias_shaped_field_initialized_closure", SOURCE, "3.0");
 }
 
 #[test]

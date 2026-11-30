@@ -3162,7 +3162,7 @@ fn body_walker_update_lowers_pre_increment_with_post_false() {
 
 #[test]
 fn body_walker_compound_update_does_not_clone_target_side_effects() {
-    let f = sole_function("function f(o: Vec<i64>, k: i64): void { o[k()]++; }");
+    let f = sole_function("function f(o: Vec<i64>, k: () => i64): void { o[k()]++; }");
     let body = &f.body[0];
     let HirStmt::Expr {
         expr: HirExpr::CompoundUpdate { target, rhs, .. },
@@ -3321,7 +3321,9 @@ fn body_walker_inner_let_shadows_outer_and_outer_visible_after_block() {
 
 #[test]
 fn body_walker_top_level_predeclare_picks_up_inner_block_lexical_via_walk_lookup() {
-    let f = sole_function("function f(): number { let bar = 1; { bar(); } return 0; }");
+    let f = sole_function(
+        "function f(f2: () => number): number { let bar = f2; { bar(); } return 0; }",
+    );
     let call_local_in_inner = f.body.iter().find_map(|s| match s {
         HirStmt::Block(inner) => inner.iter().find_map(|s| match s {
             HirStmt::Expr {
@@ -4106,7 +4108,7 @@ fn body_walker_array_expression_with_identifiers_walks_local_refs() {
 
 #[test]
 fn body_walker_array_expression_nested_walks_inner_array() {
-    let f = sole_function("function f(): i64[] { return [[1, 2], [3]]; }");
+    let f = sole_function("function f(): i64[][] { return [[1, 2], [3]]; }");
     let HirStmt::Return { value: Some(expr) } = &f.body[0] else {
         panic!("expected Return, got {:?}", f.body[0]);
     };
@@ -4139,7 +4141,7 @@ fn body_walker_array_expression_nested_walks_inner_array() {
 
 #[test]
 fn body_walker_array_expression_elision_becomes_undefined() {
-    let f = sole_function("function f(): i64[] { return [1, , 3]; }");
+    let f = sole_function("function f(): (i64 | undefined)[] { return [1, , 3]; }");
     let HirStmt::Return { value: Some(expr) } = &f.body[0] else {
         panic!("expected Return, got {:?}", f.body[0]);
     };

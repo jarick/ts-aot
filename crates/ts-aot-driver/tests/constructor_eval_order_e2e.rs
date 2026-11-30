@@ -80,16 +80,33 @@ fn assert_initialized(literal: &str, fields: &[&str], body: &str) {
 
 #[test]
 fn an_argument_is_materialized_before_the_instance_allocation() {
-    const SOURCE: &str = "let order: number = 0; \
-         function arg(): number { order = 1; return 5; } \
-         class C { n: number = order === 1 ? 2 : 9; constructor(x: number) { } } \
-         export function run(): number { order = 0; const c = new C(arg()); return c.n; }";
+    const SOURCE: &str = "let log: number = 0; \
+         function mark(v: number): number { log = log * 10 + v; return v; } \
+         function arg(): number { mark(1); return 5; } \
+         class C { n: number = mark(2); constructor(x: number) { mark(3); } } \
+         export function run(): number { const c = new C(arg()); return log; }";
+    const MAIN: &str = r#"
+use ts_aot_runtime::{Bump, Ctx, Host};
+
+struct NoHost;
+impl Host for NoHost {}
+
+fn main() {
+    let host = NoHost;
+    let bump = Bump::new();
+    let ctx = Ctx { arena: &bump, host: &host };
+    assert_eq!(eval_order_log::run(&ctx), 123.0);
+    println!("ok");
+}
+"#;
+    const UNRESOLVED: &str = "class U { n = missing(); constructor(x: number) { } } \
+         export function run(): number { return new U(1).n; }";
     let out = compile_module(SOURCE);
     assert!(!out.has_errors(), "got {:?}", out.diagnostics);
     assert!(
-        out.diagnostics.iter().any(|d| d.code.as_str() == "E0406"),
-        "a non-literal field initializer is still unsupported (`E0406`, the field keeps its zero \
-         value), which is why this test asserts the statement order and not `c.n`; got {:?}",
+        !out.diagnostics.iter().any(|d| d.code.as_str() == "E0406"),
+        "the non-literal field initializer is lowered into the constructor now, so it must not be \
+         reported as unsupported; got {:?}",
         out.diagnostics
     );
 
@@ -106,15 +123,33 @@ fn an_argument_is_materialized_before_the_instance_allocation() {
     let ctor_at = body
         .find("C::C__constructor(")
         .unwrap_or_else(|| panic!("the constructor call must stay; got:\n{body}"));
-    assert_initialized(struct_literal(&body, "C{"), &["n"], &body);
+    let literal = struct_literal(&body, "C{");
+    assert_initialized(literal, &["n"], &body);
+    assert!(
+        literal.contains("mark(__ctx,2.0)"),
+        "the field initializer must be lowered into the allocation; got `{literal}` in:\n{body}"
+    );
     assert!(
         arg_at < alloc_at,
         "the argument must be evaluated before the instance (and so before the field \
-         initializers) is emitted; got:\n{body}"
+         initializer) is emitted; got:\n{body}"
     );
     assert!(
         alloc_at < ctor_at,
         "the instance must be allocated before the constructor runs; got:\n{body}"
+    );
+
+    check_generated_crate("eval_order_log", &rust);
+    let stdout = run_generated_crate("eval_order_log", &rust, MAIN);
+    assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
+
+    let out = compile_module(UNRESOLVED);
+    assert!(!out.has_errors(), "got {:?}", out.diagnostics);
+    assert!(
+        out.diagnostics.iter().any(|d| d.code.as_str() == "E0406"),
+        "a module-level instance field whose type does not resolve still cannot be lowered, so the \
+         `E0406` refusal survives for that shape; got {:?}",
+        out.diagnostics
     );
 }
 

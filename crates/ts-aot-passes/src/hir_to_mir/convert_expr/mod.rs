@@ -75,6 +75,15 @@ impl ExprConverter {
                 ty,
                 ..
             } => {
+                if let Some(mir) = self.try_math_constant_dispatch(
+                    owner,
+                    field_name.as_str(),
+                    e.span(),
+                    types,
+                    ctx,
+                ) {
+                    return mir;
+                }
                 if let Some(mir) = self.try_array_len_property_dispatch(
                     owner,
                     field_name.as_str(),

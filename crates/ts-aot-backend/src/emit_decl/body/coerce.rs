@@ -84,12 +84,26 @@ fn integer_width(ty: &Type) -> Option<(bool, u8)> {
 }
 
 pub(super) fn existing_f64_id(types: &TypeTable) -> Option<TypeId> {
+    existing_type_id(types, &Type::F64)
+}
+
+fn existing_type_id(types: &TypeTable, wanted: &Type) -> Option<TypeId> {
     types
         .types()
         .iter()
-        .position(|ty| matches!(ty, Type::F64))
+        .position(|ty| ty == wanted)
         .and_then(|index| u32::try_from(index).ok())
         .map(TypeId::from_raw)
+}
+
+fn int32_wide_type_id(types: &TypeTable) -> Option<TypeId> {
+    [Type::I64, Type::I32, Type::F64]
+        .iter()
+        .find_map(|wanted| existing_type_id(types, wanted))
+}
+
+fn covers_whole_int32(ty: &Type) -> bool {
+    matches!(ty, Type::I32 | Type::I64)
 }
 
 fn common_numeric_id(
@@ -161,13 +175,31 @@ pub(super) fn bitwise_operand_ty(
     if !is_js_bitwise_expr(expr) {
         return None;
     }
-    let other_is_numeric = other
-        .and_then(|ty| emit_env.types.resolve(ty))
-        .is_some_and(is_numeric_type);
-    if other_is_numeric {
-        other
+    if let Some(other_ty) = other.and_then(|ty| emit_env.types.resolve(ty))
+        && is_numeric_type(other_ty)
+    {
+        if is_integer_type(other_ty) && !covers_whole_int32(other_ty) {
+            return int32_wide_type_id(emit_env.types).or(other);
+        }
+        return other;
+    }
+    existing_f64_id(emit_env.types)
+}
+
+pub(super) fn division_value_ty(
+    left: &MirExpr,
+    right: &MirExpr,
+    left_ty: Option<TypeId>,
+    right_ty: Option<TypeId>,
+    emit_env: &EmitEnv,
+) -> Option<TypeId> {
+    let common = common_numeric_target(left_ty, right_ty, emit_env);
+    let integer_operands =
+        common.is_some_and(|ty| emit_env.types.resolve(ty).is_some_and(is_integer_type));
+    if integer_operands || is_js_bitwise_expr(left) || is_js_bitwise_expr(right) {
+        existing_f64_id(emit_env.types).or(common)
     } else {
-        existing_f64_id(emit_env.types)
+        common
     }
 }
 
@@ -177,6 +209,24 @@ pub(super) fn numeric_expr_ty(
     emit_env: &EmitEnv,
     body_ctx: &BodyCtx,
 ) -> Option<TypeId> {
+    if let MirExpr::Binary {
+        op, left, right, ..
+    } = expr
+        && matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+        )
+    {
+        let left_base = numeric_expr_ty(left, ctx, emit_env, body_ctx);
+        let right_base = numeric_expr_ty(right, ctx, emit_env, body_ctx);
+        let left_ty = bitwise_operand_ty(left, right_base, emit_env).or(left_base);
+        let right_ty = bitwise_operand_ty(right, left_base, emit_env).or(right_base);
+        return if matches!(op, BinaryOp::Div | BinaryOp::Mod) {
+            division_value_ty(left, right, left_ty, right_ty, emit_env)
+        } else {
+            common_numeric_target(left_ty, right_ty, emit_env)
+        };
+    }
     if let Some(ty) = value_ty(expr, ctx, emit_env, body_ctx)
         && emit_env.types.resolve(ty).is_some_and(is_numeric_type)
     {
@@ -193,27 +243,7 @@ pub(super) fn numeric_expr_ty(
     {
         return numeric_expr_ty(operand, ctx, emit_env, body_ctx);
     }
-    let MirExpr::Binary {
-        op, left, right, ..
-    } = expr
-    else {
-        return None;
-    };
-    if !matches!(
-        op,
-        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
-    ) {
-        return None;
-    }
-    let left_base = numeric_expr_ty(left, ctx, emit_env, body_ctx);
-    let right_base = numeric_expr_ty(right, ctx, emit_env, body_ctx);
-    let left_ty = bitwise_operand_ty(left, right_base, emit_env).or(left_base);
-    let right_ty = bitwise_operand_ty(right, left_base, emit_env).or(right_base);
-    if matches!(op, BinaryOp::Div) && (is_js_bitwise_expr(left) || is_js_bitwise_expr(right)) {
-        return existing_f64_id(emit_env.types)
-            .or_else(|| common_numeric_target(left_ty, right_ty, emit_env));
-    }
-    common_numeric_target(left_ty, right_ty, emit_env)
+    None
 }
 
 pub(super) fn dynamic_string_coerce(

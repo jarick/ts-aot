@@ -173,11 +173,10 @@ fn a_throw_after_a_rebind_in_a_loop_that_runs_still_refuses() {
 }
 
 const F3_MERGED_CLOSURE_CALL: &str = r"
-function f(): number {
+function f(flag: boolean): number {
   const items: number[] = [1, 2];
   const other: number[] = [9, 9];
   let alias: number[] = other;
-  let flag: boolean = true;
   let cb: () => void = (): void => {};
   if (flag) {
     cb();
@@ -190,7 +189,7 @@ function f(): number {
   alias[0] = 7;
   return c.read();
 }
-export function got(): number { return f(); }
+export function got(): number { return f(true); }
 ";
 
 #[test]

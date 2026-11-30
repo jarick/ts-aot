@@ -116,7 +116,7 @@ fn a_wider_optional_binding_accepts_an_absent_destructured_element() {
     const SOURCE: &str = "export function widenEmpty(x: number | null | undefined): number { \
          const arr: number[] = []; var [x] = arr; return x == null ? 1 : 2; } \
          export function widenPresent(x: number | null | undefined): number { \
-         const arr: number[] = [7]; var [x] = arr; return x == null ? 1 : 2; }";
+         const arr: number[] = [7]; var [x] = arr; if (x == null) { return 1; } return x!; }";
     const MAIN: &str = r#"
 use ts_aot_runtime::{Bump, Ctx, Host};
 
@@ -134,8 +134,8 @@ fn main() {
     );
     assert_eq!(
         review_batch_stmt_widen::widenPresent(&ctx, ::core::option::Option::Some(5.0)),
-        2.0,
-        "node reads the present element 7"
+        7.0,
+        "the present element 7 must overwrite the argument 5 that the parameter started with"
     );
     println!("ok");
 }

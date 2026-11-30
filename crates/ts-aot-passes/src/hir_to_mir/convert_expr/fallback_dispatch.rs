@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use ts_aot_core::{Span, StructId, Type, TypeId, TypeTable};
-use ts_aot_ir_hir::{HirCallee, HirExpr};
-use ts_aot_ir_mir::{MirExpr, MirPlace, MirStmt, RuntimeOp};
+use ts_aot_ir_hir::{HirCallee, HirExpr, HirUnaryOp};
+use ts_aot_ir_mir::{MirExpr, MirPlace, MirStmt, RuntimeOp, UnaryOp};
 
 use crate::PassContext;
 use crate::hir_to_mir::convert_expr::util::{has_potential_side_effects, hir_expr_type_id};
@@ -24,9 +24,14 @@ pub(super) fn math_runtime_op(field: &str) -> Option<RuntimeOp> {
         "trunc" => Some(RuntimeOp::MathTrunc),
         "sign" => Some(RuntimeOp::MathSign),
         "sqrt" => Some(RuntimeOp::MathSqrt),
+        "cbrt" => Some(RuntimeOp::MathCbrt),
         "pow" => Some(RuntimeOp::MathPow),
         "log" => Some(RuntimeOp::MathLog),
+        "log1p" => Some(RuntimeOp::MathLog1p),
+        "log2" => Some(RuntimeOp::MathLog2),
+        "log10" => Some(RuntimeOp::MathLog10),
         "exp" => Some(RuntimeOp::MathExp),
+        "expm1" => Some(RuntimeOp::MathExpm1),
         "sin" => Some(RuntimeOp::MathSin),
         "cos" => Some(RuntimeOp::MathCos),
         "tan" => Some(RuntimeOp::MathTan),
@@ -34,6 +39,16 @@ pub(super) fn math_runtime_op(field: &str) -> Option<RuntimeOp> {
         "acos" => Some(RuntimeOp::MathAcos),
         "atan" => Some(RuntimeOp::MathAtan),
         "atan2" => Some(RuntimeOp::MathAtan2),
+        "sinh" => Some(RuntimeOp::MathSinh),
+        "cosh" => Some(RuntimeOp::MathCosh),
+        "tanh" => Some(RuntimeOp::MathTanh),
+        "asinh" => Some(RuntimeOp::MathAsinh),
+        "acosh" => Some(RuntimeOp::MathAcosh),
+        "atanh" => Some(RuntimeOp::MathAtanh),
+        "fround" => Some(RuntimeOp::MathFround),
+        "imul" => Some(RuntimeOp::MathImul),
+        "clz32" => Some(RuntimeOp::MathClz32),
+        "hypot" => Some(RuntimeOp::MathHypot),
         "max" => Some(RuntimeOp::MathMax),
         "min" => Some(RuntimeOp::MathMin),
         "random" => Some(RuntimeOp::MathRandom),
@@ -41,7 +56,194 @@ pub(super) fn math_runtime_op(field: &str) -> Option<RuntimeOp> {
     }
 }
 
+pub(super) fn math_constant(field: &str) -> Option<f64> {
+    Some(match field {
+        "E" => std::f64::consts::E,
+        "LN10" => std::f64::consts::LN_10,
+        "LN2" => std::f64::consts::LN_2,
+        "LOG2E" => std::f64::consts::LOG2_E,
+        "LOG10E" => std::f64::consts::LOG10_E,
+        "PI" => std::f64::consts::PI,
+        "SQRT1_2" => std::f64::consts::FRAC_1_SQRT_2,
+        "SQRT2" => std::f64::consts::SQRT_2,
+        _ => return None,
+    })
+}
+
+fn known_math_ty(types: &TypeTable, ty: Option<TypeId>) -> Option<TypeId> {
+    ty.filter(|ty| !matches!(types.resolve(*ty), None | Some(Type::Error)))
+}
+
+fn is_math_numeric_type(types: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        types.resolve(ty),
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::F32
+                | Type::F64
+        )
+    )
+}
+
+fn is_math_integer_type(types: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        types.resolve(ty),
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+        )
+    )
+}
+
+const SUPPORTED_MATH_MEMBERS: &str = "abs, acos, acosh, asin, asinh, atan, atan2, atanh, cbrt, ceil, clz32, cos, cosh, exp, expm1, \
+     floor, fround, hypot, imul, log, log10, log1p, log2, max, min, pow, random, round, sign, sin, \
+     sinh, sqrt, tan, tanh, trunc";
+
+const SUPPORTED_MATH_CONSTANTS: &str = "E, LN10, LN2, LOG2E, LOG10E, PI, SQRT1_2, SQRT2";
+
 impl ExprConverter {
+    fn math_arg_known_ty(
+        &self,
+        arg: &HirExpr,
+        mir: &MirExpr,
+        types: &mut TypeTable,
+    ) -> Option<TypeId> {
+        if let Some(ty) = self.mir_expr_static_ty(mir, types) {
+            return Some(ty);
+        }
+        if let Some(ty) = known_math_ty(types, hir_expr_type_id(arg)) {
+            return Some(ty);
+        }
+        let recovered = self.expr_type(arg, types);
+        known_math_ty(types, recovered)
+    }
+
+    fn coerce_math_arg_to_f64(
+        &self,
+        arg: &HirExpr,
+        mir: MirExpr,
+        method: &str,
+        index: usize,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        let f64_ty = types.intern(&Type::F64);
+        let integer_negation = if let HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr: operand,
+            ..
+        } = arg
+        {
+            let recovered = self.expr_type(operand, types);
+            known_math_ty(types, hir_expr_type_id(operand))
+                .or_else(|| known_math_ty(types, recovered))
+                .is_some_and(|ty| is_math_integer_type(types, ty))
+        } else {
+            false
+        };
+        let mir = match mir {
+            MirExpr::Int { value, .. } => {
+                return Some(MirExpr::Float {
+                    value: value as f64,
+                    ty: f64_ty,
+                });
+            }
+            MirExpr::Unary {
+                op: UnaryOp::Neg,
+                expr,
+                ..
+            } if integer_negation => {
+                return Some(MirExpr::Unary {
+                    op: UnaryOp::Neg,
+                    expr: Box::new(MirExpr::Cast { expr, ty: f64_ty }),
+                    ty: f64_ty,
+                });
+            }
+            other => other,
+        };
+        if matches!(mir, MirExpr::Unit | MirExpr::Null { .. } | MirExpr::Bool(_)) {
+            ctx.error(
+                "E0406",
+                format!(
+                    "Math.{method} argument {} must be a number; a nullish or boolean argument is \
+                     not supported in this AOT target",
+                    index + 1
+                ),
+                arg.span(),
+            );
+            return None;
+        }
+        if let Some(ty) = self.math_arg_known_ty(arg, &mir, types)
+            && !is_math_numeric_type(types, ty)
+        {
+            ctx.error(
+                "E0406",
+                format!(
+                    "Math.{method} argument {} must be a number, but its type is `{}`; this AOT \
+                     target does not perform the implicit ToNumber conversion",
+                    index + 1,
+                    type_label(types, ty)
+                ),
+                arg.span(),
+            );
+            return None;
+        }
+        Some(MirExpr::Cast {
+            expr: Box::new(mir),
+            ty: f64_ty,
+        })
+    }
+
+    pub(in crate::hir_to_mir::convert_expr) fn try_math_constant_dispatch(
+        &self,
+        owner: &HirExpr,
+        field_name: &str,
+        span: Span,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        if !is_global_math_reference(owner) {
+            return None;
+        }
+        if let Some(value) = math_constant(field_name) {
+            let ty = types.intern(&Type::F64);
+            return Some(MirExpr::Float { value, ty });
+        }
+        if math_runtime_op(field_name).is_some() {
+            ctx.error(
+                "E0406",
+                format!(
+                    "`Math.{field_name}` is a method and can only be used as a direct call; method \
+                     values are not supported in this AOT target"
+                ),
+                span,
+            );
+            return Some(MirExpr::Unit);
+        }
+        ctx.error(
+            "E0406",
+            format!(
+                "`Math.{field_name}` is not supported in this AOT target; supported methods are: \
+                 {SUPPORTED_MATH_MEMBERS}; supported constants are: {SUPPORTED_MATH_CONSTANTS}"
+            ),
+            span,
+        );
+        Some(MirExpr::Unit)
+    }
+
     pub(in crate::hir_to_mir::convert_expr) fn try_known_indirect_dispatch(
         &mut self,
         callee: &HirCallee,
@@ -431,16 +633,18 @@ impl ExprConverter {
         if let HirExpr::Field {
             owner: math_owner,
             field_name: math_field,
+            span: math_span,
             ..
         } = inner.as_ref()
             && is_global_math_reference(math_owner)
         {
-            let op = math_runtime_op(math_field.as_str());
+            let method = math_field.as_str();
+            let op = math_runtime_op(method);
             if let Some(op) = op {
                 let expected_arity = match op {
                     RuntimeOp::MathRandom => Some(0),
-                    RuntimeOp::MathPow | RuntimeOp::MathAtan2 => Some(2),
-                    RuntimeOp::MathMax | RuntimeOp::MathMin => None,
+                    RuntimeOp::MathPow | RuntimeOp::MathAtan2 | RuntimeOp::MathImul => Some(2),
+                    RuntimeOp::MathMax | RuntimeOp::MathMin | RuntimeOp::MathHypot => None,
                     _ => Some(1),
                 };
                 let arity_ok = match expected_arity {
@@ -452,25 +656,44 @@ impl ExprConverter {
                         "E0406",
                         format!(
                             "Math.{} requires exactly {} argument(s); got {}",
-                            math_field.as_str(),
+                            method,
                             expected_arity.expect("checked above"),
                             mir_args.len()
                         ),
-                        Span::new(0, 0),
+                        *math_span,
                     );
                     return Some(MirExpr::Unit);
                 }
+                let mut coerced_args = Vec::with_capacity(mir_args.len());
+                for (index, (arg, arg_mir)) in args.iter().zip(mir_args).enumerate() {
+                    let Some(coerced) =
+                        self.coerce_math_arg_to_f64(arg, arg_mir, method, index, types, ctx)
+                    else {
+                        return Some(MirExpr::Unit);
+                    };
+                    coerced_args.push(coerced);
+                }
+                let result_ty = types.intern(&Type::F64);
                 let dest = self.fresh_local();
-                self.push_temp_local(dest, ty);
+                self.push_temp_local(dest, result_ty);
                 out.push(MirStmt::Runtime {
                     op,
-                    args: mir_args,
+                    args: coerced_args,
                     dest: Some(dest),
-                    ty,
+                    ty: result_ty,
                     target_ty: None,
                 });
                 return Some(MirExpr::Local(dest));
             }
+            ctx.error(
+                "E0406",
+                format!(
+                    "`Math.{method}` is not supported in this AOT target; supported methods are: \
+                     {SUPPORTED_MATH_MEMBERS}; supported constants are: {SUPPORTED_MATH_CONSTANTS}"
+                ),
+                *math_span,
+            );
+            return Some(MirExpr::Unit);
         }
         if let HirExpr::Field {
             owner: string_owner,

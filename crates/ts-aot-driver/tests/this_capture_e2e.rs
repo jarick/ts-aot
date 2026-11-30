@@ -229,8 +229,12 @@ export function got0(): number {
         out.rust_source.unwrap_or_default()
     );
     assert!(
-        out.diagnostics.iter().any(|d| d.code.as_str() == "E0513"),
-        "expected the E0513 escaping-`this`-capture refusal; got {:?}",
+        out.diagnostics
+            .iter()
+            .any(|d| { d.code.as_str() == "E0513" && d.message.contains("snapshot copy") }),
+        "the frontend walk must refuse the directly returned `this`-capturing arrow itself, so the \
+         diagnostic must be the frontend's snapshot-copy E0513 rather than the backend's \
+         frame-lifetime one; got {:?}",
         out.diagnostics
     );
 }
@@ -506,6 +510,7 @@ class C {
   pushNumber(): void { this.xs.push(1); }
   pushGlobal(): void { g.push(4); }
   lenGlobal(): number { return g.length; }
+  lenReceiver(): number { return this.xs.length; }
   callLocal(): number {
     const a: (() => number)[] = [];
     a.push((): number => this.x);
@@ -517,8 +522,9 @@ class C {
 export function got0(): number { const c = new C(); c.pushNumber(); c.pushGlobal(); return c.lenGlobal(); }
 export function got1(): number { return new C().callLocal(); }
 export function got2(): number { return new C().readX(); }
+export function got3(): number { const c = new C(); c.pushNumber(); return c.lenReceiver(); }
 ";
-    check("this_container_no_escape", SOURCE, &[1.0, 3.0, 3.0]);
+    check("this_container_no_escape", SOURCE, &[1.0, 3.0, 3.0, 1.0]);
 }
 
 #[test]
@@ -1157,14 +1163,14 @@ class Outer {
     const f = (): number => this.x;
     class Inner {
       read(): number {
-        const a = 1;
+        const a = 4;
         return a;
       }
     }
-    return f() + new Inner().read();
+    return f() * 10 + new Inner().read();
   }
 }
 export function got0(): number { return new Outer().m(); }
 ";
-    check("this_capture_local_class", SOURCE, &[2.0]);
+    check("this_capture_local_class", SOURCE, &[14.0]);
 }

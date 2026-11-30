@@ -180,10 +180,14 @@ pub(super) fn emit_stmt(
             error,
             error_ty: err_ty,
         } => {
+            let propagates = !matches!(
+                emit_env.types.resolve(body_ctx.return_type_id()),
+                Some(resolved) if !matches!(resolved, Type::Result { .. })
+            );
             if body_ctx.is_async_generator() && !body_ctx.in_try() {
                 let payload = emit_throw_payload(error, ctx, emit_env, body_ctx)?;
                 Ok(quote!(ts_aot_runtime::__ts_aot_async_generator_throw(#payload);))
-            } else if body_ctx.in_try() || body_ctx.is_generator() {
+            } else if body_ctx.in_try() || body_ctx.is_generator() || !propagates {
                 let payload = emit_throw_payload(error, ctx, emit_env, body_ctx)?;
                 Ok(quote!(ts_aot_runtime::__ts_aot_throw(#payload);))
             } else {

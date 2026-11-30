@@ -740,6 +740,25 @@ impl ExprConverter {
             Some(Type::Optional { .. } | Type::Error) | None
         );
         if value_is_optional && !target_is_optional {
+            if let MirExpr::Local(id) = &value
+                && self.nullish_fixed_locals.contains(id)
+            {
+                let name = self
+                    .local_names
+                    .get(id)
+                    .map_or_else(|| format!("#{}", id.raw()), |name| name.to_string());
+                ctx.error(
+                    crate::hir_to_mir::nullish::NULLISH_NARROWING_DIAG,
+                    format!(
+                        "`{name}` is `null` on every path (it is initialized with a nullish \
+                         literal and is never assigned again), so this type assertion is always \
+                         false; JavaScript keeps the `null` at runtime, and the AOT target cannot \
+                         store it in the asserted type. Handle the nullish case first, or widen \
+                         the asserted type to the nullish kind the value keeps"
+                    ),
+                    expr.span(),
+                );
+            }
             let mut value = value;
             let mut current = value_ty;
             while let Some(Type::Optional { inner, .. }) =

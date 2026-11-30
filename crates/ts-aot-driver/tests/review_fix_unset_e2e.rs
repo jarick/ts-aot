@@ -59,8 +59,9 @@ fn assert_unset_call_throws_type_error(package: &str, source: &str) {
         stderr.contains("TypeError"),
         "node raises an uncaught TypeError; got stderr:\n{stderr}"
     );
+    let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        !rust.contains("__Unset => unreachable"),
+        !norm.contains("__Unset=>unreachable"),
         "the unset function-value arm must raise a TypeError instead of `unreachable!()`; got:\n{rust}"
     );
 }
@@ -141,12 +142,12 @@ fn a_write_in_an_uncalled_method_throws_a_type_error() {
 }
 
 #[test]
-fn a_same_named_write_to_another_class_throws_a_type_error() {
+fn a_same_named_write_to_another_class_is_refused_without_rust() {
     const SOURCE: &str = "class A { f: () => number; } \
          class B { f: () => number; g(): number { return this.f(); } } \
          function init(a: A) { a.f = (): number => 9; } \
          export function got(): number { return new B().g(); }";
-    assert_unset_call_throws_type_error("unset_other_class", SOURCE);
+    assert_refused_without_rust(SOURCE, "E0421");
 }
 
 #[test]
@@ -166,9 +167,9 @@ fn a_free_function_write_that_runs_before_the_call_returns_the_node_value() {
 }
 
 #[test]
-fn a_closure_field_initializer_still_refuses_without_rust() {
+fn a_closure_field_initializer_runs_the_initializer_closure() {
     const SOURCE: &str = "class C { f: () => number = (): number => 5; \
          g(): number { return this.f(); } } \
          export function got(): number { return new C().g(); }";
-    assert_refused_without_rust(SOURCE, "E0421");
+    assert_returns("unset_closure_initializer", SOURCE, 5.0);
 }

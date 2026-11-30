@@ -1964,7 +1964,7 @@ fn main() {
 #[test]
 fn an_optional_chain_receiver_argument_in_the_generic_position_is_narrowed() {
     const SOURCE: &str = r"class K { pick<T>(n: number, b: T): number { return n; } }
-export function got(k: K | null): number { const z = k?.pick(0, k) ?? 0; return z; }";
+export function got(k: K | null): number { const z = k?.pick(1, k) ?? 7; return z; }";
     const MAIN: &str = r#"
 use ts_aot_runtime::{Bump, Ctx, Host};
 
@@ -1977,24 +1977,29 @@ fn main() {
     let ctx = Ctx { arena: &bump, host: &host };
     assert_eq!(
         optchain_generic_position_arg::got(&ctx, ::core::option::Option::None),
-        0.0
+        7.0
     );
     assert_eq!(
         optchain_generic_position_arg::got(
             &ctx,
             ::core::option::Option::Some(optchain_generic_position_arg::K {})
         ),
-        0.0
+        1.0
     );
     println!("ok");
 }
 "#;
     let rust = rust_of(SOURCE);
-    let norm = normalize_rust(&rust);
+    let compact: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
+    let declaration = compact
+        .split("fnK__pick_mono")
+        .nth(1)
+        .expect("the `T`-typed position must be monomorphized for `K`; got:\n{rust}");
+    let parameters = declaration.split("->").next().unwrap_or(declaration);
     assert!(
-        norm.contains("K__pick_mono") && norm.contains("unwrap ()"),
-        "the receiver argument in the `T`-typed position must still be narrowed to `K`; got:\n\
-         {rust}"
+        parameters.ends_with("b:K)"),
+        "the receiver argument in the `T`-typed position must be narrowed to `K`, not `Option<K>`; \
+         got:\n{rust}"
     );
     check_generated_crate("optchain_generic_position_arg", &rust);
     let stdout = run_generated_crate("optchain_generic_position_arg", &rust, MAIN);

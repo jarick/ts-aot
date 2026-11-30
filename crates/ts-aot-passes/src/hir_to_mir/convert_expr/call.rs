@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use ts_aot_core::{Atom, FunctionId, MAX_DENSE_ARRAY_LEN, Span, StructId, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{
-    HirBinaryOp, HirCallee, HirDecl, HirExpr, HirFunction, HirProgram, HirUnaryOp, Visitor,
-    walk_expr,
+    HirBinaryOp, HirCallee, HirDecl, HirExpr, HirFunction, HirStmt, HirUnaryOp, Visitor, walk_expr,
+    walk_stmt,
 };
 use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirStmt, RuntimeOp};
 
@@ -34,7 +34,7 @@ fn call_span(callee: &HirCallee, args: &[HirExpr]) -> Span {
 }
 
 use super::globals::{array_from_object_literal, array_push_receiver};
-use super::util::{hir_expr_type_id, is_place, is_pure_place};
+use super::util::{has_potential_side_effects, hir_expr_type_id, is_place, is_pure_place};
 
 const PROMISE_HANDLER_UNKNOWN_DIAG: &str = "E0508";
 const PROMISE_HANDLER_MISMATCH_DIAG: &str = "E0509";
@@ -55,63 +55,147 @@ fn field_value_is_callable(ty: TypeId, types: &TypeTable) -> bool {
 }
 
 struct FieldWriteScan<'a> {
+    converter: &'a ExprConverter,
+    shared_struct_ids: &'a HashMap<TypeId, StructId>,
+    types: &'a TypeTable,
+    struct_id: StructId,
     field_name: &'a Atom,
-    found: bool,
+    call_span: Span,
+    in_call_body: bool,
+    enclosing_loop_depth: usize,
+    prior: bool,
+    foreign: bool,
+}
+
+impl FieldWriteScan<'_> {
+    fn matches_target(&self, owner: &HirExpr, field_name: &Atom) -> bool {
+        field_name == self.field_name
+            && self
+                .converter
+                .owner_struct_id(owner, self.shared_struct_ids, self.types)
+                == Some(self.struct_id)
+    }
 }
 
 impl Visitor for FieldWriteScan<'_> {
+    fn visit_stmt(&mut self, stmt: &HirStmt) {
+        let saved = self.enclosing_loop_depth;
+        let is_loop = matches!(
+            stmt,
+            HirStmt::While { .. }
+                | HirStmt::DoWhile { .. }
+                | HirStmt::ForOf { .. }
+                | HirStmt::ForAwaitOf { .. }
+                | HirStmt::ForIn { .. }
+        );
+        if is_loop && stmt_span(stmt).is_some_and(|span| span_contains(span, self.call_span)) {
+            self.enclosing_loop_depth += 1;
+        }
+        walk_stmt(self, stmt);
+        self.enclosing_loop_depth = saved;
+    }
+
     fn visit_expr(&mut self, expr: &HirExpr) {
-        if let HirExpr::Assignment { target, .. } = expr
-            && let HirExpr::Field { field_name, .. } = target.as_ref()
-            && field_name == self.field_name
+        if let HirExpr::Assignment { target, span, .. } = expr
+            && let HirExpr::Field {
+                owner, field_name, ..
+            } = target.as_ref()
+            && self.matches_target(owner, field_name)
         {
-            self.found = true;
+            if self.in_call_body {
+                if self.enclosing_loop_depth > 0 || span.start < self.call_span.start {
+                    self.prior = true;
+                }
+            } else {
+                self.foreign = true;
+            }
         }
         walk_expr(self, expr);
     }
 }
 
-fn method_writes_field(method: &HirFunction, field_name: &Atom) -> bool {
-    let mut scan = FieldWriteScan {
-        field_name,
-        found: false,
-    };
-    for stmt in &method.body {
-        scan.visit_stmt(stmt);
-    }
-    scan.found
+struct BodySpanScan {
+    span: Option<Span>,
 }
 
-fn program_writes_field(program: &HirProgram, field_name: &Atom) -> bool {
+impl Visitor for BodySpanScan {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        let span = expr.span();
+        self.span = Some(match self.span {
+            Some(current) => Span::new(current.start.min(span.start), current.end.max(span.end)),
+            None => span,
+        });
+        walk_expr(self, expr);
+    }
+}
+
+fn body_span(body: &[HirStmt]) -> Option<Span> {
+    let mut scan = BodySpanScan { span: None };
+    for stmt in body {
+        scan.visit_stmt(stmt);
+    }
+    scan.span
+}
+
+fn span_contains(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+fn stmt_span(stmt: &HirStmt) -> Option<Span> {
+    let mut scan = BodySpanScan { span: None };
+    scan.visit_stmt(stmt);
+    scan.span
+}
+
+fn field_write_evidence(
+    converter: &ExprConverter,
+    shared_struct_ids: &HashMap<TypeId, StructId>,
+    struct_id: StructId,
+    field_name: &Atom,
+    call_span: Span,
+    types: &TypeTable,
+) -> bool {
+    fn scan_body(body: &[HirStmt], scan: &mut FieldWriteScan<'_>) {
+        scan.in_call_body = body_span(body).is_some_and(|span| span_contains(span, scan.call_span));
+        for stmt in body {
+            scan.visit_stmt(stmt);
+        }
+        scan.in_call_body = false;
+    }
     fn scan_decls(decls: &[HirDecl], scan: &mut FieldWriteScan<'_>) {
         for decl in decls {
             match decl {
-                HirDecl::Function(f) => {
-                    for stmt in &f.body {
-                        scan.visit_stmt(stmt);
-                    }
-                }
+                HirDecl::Function(f) => scan_body(&f.body, scan),
                 HirDecl::Class(c) => {
                     for method in &c.methods {
-                        for stmt in &method.body {
-                            scan.visit_stmt(stmt);
-                        }
+                        scan_body(&method.body, scan);
                     }
                 }
                 HirDecl::Global {
                     init: Some(init), ..
-                } => scan.visit_expr(init),
+                } => {
+                    scan.in_call_body = false;
+                    scan.visit_expr(init);
+                }
                 HirDecl::Namespace { members, .. } => scan_decls(members, scan),
                 _ => {}
             }
         }
     }
     let mut scan = FieldWriteScan {
+        converter,
+        shared_struct_ids,
+        types,
+        struct_id,
         field_name,
-        found: false,
+        call_span,
+        in_call_body: false,
+        enclosing_loop_depth: 0,
+        prior: false,
+        foreign: false,
     };
-    scan_decls(&program.declarations, &mut scan);
-    scan.found
+    scan_decls(&converter.program.declarations, &mut scan);
+    scan.prior || scan.foreign
 }
 
 fn types_compatible(declared: &TypeId, expected: &TypeId, types: &TypeTable) -> bool {
@@ -195,6 +279,43 @@ pub(super) fn is_numeric_type(ty: TypeId, types: &TypeTable) -> bool {
                 | Type::F64
         )
     )
+}
+
+fn is_integer_numeric_type(ty: TypeId, types: &TypeTable) -> bool {
+    matches!(
+        types.resolve(ty),
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+        )
+    )
+}
+
+fn is_literal_argument(expr: &MirExpr) -> bool {
+    matches!(
+        expr,
+        MirExpr::Unit
+            | MirExpr::Bool(_)
+            | MirExpr::Int { .. }
+            | MirExpr::Float { .. }
+            | MirExpr::String { .. }
+            | MirExpr::Null { .. }
+    )
+}
+
+fn existing_f64_id(types: &TypeTable) -> Option<TypeId> {
+    types
+        .types()
+        .iter()
+        .position(|ty| ty == &Type::F64)
+        .and_then(|index| u32::try_from(index).ok())
+        .map(TypeId::from_raw)
 }
 
 fn optional_chain_receiver(callee: &HirCallee, types: &TypeTable) -> bool {
@@ -863,22 +984,47 @@ impl ExprConverter {
             None
         };
         let arg_tys = self.callee_param_tys(callee);
-        let mut mir_args: Vec<MirExpr> = args
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                let expected = arg_tys.as_ref().and_then(|tys| tys.get(i).copied());
-                self.convert_call_arg(
-                    a,
-                    expected,
-                    out,
-                    shared_struct_ids,
-                    shared_next_struct,
-                    types,
-                    ctx,
-                )
-            })
-            .collect();
+        let mut mir_args: Vec<MirExpr> = Vec::with_capacity(args.len());
+        let mut arg_marks: Vec<usize> = Vec::with_capacity(args.len() + 1);
+        for (i, a) in args.iter().enumerate() {
+            arg_marks.push(out.len());
+            let expected = arg_tys.as_ref().and_then(|tys| tys.get(i).copied());
+            mir_args.push(self.convert_call_arg(
+                a,
+                expected,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            ));
+        }
+        arg_marks.push(out.len());
+        let args_end = out.len();
+        for i in (0..mir_args.len()).rev() {
+            if arg_marks[i + 1] == args_end || is_literal_argument(&mir_args[i]) {
+                continue;
+            }
+            let known = self.mir_expr_static_ty(&mir_args[i], types).or_else(|| {
+                let arg_ty = self.call_argument_effective_ty(args.get(i)?, types);
+                (!matches!(types.resolve(arg_ty), None | Some(Type::Error))).then_some(arg_ty)
+            });
+            let Some(arg_ty) = known else {
+                continue;
+            };
+            let local = self.fresh_local();
+            self.push_temp_local_with_mut(local, arg_ty, false);
+            let init = std::mem::replace(&mut mir_args[i], MirExpr::Local(local));
+            out.insert(
+                arg_marks[i + 1],
+                MirStmt::Let {
+                    local,
+                    ty: arg_ty,
+                    init: Some(init),
+                    mutable: false,
+                },
+            );
+        }
         if let Some(params) = &callee_params
             && mir_args.len() < params.len()
         {
@@ -912,6 +1058,8 @@ impl ExprConverter {
                 ctx,
             );
             let callee_value = unwrap_optional_callee(callee_value, inner, types);
+            let callee_value =
+                self.stage_optional_callee(callee_value, inner, args, &mut mir_args, out, types);
             return MirExpr::IndirectCall {
                 callee: Box::new(callee_value),
                 args: mir_args,
@@ -921,6 +1069,61 @@ impl ExprConverter {
         MirExpr::Call {
             callee: callee_id,
             args: mir_args,
+            ty,
+        }
+    }
+
+    fn stage_optional_callee(
+        &mut self,
+        callee_value: MirExpr,
+        inner: &HirExpr,
+        args: &[HirExpr],
+        mir_args: &mut [MirExpr],
+        out: &mut Vec<MirStmt>,
+        types: &mut TypeTable,
+    ) -> MirExpr {
+        if !matches!(
+            hir_expr_type_id(inner).and_then(|ty| types.resolve(ty)),
+            Some(Type::Optional { .. })
+        ) {
+            return callee_value;
+        }
+        let MirExpr::UnwrapOptional { expr, ty } = callee_value else {
+            return callee_value;
+        };
+        let callee_ty = hir_expr_type_id(inner)
+            .or_else(|| self.mir_expr_static_ty(&expr, types))
+            .unwrap_or_else(|| mir_expr_ty(&expr));
+        let callee_local = self.fresh_local();
+        self.push_temp_local_with_mut(callee_local, callee_ty, false);
+        out.push(MirStmt::Let {
+            local: callee_local,
+            ty: callee_ty,
+            init: Some(*expr),
+            mutable: false,
+        });
+        if mir_args.iter().any(has_potential_side_effects) {
+            for (i, arg) in mir_args.iter_mut().enumerate() {
+                let known = self.mir_expr_static_ty(arg, types).or_else(|| {
+                    let arg_ty = self.call_argument_effective_ty(args.get(i)?, types);
+                    (!matches!(types.resolve(arg_ty), None | Some(Type::Error))).then_some(arg_ty)
+                });
+                let Some(arg_ty) = known else {
+                    continue;
+                };
+                let local = self.fresh_local();
+                self.push_temp_local_with_mut(local, arg_ty, false);
+                let init = std::mem::replace(arg, MirExpr::Local(local));
+                out.push(MirStmt::Let {
+                    local,
+                    ty: arg_ty,
+                    init: Some(init),
+                    mutable: false,
+                });
+            }
+        }
+        MirExpr::UnwrapOptional {
+            expr: Box::new(MirExpr::Local(callee_local)),
             ty,
         }
     }
@@ -1650,7 +1853,7 @@ impl ExprConverter {
         types: &mut TypeTable,
     ) -> TypeId {
         let declared = arg.ty();
-        if !matches!(types.resolve(declared), None | Some(Type::Error)) {
+        if arg.has_static_type() && !matches!(types.resolve(declared), None | Some(Type::Error)) {
             return declared;
         }
         let recovered = match arg {
@@ -1788,6 +1991,20 @@ impl ExprConverter {
                 }
                 self.recovered_static_ty(this, types)
             }
+            HirExpr::Unary {
+                op: HirUnaryOp::Neg,
+                expr,
+                ..
+            } => {
+                let inner = self.expr_type(expr, types)?;
+                if matches!(types.resolve(inner), Some(Type::BigInt)) {
+                    Some(inner)
+                } else if is_numeric_type(inner, types) {
+                    existing_f64_id(types)
+                } else {
+                    None
+                }
+            }
             HirExpr::Binary {
                 op, lhs, rhs, ty, ..
             } => {
@@ -1813,7 +2030,16 @@ impl ExprConverter {
                         (None, None) => None,
                     },
                     _ => match (a, b) {
-                        (Some(a), Some(b)) => self.join_expr_types(a, b, types),
+                        (Some(a), Some(b)) => {
+                            let joined = self.join_expr_types(a, b, types);
+                            if *op == HirBinaryOp::Div
+                                && joined.is_some_and(|ty| is_integer_numeric_type(ty, types))
+                            {
+                                existing_f64_id(types).or(joined)
+                            } else {
+                                joined
+                            }
+                        }
                         _ => None,
                     },
                 }
@@ -1905,6 +2131,8 @@ impl ExprConverter {
         &self,
         owner: &HirExpr,
         field_name: &Atom,
+        struct_id: StructId,
+        shared_struct_ids: &HashMap<TypeId, StructId>,
         types: &mut TypeTable,
     ) -> bool {
         let owner_ty = self.recovered_receiver_ty(owner, types);
@@ -1917,12 +2145,13 @@ impl ExprConverter {
         let class_index = self
             .class_index
             .get_or_init(|| build_class_index(&self.program.declarations));
-        let Some(class) = class_index
+        if class_index
             .get(&owner_ty)
             .and_then(|path| class_at_path(&self.program.declarations, path.clone()))
-        else {
+            .is_none()
+        {
             return false;
-        };
+        }
         if self
             .program
             .class_field_inits
@@ -1931,11 +2160,14 @@ impl ExprConverter {
         {
             return false;
         }
-        !(class
-            .methods
-            .iter()
-            .any(|method| method_writes_field(method, field_name))
-            || program_writes_field(&self.program, field_name))
+        !field_write_evidence(
+            self,
+            shared_struct_ids,
+            struct_id,
+            field_name,
+            owner.span(),
+            types,
+        )
     }
 
     fn try_user_method_dispatch(
@@ -2000,7 +2232,13 @@ impl ExprConverter {
         if is_field
             && fid.is_none()
             && field_value_is_callable(field_value_ty, types)
-            && self.field_value_needs_initialization(owner, field_name, types)
+            && self.field_value_needs_initialization(
+                owner,
+                field_name,
+                sid,
+                shared_struct_ids,
+                types,
+            )
         {
             ctx.error(
                 "E0421",

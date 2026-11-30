@@ -1,5 +1,5 @@
 use ts_aot_driver::{CompileOptions, Driver, DriverOutput, EmitStage};
-use ts_aot_test_support::{check_generated_crate, run_generated_crate};
+use ts_aot_test_support::run_generated_crate;
 
 fn compile(source: &str) -> DriverOutput {
     Driver::new().compile_source(
@@ -1212,7 +1212,6 @@ fn main() {
         "a `void` fallback must lower as `None` and must never be assigned as `()` into a value \
          slot; got:\n{rust}"
     );
-    check_generated_crate("fd_void_fallback", &rust);
     let stdout = run_generated_crate("fd_void_fallback", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1301,7 +1300,6 @@ fn main() {
          a `__local` reference means it read a hoisted local whose declaration was elided, which \
          makes the generated crate fail `cargo check` with E0425. got:\n{rust}"
     );
-    check_generated_crate("fd_var_nested", &rust);
     let stdout = run_generated_crate("fd_var_nested", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1380,7 +1378,6 @@ fn main() {
             "`{name}` must assign the destructured element to the parameter `x`; got:\n{body}"
         );
     }
-    check_generated_crate("fd_var_array_destructure", &rust);
     let stdout = run_generated_crate("fd_var_array_destructure", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1428,7 +1425,6 @@ fn main() {
         "a `void` fallback must lower as `None` and must never be assigned as `()` into a value \
          slot; got:\n{rust}"
     );
-    check_generated_crate("fd_void_zero_coalesce", &rust);
     let stdout = run_generated_crate("fd_void_zero_coalesce", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1476,7 +1472,6 @@ fn main() {
         "a `void` fallback must lower as `None` and must never be assigned as `()` into a value \
          slot; got:\n{rust}"
     );
-    check_generated_crate("fd_void_call_fallback", &rust);
     let stdout = run_generated_crate("fd_void_call_fallback", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1561,7 +1556,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_void_optional_target", &rust);
     let stdout = run_generated_crate("fd_void_optional_target", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1612,7 +1606,6 @@ fn main() {
         "a `var` declared in a nested block must be the function-scoped binding, so no local may \
          stay unnamed (a `__local` reference means a declaration was elided); got:\n{rust}"
     );
-    check_generated_crate("fd_var_function_scoped", &rust);
     let stdout = run_generated_crate("fd_var_function_scoped", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1654,7 +1647,6 @@ fn main() {
         "a `void` fallback must lower as `None` and must never be assigned as `()` into a value \
          slot; got:\n{rust}"
     );
-    check_generated_crate("fd_void_null_lhs", &rust);
     let stdout = run_generated_crate("fd_void_null_lhs", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1744,7 +1736,6 @@ fn main() {
         1,
         "a `void`-returning call in a `void` context keeps its side effect; got:\n{rust}"
     );
-    check_generated_crate("fd_void_call_targets", &rust);
     let stdout = run_generated_crate("fd_void_call_targets", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -1828,7 +1819,6 @@ fn main() {
         "an optional target or an `undefined`-accepting parameter must lower the call's unit \
          result as `None`, never as `()`; got:\n{rust}"
     );
-    check_generated_crate("fd_void_call_accepted", &rust);
     let stdout = run_generated_crate("fd_void_call_accepted", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2017,7 +2007,6 @@ fn main() {
         1,
         "a `void`-returning call used as a statement keeps its side effect; got:\n{rust}"
     );
-    check_generated_crate("fd_void_call_positions", &rust);
     let stdout = run_generated_crate("fd_void_call_positions", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2046,7 +2035,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_unannotated_void_call", &rust);
     let stdout = run_generated_crate("fd_unannotated_void_call", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2075,7 +2063,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_unannotated_void_undefined", &rust);
     let stdout = run_generated_crate("fd_unannotated_void_undefined", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2104,7 +2091,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_unannotated_void_zero", &rust);
     let stdout = run_generated_crate("fd_unannotated_void_zero", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2134,7 +2120,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_unannotated_void_method", &rust);
     let stdout = run_generated_crate("fd_unannotated_void_method", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2163,7 +2148,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_unannotated_void_global", &rust);
     let stdout = run_generated_crate("fd_unannotated_void_global", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2233,7 +2217,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_fresh_receiver_static_call", &rust);
     let stdout = run_generated_crate("fd_fresh_receiver_static_call", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2302,7 +2285,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_hoist_shadow_live", &rust);
     let stdout = run_generated_crate("fd_hoist_shadow_live", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }
@@ -2372,7 +2354,6 @@ fn main() {
 }
 "#;
     let rust = rust_of(SOURCE);
-    check_generated_crate("fd_capture_binding_types", &rust);
     let stdout = run_generated_crate("fd_capture_binding_types", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
 }

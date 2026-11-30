@@ -67,11 +67,15 @@ pub use json::{
 };
 pub use map::{__ts_aot_map_create, __ts_aot_map_get, __ts_aot_map_set, __ts_aot_object_keys};
 pub use math::{
-    __ts_aot_math_abs, __ts_aot_math_acos, __ts_aot_math_asin, __ts_aot_math_atan,
-    __ts_aot_math_atan2, __ts_aot_math_ceil, __ts_aot_math_cos, __ts_aot_math_exp,
-    __ts_aot_math_floor, __ts_aot_math_log, __ts_aot_math_max, __ts_aot_math_min,
-    __ts_aot_math_pow, __ts_aot_math_random, __ts_aot_math_round, __ts_aot_math_sign,
-    __ts_aot_math_sin, __ts_aot_math_sqrt, __ts_aot_math_tan, __ts_aot_math_trunc,
+    __ts_aot_math_abs, __ts_aot_math_acos, __ts_aot_math_acosh, __ts_aot_math_asin,
+    __ts_aot_math_asinh, __ts_aot_math_atan, __ts_aot_math_atan2, __ts_aot_math_atanh,
+    __ts_aot_math_cbrt, __ts_aot_math_ceil, __ts_aot_math_clz32, __ts_aot_math_cos,
+    __ts_aot_math_cosh, __ts_aot_math_exp, __ts_aot_math_expm1, __ts_aot_math_floor,
+    __ts_aot_math_fround, __ts_aot_math_hypot, __ts_aot_math_imul, __ts_aot_math_log,
+    __ts_aot_math_log1p, __ts_aot_math_log2, __ts_aot_math_log10, __ts_aot_math_max,
+    __ts_aot_math_min, __ts_aot_math_pow, __ts_aot_math_random, __ts_aot_math_round,
+    __ts_aot_math_sign, __ts_aot_math_sin, __ts_aot_math_sinh, __ts_aot_math_sqrt,
+    __ts_aot_math_tan, __ts_aot_math_tanh, __ts_aot_math_trunc,
 };
 pub use module::{__ts_aot_dynamic_import, __ts_aot_module_register, ModuleNamespace};
 pub use object::{__ts_aot_object_is, SameValue};

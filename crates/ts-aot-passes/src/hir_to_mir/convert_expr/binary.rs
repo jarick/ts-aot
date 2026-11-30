@@ -2125,15 +2125,8 @@ impl ExprConverter {
             return value;
         };
         let source_ty = self.mir_expr_static_ty(&value, types).unwrap_or(ty);
-        if !super::control::is_assignment_compatible(
-            rhs,
-            source_ty,
-            ty,
-            types,
-            rhs.span(),
-            ctx,
-            self,
-        ) {
+        if !super::control::check_assignment_value(rhs, source_ty, ty, types, rhs.span(), ctx, self)
+        {
             return MirExpr::Unit;
         }
         let kinds = if is_nullish_hir_literal(rhs) {

@@ -102,6 +102,11 @@ impl ExprConverter {
                 site,
             );
         }
+        if !crate::hir_to_mir::nullish::check_assertion_nullish_write(
+            value, target_ty, types, span, ctx, site,
+        ) {
+            return false;
+        }
         crate::hir_to_mir::nullish::check_nullish_write(
             value, target_ty, types, span, ctx, site, false,
         )
@@ -293,6 +298,9 @@ impl ExprConverter {
                     types,
                     ctx,
                 );
+                if !mutable && init.as_ref().is_some_and(is_nullish_assertion_operand) {
+                    self.nullish_fixed_locals.insert(new_id);
+                }
                 final_locals.push(MirLocalDecl {
                     id: new_id,
                     name,
@@ -1037,6 +1045,17 @@ impl<'a> Visitor for CollectMutableVisitor<'a> {
             _ => walk_expr(self, expr),
         }
     }
+}
+
+fn is_nullish_assertion_operand(expr: &HirExpr) -> bool {
+    let mut current = expr;
+    while let HirExpr::TypeAssertion { expr, .. } = current {
+        current = expr;
+    }
+    matches!(
+        current,
+        HirExpr::Null(_) | HirExpr::Undefined(_) | HirExpr::Unit(_)
+    )
 }
 
 fn assign_bool(local: LocalId, value: bool) -> MirStmt {
