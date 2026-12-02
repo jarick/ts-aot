@@ -10,7 +10,7 @@ fn enum_decl(name: u32, variants: Vec<(u32, Option<i64>)>) -> HirDecl {
             .into_iter()
             .map(|(n, v)| HirEnumVariant {
                 name: Atom::from(format!("v{}", n)),
-                value: v.map(|v| HirExpr::Int(v, Span::default())),
+                value: v.map(|v| HirExpr::Int(i128::from(v), Span::default())),
             })
             .collect(),
     }
@@ -63,7 +63,7 @@ fn variants_get_auto_incremented_values_starting_from_zero() {
     };
     assert_eq!(*name, Atom::new_inline("e1"));
 
-    let values: Vec<i64> = out[1..]
+    let values: Vec<i128> = out[1..]
         .iter()
         .map(|d| match d {
             HirDecl::Global {
@@ -86,7 +86,7 @@ fn explicit_initialiser_advances_the_accumulator() {
 
     lower_enums(&mut program, &mut types, &mut ctx);
 
-    let values: Vec<i64> = collect_enum_outputs(&program)[1..]
+    let values: Vec<i128> = collect_enum_outputs(&program)[1..]
         .iter()
         .map(|d| match d {
             HirDecl::Global {
@@ -127,7 +127,7 @@ fn multiple_enums_get_independent_accumulators() {
 
     lower_enums(&mut program, &mut types, &mut ctx);
 
-    let values: Vec<i64> = program
+    let values: Vec<i128> = program
         .declarations
         .iter()
         .filter_map(|d| match d {
@@ -180,7 +180,7 @@ fn float_variant_initialiser_falls_back_to_accumulator() {
 
     lower_enums(&mut program, &mut types, &mut ctx);
 
-    let values: Vec<i64> = program
+    let values: Vec<i128> = program
         .declarations
         .iter()
         .filter_map(|d| match d {
@@ -224,7 +224,7 @@ fn interned_enum_decl(enum_name: &str, variants: Vec<(&str, Option<i64>)>) -> Hi
         .into_iter()
         .map(|(n, v)| HirEnumVariant {
             name: Atom::new_inline(n),
-            value: v.map(|v| HirExpr::Int(v, Span::default())),
+            value: v.map(|v| HirExpr::Int(i128::from(v), Span::default())),
         })
         .collect();
     HirDecl::Enum {
@@ -267,7 +267,7 @@ fn accumulator_overflow_emits_diagnostic_and_saturates() {
     let variants = vec![
         HirEnumVariant {
             name: overflow_name.clone(),
-            value: Some(HirExpr::Int(i64::MAX - 1, Span::default())),
+            value: Some(HirExpr::Int(i128::from(i64::MAX) - 1, Span::default())),
         },
         HirEnumVariant {
             name: overflow_name.clone(),
@@ -285,7 +285,7 @@ fn accumulator_overflow_emits_diagnostic_and_saturates() {
 
     lower_enums(&mut program, &mut types, &mut ctx);
 
-    let values: Vec<i64> = program
+    let values: Vec<i128> = program
         .declarations
         .iter()
         .filter_map(|d| match d {
@@ -298,7 +298,11 @@ fn accumulator_overflow_emits_diagnostic_and_saturates() {
         .collect();
     assert_eq!(
         values,
-        vec![i64::MAX - 1, i64::MAX, i64::MAX],
+        vec![
+            i128::from(i64::MAX) - 1,
+            i128::from(i64::MAX),
+            i128::from(i64::MAX)
+        ],
         "subsequent variants after overflow must saturate at i64::MAX"
     );
     assert!(

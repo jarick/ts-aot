@@ -1,8 +1,9 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv, SharedStorage};
 use super::super::ident::ident_from;
+use super::call::emit_mut_receiver;
 use super::expr::emit_expr;
 use super::globals::{emit_global_access, emit_global_place_base};
-use super::helpers::{is_copy_type, value_ty};
+use super::helpers::{canonical_array_index, is_copy_type, value_ty};
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -16,15 +17,17 @@ pub(super) enum PlaceBorrow {
 }
 
 fn hoist_place_index(
+    base: &MirExpr,
     index: &MirExpr,
     ctx: &EmitCtx,
     emit_env: &EmitEnv,
     body_ctx: &BodyCtx,
     prologue: &mut Vec<TokenStream>,
 ) -> Result<TokenStream, BackendError> {
-    let index = emit_expr(index, ctx, emit_env, body_ctx)?;
+    let tokens = emit_expr(index, ctx, emit_env, body_ctx)?;
+    let tokens = canonical_array_index(base, index, tokens, ctx, emit_env, body_ctx);
     let ident = body_ctx.alloc_hoist_ident("__ts_place_index");
-    prologue.push(quote!(let #ident = #index as usize;));
+    prologue.push(quote!(let #ident = #tokens as usize;));
     Ok(quote!(#ident))
 }
 
@@ -67,11 +70,32 @@ fn emit_index_place_tokens(
 ) -> Result<TokenStream, BackendError> {
     let base_tokens = emit_place_ref_expr(base, ctx, emit_env, body_ctx, prologue, borrow)?;
     if index_place_hoists(base, ctx, emit_env, body_ctx) {
-        let index = hoist_place_index(index, ctx, emit_env, body_ctx, prologue)?;
+        let index = hoist_place_index(base, index, ctx, emit_env, body_ctx, prologue)?;
         Ok(quote!(#base_tokens[#index]))
     } else {
-        let index = emit_expr(index, ctx, emit_env, body_ctx)?;
-        Ok(quote!(#base_tokens[#index as usize]))
+        let tokens = emit_expr(index, ctx, emit_env, body_ctx)?;
+        let tokens = canonical_array_index(base, index, tokens, ctx, emit_env, body_ctx);
+        Ok(quote!(#base_tokens[#tokens as usize]))
+    }
+}
+
+pub(super) fn emit_place_opt(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+    prologue: &mut Vec<TokenStream>,
+    borrow: PlaceBorrow,
+) -> Result<Option<TokenStream>, BackendError> {
+    match expr {
+        MirExpr::Global(name) => Ok(Some(emit_global_access(
+            name, ctx, emit_env, body_ctx, false,
+        ))),
+        MirExpr::Index { base, index, .. } if index_place_hoists(base, ctx, emit_env, body_ctx) => {
+            emit_index_place_tokens(base, index, ctx, emit_env, body_ctx, prologue, borrow)
+                .map(Some)
+        }
+        _ => emit_shared_place(expr, ctx, emit_env, body_ctx, prologue, borrow),
     }
 }
 
@@ -83,15 +107,9 @@ pub(super) fn emit_place_expr(
     prologue: &mut Vec<TokenStream>,
     borrow: PlaceBorrow,
 ) -> Result<TokenStream, BackendError> {
-    match expr {
-        MirExpr::Global(name) => Ok(emit_global_access(name, ctx, emit_env, body_ctx, false)),
-        MirExpr::Index { base, index, .. } if index_place_hoists(base, ctx, emit_env, body_ctx) => {
-            emit_index_place_tokens(base, index, ctx, emit_env, body_ctx, prologue, borrow)
-        }
-        _ => match emit_shared_place(expr, ctx, emit_env, body_ctx, prologue, borrow)? {
-            Some(place) => Ok(place),
-            None => emit_expr(expr, ctx, emit_env, body_ctx),
-        },
+    match emit_place_opt(expr, ctx, emit_env, body_ctx, prologue, borrow)? {
+        Some(place) => Ok(place),
+        None => emit_expr(expr, ctx, emit_env, body_ctx),
     }
 }
 
@@ -159,7 +177,7 @@ fn emit_shared_place(
                 prologue.truncate(checkpoint);
                 return Ok(None);
             }
-            let index = hoist_place_index(index, ctx, emit_env, body_ctx, prologue)?;
+            let index = hoist_place_index(base, index, ctx, emit_env, body_ctx, prologue)?;
             Ok(Some(quote!((#base_place)[#index])))
         }
         _ => Ok(None),
@@ -288,6 +306,49 @@ fn emit_place_base(
         ),
         MirPlaceBase::Chain { base, .. } => emit_expr(base, ctx, emit_env, body_ctx),
     }
+}
+
+pub(super) fn emit_array_index_write(
+    base: &MirExpr,
+    index: &MirExpr,
+    value: &TokenStream,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<Option<TokenStream>, BackendError> {
+    let is_array = value_ty(base, ctx, emit_env, body_ctx)
+        .and_then(|ty| emit_env.types.resolve(ty))
+        .is_some_and(|ty| matches!(ty, Type::Array { .. }));
+    if !is_array {
+        return Ok(None);
+    }
+    let mut prologue: Vec<TokenStream> = Vec::new();
+    let (base_place, needs_unsafe, base_is_place) =
+        emit_mut_receiver(base, ctx, emit_env, body_ctx, &mut prologue)?;
+    let base_place = if base_is_place {
+        base_place
+    } else {
+        let receiver_ident = body_ctx.alloc_hoist_ident("__ts_receiver");
+        prologue.push(quote!(let mut #receiver_ident = #base_place;));
+        quote!(#receiver_ident)
+    };
+    let index_tokens = emit_expr(index, ctx, emit_env, body_ctx)?;
+    let index_tokens = canonical_array_index(base, index, index_tokens, ctx, emit_env, body_ctx);
+    let index_ident = body_ctx.alloc_hoist_ident("__ts_index");
+    prologue.push(quote!(let #index_ident = (#index_tokens) as i64;));
+    let value_ident = body_ctx.alloc_hoist_ident("__ts_value");
+    prologue.push(quote!(let #value_ident = #value;));
+    let body = quote!(let _ = __ts_aot_array_set(&mut #base_place, #index_ident, #value_ident););
+    let block = quote!({
+        #(#prologue)*
+        #body
+    });
+    let block = if needs_unsafe {
+        quote!(unsafe #block)
+    } else {
+        block
+    };
+    Ok(Some(block))
 }
 
 fn place_base_ty(base: &MirPlaceBase, ctx: &EmitCtx, body_ctx: &BodyCtx) -> Option<TypeId> {

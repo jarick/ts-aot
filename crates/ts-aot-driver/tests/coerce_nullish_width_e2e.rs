@@ -80,8 +80,9 @@ fn main() {
     let rust = rust_of(SOURCE);
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("asi64"),
-        "an `i32` operand added to an `i64` operand must be widened to `i64`; got:\n{rust}"
+        norm.contains("__ts_aot_array_integer_element_from::<i64,i128>(((a)asi128)+((b)asi128))"),
+        "an `i32` operand added to an `i64` operand must widen both operands to the shared checked \
+         wide type and narrow the result back to `i64`; got:\n{rust}"
     );
     assert!(
         norm.contains("asf64"),
@@ -122,8 +123,11 @@ fn main() {
     let rust = rust_of(SOURCE);
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains(".get(iasusize).copied()"),
-        "`?.[i]` must read a Copy element through the checked `get` accessor; got:\n{rust}"
+        norm.contains("__ts_aot_array_index_or_absent((i)asf64)")
+            && norm.contains("asusize).copied()"),
+        "`?.[i]` must map a non-canonical `number` index to the absent index through \
+         `__ts_aot_array_index_or_absent` and then read a Copy element through the checked `get` \
+         accessor; got:\n{rust}"
     );
     check_generated_crate("optional_chain_bounds", &rust);
     let stdout = run_generated_crate("optional_chain_bounds", &rust, MAIN);

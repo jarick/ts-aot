@@ -75,8 +75,13 @@ fn main() {
     let rust = rust_of(SOURCE);
     let flat = norm(&rust);
     assert!(
-        flat.contains("((-(y))asf64)"),
-        "a negated `i64` returned as `number` must be cast to `f64`; got:\n{rust}"
+        flat.contains("-(((y)asf64))"),
+        "a negated `i64` returned as `number` must be widened to `f64` before negating; \
+         got:\n{rust}"
+    );
+    assert!(
+        !flat.contains("((-(y))asf64)"),
+        "negating in `i64` and casting afterwards overflows for large operands; got:\n{rust}"
     );
     assert!(
         !flat.contains("return-(y);"),
@@ -91,7 +96,7 @@ fn main() {
         "a negated float literal against an integer target is cast; got:\n{rust}"
     );
     assert!(
-        flat.contains("(((-(a)))asf64)"),
+        flat.contains("-(((a)asf64))"),
         "a negation nested in a float binary expression is widened to `f64`; got:\n{rust}"
     );
     check_generated_crate("backend_neg_coercion", &rust);

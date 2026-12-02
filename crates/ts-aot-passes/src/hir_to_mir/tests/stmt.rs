@@ -147,7 +147,7 @@ fn convert_let_with_reassignment_marks_mutable() {
     );
 }
 
-fn assignment_to(id: LocalId, value: i64) -> HirStmt {
+fn assignment_to(id: LocalId, value: i128) -> HirStmt {
     HirStmt::Expr {
         expr: HirExpr::Assignment {
             target: Box::new(HirExpr::Local {
@@ -2035,12 +2035,9 @@ fn convert_block_switch_non_const_case_value_emits_p0006_error() {
     let block = HirBlock(vec![HirStmt::Switch {
         disc: HirExpr::Int(0, Span::default()),
         cases: vec![ts_aot_ir_hir::HirSwitchCase::new(
-            Some(HirExpr::Binary {
-                op: ts_aot_ir_hir::HirBinaryOp::Add,
-                lhs: Box::new(HirExpr::Int(1, Span::default())),
-                rhs: Box::new(HirExpr::Int(2, Span::default())),
+            Some(HirExpr::Local {
+                id: LocalId::from_raw(0),
                 ty: TypeId::from_raw(0),
-
                 span: Span::default(),
             }),
             vec![HirStmt::ret(None)],
@@ -2049,7 +2046,7 @@ fn convert_block_switch_non_const_case_value_emits_p0006_error() {
     let (mir_block, _) = c.convert_block(&block, &mut empty_types(), &mut cx);
     assert!(
         !cx.diagnostics().is_empty(),
-        "non-const case value (Binary expression) must emit a diagnostic"
+        "non-const case value (Local expression) must emit a diagnostic"
     );
     let p0006 = cx
         .diagnostics()
@@ -2069,6 +2066,80 @@ fn convert_block_switch_non_const_case_value_emits_p0006_error() {
         "non-const case value must be skipped (continue), not pushed as a malformed SwitchCase, got {} cases",
         cases.len()
     );
+}
+
+#[test]
+fn convert_block_switch_folds_constant_case_expressions() {
+    let mut c = ExprConverter::new();
+    let mut cx = ctx();
+    let case_of = |op: HirBinaryOp, lhs: i128, rhs: i128| {
+        ts_aot_ir_hir::HirSwitchCase::new(
+            Some(HirExpr::Binary {
+                op,
+                lhs: Box::new(int_lit(lhs)),
+                rhs: Box::new(int_lit(rhs)),
+                ty: unit_ty(),
+
+                span: Span::default(),
+            }),
+            vec![HirStmt::ret(None)],
+        )
+    };
+    let block = HirBlock(vec![HirStmt::Switch {
+        disc: HirExpr::Int(0, Span::default()),
+        cases: vec![
+            case_of(HirBinaryOp::Sub, 1, 2),
+            case_of(HirBinaryOp::Mul, 2, 3),
+            case_of(HirBinaryOp::Div, 4, 2),
+        ],
+    }]);
+    let (mir_block, _) = c.convert_block(&block, &mut empty_types(), &mut cx);
+    assert!(
+        !cx.has_errors(),
+        "constant case expressions must fold instead of being dropped"
+    );
+    let MirStmt::Switch { cases, .. } = &mir_block.stmts[0] else {
+        panic!("expected MirStmt::Switch");
+    };
+    assert_eq!(cases.len(), 3);
+    assert!(matches!(cases[0].value, ConstValue::Int(-1)));
+    assert!(matches!(cases[1].value, ConstValue::Int(6)));
+    assert!(matches!(cases[2].value, ConstValue::Int(2)));
+}
+
+#[test]
+fn convert_block_switch_keeps_float_case_values() {
+    let mut c = ExprConverter::new();
+    let mut cx = ctx();
+    let block = HirBlock(vec![HirStmt::Switch {
+        disc: HirExpr::Float(1.5_f64.to_bits(), Span::default()),
+        cases: vec![
+            ts_aot_ir_hir::HirSwitchCase::new(
+                Some(HirExpr::Float(1.5_f64.to_bits(), Span::default())),
+                vec![HirStmt::ret(None)],
+            ),
+            ts_aot_ir_hir::HirSwitchCase::new(
+                Some(HirExpr::Unary {
+                    op: HirUnaryOp::Neg,
+                    expr: Box::new(HirExpr::Float(2.5_f64.to_bits(), Span::default())),
+                    ty: unit_ty(),
+                    span: Span::default(),
+                }),
+                vec![HirStmt::ret(None)],
+            ),
+        ],
+    }]);
+    let (mir_block, _) = c.convert_block(&block, &mut empty_types(), &mut cx);
+    assert!(
+        !cx.has_errors(),
+        "float case values must be kept instead of being dropped"
+    );
+    let MirStmt::Switch { cases, .. } = &mir_block.stmts[0] else {
+        panic!("expected MirStmt::Switch");
+    };
+    assert_eq!(cases.len(), 2);
+    assert!(matches!(cases[0].value, ConstValue::Float(v) if v == 1.5));
+    assert!(matches!(cases[1].value, ConstValue::Float(v) if v == -2.5));
 }
 
 #[test]

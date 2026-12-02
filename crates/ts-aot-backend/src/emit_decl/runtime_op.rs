@@ -25,6 +25,7 @@ pub(super) fn runtime_op_ident(op: RuntimeOp) -> Result<Ident, BackendError> {
         }
         RuntimeOp::ArraySet => format_ident!("__ts_aot_array_set"),
         RuntimeOp::ArrayLen => format_ident!("__ts_aot_array_len"),
+        RuntimeOp::ArraySetLen => format_ident!("__ts_aot_array_truncate"),
         RuntimeOp::ArrayPush => format_ident!("__ts_aot_array_push"),
         RuntimeOp::ArrayFrom => format_ident!("__ts_aot_array_from"),
         RuntimeOp::ArrayFromString => format_ident!("__ts_aot_array_from_string"),

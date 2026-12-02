@@ -23,6 +23,7 @@ pub struct HirParam {
 pub struct HirField {
     pub name: Atom,
     pub ty: TypeId,
+    pub declare: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

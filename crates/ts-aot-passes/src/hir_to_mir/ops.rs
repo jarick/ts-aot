@@ -27,7 +27,21 @@ pub fn convert_binop(op: HirBinaryOp, ctx: &mut PassContext) -> BinaryOp {
         HirBinaryOp::BitXor => M::BitXor,
         HirBinaryOp::Shl => M::Shl,
         HirBinaryOp::Shr => M::Shr,
-        HirBinaryOp::Usr | HirBinaryOp::In | HirBinaryOp::InstanceOf | HirBinaryOp::Coalesce => {
+        HirBinaryOp::Usr => {
+            ctx.error(
+                "P0005",
+                format!(
+                    "the unsigned right shift operator `>>>` ({op:?}) is not supported in this \
+                     AOT target: JavaScript shifts the ToUint32 result of the left operand, and \
+                     the generated Rust has no operation that reproduces that without an \
+                     explicit conversion, so the expression is not lowered; rewrite it without \
+                     `>>>`"
+                ),
+                Span::new(0, 0),
+            );
+            M::Eq
+        }
+        HirBinaryOp::In | HirBinaryOp::InstanceOf | HirBinaryOp::Coalesce => {
             ctx.warning(
                 "P0005",
                 format!(

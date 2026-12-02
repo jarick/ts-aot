@@ -306,6 +306,21 @@ fn new_array_with_non_numeric_single_arg_emits_create_then_push() {
         has_create,
         "new Array(\"hello\") (non-numeric single arg) must emit ArrayCreate, got: {out:?}"
     );
+    let created_args = out
+        .iter()
+        .find_map(|s| match s {
+            MirStmt::Runtime {
+                op: RuntimeOp::ArrayCreate,
+                args,
+                ..
+            } => Some(args.len()),
+            _ => None,
+        })
+        .expect("new Array(\"hello\") (non-numeric single arg) must emit ArrayCreate");
+    assert_eq!(
+        created_args, 1,
+        "new Array(\"hello\") (non-numeric single arg) must create a one-element array, got: {out:?}"
+    );
     let push_count = out
         .iter()
         .filter(|s| {
@@ -319,8 +334,8 @@ fn new_array_with_non_numeric_single_arg_emits_create_then_push() {
         })
         .count();
     assert_eq!(
-        push_count, 1,
-        "new Array(\"hello\") (non-numeric single arg) must emit 1 ArrayPush (one-element array), got: {out:?}"
+        push_count, 0,
+        "the elements are passed to ArrayCreate, so no separate ArrayPush is needed, got: {out:?}"
     );
 }
 
@@ -371,6 +386,21 @@ fn new_array_with_multi_args_emits_create_then_pushes() {
         has_create,
         "new Array(1, 2, 3) must first emit ArrayCreate (empty vec), got: {out:?}"
     );
+    let created_args = out
+        .iter()
+        .find_map(|s| match s {
+            MirStmt::Runtime {
+                op: RuntimeOp::ArrayCreate,
+                args,
+                ..
+            } => Some(args.len()),
+            _ => None,
+        })
+        .expect("new Array(1, 2, 3) must first emit ArrayCreate");
+    assert_eq!(
+        created_args, 3,
+        "new Array(1, 2, 3) must create the array from its three elements, got: {out:?}"
+    );
     let push_count = out
         .iter()
         .filter(|s| {
@@ -384,8 +414,8 @@ fn new_array_with_multi_args_emits_create_then_pushes() {
         })
         .count();
     assert_eq!(
-        push_count, 3,
-        "new Array(1, 2, 3) must emit 3 ArrayPush stmts, got: {out:?}"
+        push_count, 0,
+        "the elements are passed to ArrayCreate, so no separate ArrayPush is needed, got: {out:?}"
     );
     let has_create_with_len = out.iter().any(|s| {
         matches!(
@@ -1563,7 +1593,7 @@ fn array_from_with_object_literal_length_exceeding_max_dense_array_len_emits_e04
         args: vec![HirExpr::ObjectLiteral {
             fields: vec![ObjectLiteralField::Property {
                 name: Atom::new_inline("length"),
-                value: HirExpr::Int(over_cap, Span::default()),
+                value: HirExpr::Int(i128::from(over_cap), Span::default()),
             }],
             ty: unit_ty(),
             span: Span::default(),

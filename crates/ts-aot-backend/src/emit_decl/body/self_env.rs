@@ -6,7 +6,8 @@ use super::return_signal_enum;
 use super::runtime_call::collections::emit_weakmap_liveness_binding;
 use super::stmt::emit_block_stmts;
 use super::stmt_flow::{
-    block_contains_try, collect_assigned_locals, mir_block_terminates, push_fallthrough_terminator,
+    block_contains_try, collect_assigned_locals, mir_block_terminates, promise_returning,
+    push_fallthrough_terminator,
 };
 use crate::error::BackendError;
 use proc_macro2::{Ident, TokenStream};
@@ -185,7 +186,14 @@ fn emit_closure_value(
         inner_stmts = prelude;
     }
     if !mir_block_terminates(body) {
-        push_fallthrough_terminator(&mut inner_stmts, body, ret_ty, false, ctx, emit_env)?;
+        push_fallthrough_terminator(
+            &mut inner_stmts,
+            body,
+            ret_ty,
+            promise_returning(ret_ty, emit_env),
+            ctx,
+            emit_env,
+        )?;
     }
     let ret_tokens = emit_type_id_with_ctx(ret_ty, emit_env, ctx);
     let fn_ident = format_ident!("__ts_closure_{}", closure_id);

@@ -43,10 +43,41 @@ fn f64_integer_to_i64(value: f64) -> i64 {
 
 pub(crate) fn number_to_hir(value: f64, span: Span) -> HirExpr {
     if value.is_finite() && value.fract() == 0.0 && value.abs() < MAX_SAFE_INTEGER {
-        HirExpr::Int(f64_integer_to_i64(value), span)
+        HirExpr::Int(i128::from(f64_integer_to_i64(value)), span)
     } else {
         HirExpr::Float(value.to_bits(), span)
     }
+}
+
+pub(crate) fn number_literal_to_hir(raw: Option<&str>, value: f64, span: Span) -> HirExpr {
+    if let Some(exact) = raw.and_then(exact_integer_literal) {
+        HirExpr::Int(exact, span)
+    } else {
+        number_to_hir(value, span)
+    }
+}
+
+pub(crate) fn exact_integer_literal(raw: &str) -> Option<i128> {
+    let text = raw.replace('_', "");
+    let (radix, digits) =
+        if let Some(rest) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            (16, rest.to_owned())
+        } else if let Some(rest) = text.strip_prefix("0o").or_else(|| text.strip_prefix("0O")) {
+            (8, rest.to_owned())
+        } else if let Some(rest) = text.strip_prefix("0b").or_else(|| text.strip_prefix("0B")) {
+            (2, rest.to_owned())
+        } else {
+            if text.contains(['.', 'e', 'E']) || (text.len() > 1 && text.starts_with('0')) {
+                return None;
+            }
+            (10, text)
+        };
+    if digits.is_empty() {
+        return None;
+    }
+    i128::from_str_radix(&digits, radix)
+        .ok()
+        .filter(|value| value.unsigned_abs() <= u128::from(u64::MAX))
 }
 
 pub(crate) fn map_binary_op(op: BinaryOperator) -> Option<HirBinaryOp> {

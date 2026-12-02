@@ -142,7 +142,7 @@ pub enum HirCallee {
 pub enum HirExpr {
     Unit(Span),
     Bool(bool, Span),
-    Int(i64, Span),
+    Int(i128, Span),
     Float(u64, Span),
     String(Atom, Span),
     Null(Span),

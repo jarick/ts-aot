@@ -8,9 +8,10 @@ use oxc_ast::ast::{
 };
 use oxc_ecmascript::{ToBigInt, WithoutGlobalReferenceInformation};
 use oxc_span::GetSpan;
-use oxc_syntax::operator::{AssignmentOperator, UnaryOperator, UpdateOperator};
+use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, UnaryOperator, UpdateOperator};
 use ts_aot_core::{
     Atom, Diagnostic, FieldId, LocalId, NullishKinds, Span, Type, TypeId, TypeTable,
+    integer_literal_needs_f64,
 };
 use ts_aot_ir_hir::{
     Completion, HirBinaryOp, HirCallee, HirClass, HirDecl, HirExpr, HirFunction, HirStmt,
@@ -19,7 +20,7 @@ use ts_aot_ir_hir::{
 
 use crate::body::FunctionBodyInput;
 use crate::ops::{
-    CompoundOp, compound_op, map_binary_op, map_logical_op, map_unary_op, number_to_hir,
+    CompoundOp, compound_op, map_binary_op, map_logical_op, map_unary_op, number_literal_to_hir,
 };
 use crate::scope::BodyScope;
 use crate::skeleton::{
@@ -33,6 +34,10 @@ const CLASS_VALUE_FIELD_LOGICAL_ASSIGN_CODE: &str = "E0419";
 const CLASS_VALUE_FIELD_LOGICAL_ASSIGN: &str = "logical assignment `&&=` to a class-value field is not supported here: the field is \
      not provably a class value at this point, so its truthiness test cannot be lowered soundly; \
      assign the class value with `=`, or make the field provably a class value first";
+const ARRAY_ELISION_MESSAGE: &str = "array elision is not supported in this AOT target: the dense \
+     array representation cannot represent a hole, so `[1, , 3]` would silently become \
+     `[1, undefined, 3]` and report an extra own key (`Object.keys`, `for...in`, `in`); write \
+     `undefined` explicitly if that is the intent, or build the array with a loop";
 
 fn nullish_initializer_kinds(value: &Expression<'_>) -> Option<NullishKinds> {
     match value {
@@ -283,12 +288,77 @@ fn infer_closure_return_ty(
 }
 pub(crate) fn literal_hir_ty(types: &mut TypeTable, e: &HirExpr) -> Option<TypeId> {
     Some(match e {
-        HirExpr::Int(..) => types.intern(&Type::I64),
+        HirExpr::Int(value, _) => types.intern(&if integer_literal_needs_f64(*value) {
+            Type::F64
+        } else {
+            Type::I64
+        }),
         HirExpr::Float(..) => types.intern(&Type::F64),
         HirExpr::String(..) => types.intern(&Type::String),
         HirExpr::Bool(..) => types.intern(&Type::Bool),
         _ => return None,
     })
+}
+
+fn integer_scalar_ty(types: &TypeTable, ty: TypeId) -> bool {
+    matches!(
+        types.resolve(ty),
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+        )
+    )
+}
+
+fn negated_numeric_ty(senv: &mut SkeletonEnv<'_>, inner: &HirExpr) -> TypeId {
+    if matches!(inner, HirExpr::Int(..) | HirExpr::Float(..)) {
+        return senv.types.intern(&Type::F64);
+    }
+    if !inner.has_static_type() {
+        return senv.error_ty();
+    }
+    let ty = inner.ty();
+    match senv.types.resolve(ty).cloned() {
+        Some(Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::F32 | Type::F64) => ty,
+        Some(Type::BigInt) => ty,
+        Some(Type::U8) => senv.types.intern(&Type::I16),
+        Some(Type::U16) => senv.types.intern(&Type::I32),
+        Some(Type::U32) => senv.types.intern(&Type::I64),
+        Some(Type::U64) => senv.types.intern(&Type::F64),
+        _ => senv.error_ty(),
+    }
+}
+
+fn bit_not_result_ty(senv: &mut SkeletonEnv<'_>, inner: &HirExpr) -> TypeId {
+    if matches!(inner, HirExpr::Int(..) | HirExpr::Float(..)) {
+        return senv.types.intern(&Type::I32);
+    }
+    if !inner.has_static_type() {
+        return senv.error_ty();
+    }
+    let ty = inner.ty();
+    match senv.types.resolve(ty).cloned() {
+        Some(Type::BigInt) => ty,
+        Some(
+            Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64,
+        ) => senv.types.intern(&Type::I32),
+        _ => senv.error_ty(),
+    }
 }
 
 fn logical_operand_ty(senv: &mut SkeletonEnv<'_>, ops: [&HirExpr; 2]) -> TypeId {
@@ -304,12 +374,12 @@ fn logical_operand_ty(senv: &mut SkeletonEnv<'_>, ops: [&HirExpr; 2]) -> TypeId 
             _ => false,
         }
     }
-    fn int_fits(value: i64, target: &Type) -> bool {
+    fn int_fits(value: i128, target: &Type) -> bool {
         match target {
             Type::I8 => i8::try_from(value).is_ok(),
             Type::I16 => i16::try_from(value).is_ok(),
             Type::I32 => i32::try_from(value).is_ok(),
-            Type::I64 => true,
+            Type::I64 => i64::try_from(value).is_ok(),
             Type::U8 => u8::try_from(value).is_ok(),
             Type::U16 => u16::try_from(value).is_ok(),
             Type::U32 => u32::try_from(value).is_ok(),
@@ -369,7 +439,13 @@ fn index_element_ty(senv: &mut SkeletonEnv, owner_ty: TypeId) -> TypeId {
             };
             senv.types.intern(&Type::Optional { inner, nullish })
         }
-        Some(Type::String) => senv.types.intern(&Type::String),
+        Some(Type::String) => {
+            let inner = senv.types.intern(&Type::String);
+            senv.types.intern(&Type::Optional {
+                inner,
+                nullish: NullishKinds::UNDEFINED_ONLY,
+            })
+        }
         _ => senv.error_ty(),
     }
 }
@@ -588,6 +664,28 @@ fn type_may_be_null(ty: TypeId, types: &TypeTable) -> bool {
     }
 }
 
+fn contextual_fn_param_hints(
+    senv: &mut SkeletonEnv,
+    element_ty: Option<TypeId>,
+    element: &Expression<'_>,
+) -> Option<crate::param_infer::ParamHints> {
+    let element_ty = element_ty?;
+    let Some(Type::Fn { params, .. }) = senv.types.resolve(element_ty) else {
+        return None;
+    };
+    let params = params.clone();
+    let Expression::ArrowFunctionExpression(arrow) = element else {
+        return None;
+    };
+    let mut hints = crate::param_infer::ParamHints::new();
+    for (param, ty) in arrow.params.items.iter().zip(params) {
+        if let Some(name) = crate::util::binding_pattern_name(&param.pattern) {
+            hints.insert(name.to_string(), ty);
+        }
+    }
+    (!hints.is_empty()).then_some(hints)
+}
+
 impl SkeletonBuilder {
     fn identifier_expr(
         &mut self,
@@ -626,7 +724,9 @@ impl SkeletonBuilder {
     ) -> HirExpr {
         match e {
             Expression::BooleanLiteral(b) => HirExpr::Bool(b.value, core_span_from_oxc(b.span)),
-            Expression::NumericLiteral(n) => number_to_hir(n.value, core_span_from_oxc(n.span)),
+            Expression::NumericLiteral(n) => {
+                number_literal_to_hir(n.raw.as_deref(), n.value, core_span_from_oxc(n.span))
+            }
             Expression::StringLiteral(s) => {
                 HirExpr::String(Atom::from(s.value.as_str()), core_span_from_oxc(s.span))
             }
@@ -858,7 +958,7 @@ impl SkeletonBuilder {
     ) -> HirExpr {
         let (expressions, cooked_parts, raw_parts) =
             self.walk_template_parts(senv, &t.quasis, &t.expressions, scope);
-        let ty = senv.error_ty();
+        let ty = senv.types.intern(&ts_aot_core::Type::String);
         HirExpr::Template {
             tag: None,
             expressions,
@@ -875,6 +975,7 @@ impl SkeletonBuilder {
         arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
         scope: &mut BodyScope,
     ) -> HirExpr {
+        let contextual_hints = self.pending_fn_param_hints.take();
         if arrow.r#async {
             senv.diagnostics.push(Diagnostic::warning(
                 "E0502",
@@ -921,7 +1022,7 @@ impl SkeletonBuilder {
             arrow.r#async,
             false,
         );
-        let hints = Self::infer_param_hints(
+        let mut hints = Self::infer_param_hints(
             senv,
             Some(&arrow.body),
             &arrow.params.items,
@@ -930,6 +1031,11 @@ impl SkeletonBuilder {
             arrow.expression,
             Some(scope),
         );
+        if let Some(contextual) = contextual_hints {
+            for (name, ty) in contextual {
+                hints.insert(name, ty);
+            }
+        }
         let (params, extra_locals) = self.build_params_and_locals(
             senv,
             &arrow.params.items,
@@ -1446,7 +1552,32 @@ impl SkeletonBuilder {
         let tag = self.walk_expr(senv, &t.tag, scope);
         let (expressions, cooked_parts, raw_parts) =
             self.walk_template_parts(senv, &t.quasi.quasis, &t.quasi.expressions, scope);
-        let ty = senv.error_ty();
+        let ty = match &tag {
+            HirExpr::Local { ty, .. } => match senv.types.resolve(*ty) {
+                Some(Type::Fn { ret, .. })
+                    if !matches!(
+                        senv.types.resolve(*ret),
+                        None | Some(Type::Error | Type::Void)
+                    ) =>
+                {
+                    *ret
+                }
+                _ => senv.error_ty(),
+            },
+            HirExpr::Global { name, ty, .. } => match senv.types.resolve(*ty) {
+                Some(Type::Fn { ret, .. })
+                    if !matches!(
+                        senv.types.resolve(*ret),
+                        None | Some(Type::Error | Type::Void)
+                    ) =>
+                {
+                    *ret
+                }
+                _ => function_return_ty_in_program(senv, name.as_str())
+                    .unwrap_or_else(|| senv.error_ty()),
+            },
+            _ => senv.error_ty(),
+        };
         HirExpr::Template {
             tag: Some(Box::new(tag)),
             expressions,
@@ -1463,6 +1594,16 @@ impl SkeletonBuilder {
         arr: &oxc_ast::ast::ArrayExpression<'_>,
         scope: &mut BodyScope,
     ) -> HirExpr {
+        self.walk_array_expression_with_element(senv, arr, scope, None)
+    }
+
+    pub(crate) fn walk_array_expression_with_element(
+        &mut self,
+        senv: &mut SkeletonEnv,
+        arr: &oxc_ast::ast::ArrayExpression<'_>,
+        scope: &mut BodyScope,
+        element_ty: Option<TypeId>,
+    ) -> HirExpr {
         use oxc_ast::ast::ArrayExpressionElement;
         enum RawPart {
             Literal(HirExpr),
@@ -1474,7 +1615,7 @@ impl SkeletonBuilder {
             .iter()
             .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)));
         if !has_spread {
-            return self.walk_array_literal_simple(senv, arr, scope);
+            return self.walk_array_literal_simple(senv, arr, scope, element_ty);
         }
         let span = core_span_from_oxc(arr.span);
         let mut raw: Vec<RawPart> = Vec::new();
@@ -1560,19 +1701,25 @@ impl SkeletonBuilder {
         senv: &mut SkeletonEnv,
         arr: &oxc_ast::ast::ArrayExpression<'_>,
         scope: &mut BodyScope,
+        element_ty: Option<TypeId>,
     ) -> HirExpr {
         use oxc_ast::ast::ArrayExpressionElement;
         let mut elements = Vec::with_capacity(arr.elements.len());
         for el in &arr.elements {
             match el {
                 ArrayExpressionElement::Elision(elision) => {
-                    elements.push(HirExpr::Undefined(core_span_from_oxc(elision.span)));
+                    senv.report_unsupported("E0500", ARRAY_ELISION_MESSAGE, elision.span);
+                    elements.push(HirExpr::Unit(core_span_from_oxc(elision.span)));
                 }
                 ArrayExpressionElement::SpreadElement(_) => {
                     return HirExpr::Unit(core_span_from_oxc(arr.span));
                 }
                 el @ match_expression!(ArrayExpressionElement) => {
-                    elements.push(self.walk_expr(senv, el.to_expression(), scope));
+                    let element = el.to_expression();
+                    self.pending_fn_param_hints =
+                        contextual_fn_param_hints(senv, element_ty, element);
+                    elements.push(self.walk_expr(senv, element, scope));
+                    self.pending_fn_param_hints = None;
                 }
             }
         }
@@ -1580,10 +1727,17 @@ impl SkeletonBuilder {
         let mut inconclusive = false;
         for e in &elements {
             let ty = match e {
-                HirExpr::Int(..) => Some(senv.types.intern(&ts_aot_core::Type::I64)),
+                HirExpr::Int(..) => Some(senv.types.intern(&ts_aot_core::Type::F64)),
                 HirExpr::Float(..) => Some(senv.types.intern(&ts_aot_core::Type::F64)),
                 HirExpr::String(..) => Some(senv.types.intern(&ts_aot_core::Type::String)),
                 HirExpr::Bool(..) => Some(senv.types.intern(&ts_aot_core::Type::Bool)),
+                HirExpr::Unary {
+                    op: HirUnaryOp::Neg,
+                    expr,
+                    ..
+                } if integer_scalar_ty(senv.types, expr.ty()) => {
+                    Some(senv.types.intern(&ts_aot_core::Type::F64))
+                }
                 _ => {
                     if e.has_static_type() {
                         Some(e.ty())
@@ -1851,10 +2005,7 @@ impl SkeletonBuilder {
                 span,
             }
         } else {
-            senv.report_unwalked(
-                "binary operator is not supported by the body walker",
-                b.span,
-            );
+            senv.report_unsupported("E0500", unwalked_binary_message(b.operator), b.span);
             HirExpr::Unit(core_span_from_oxc(b.span))
         }
     }
@@ -1961,6 +2112,8 @@ impl SkeletonBuilder {
                 let ty = match op {
                     HirUnaryOp::Not => senv.types.intern(&Type::Bool),
                     HirUnaryOp::Void => senv.types.intern(&Type::Void),
+                    HirUnaryOp::Neg => negated_numeric_ty(senv, &inner),
+                    HirUnaryOp::BitNot => bit_not_result_ty(senv, &inner),
                     _ => senv.error_ty(),
                 };
                 HirExpr::Unary {
@@ -2806,6 +2959,11 @@ impl SkeletonBuilder {
             .declarations
             .iter()
             .any(|d| declaration_defines(d, "Date"));
+        let array_shadowed = senv
+            .program
+            .declarations
+            .iter()
+            .any(|d| declaration_defines(d, "Array"));
         let ty = match &new_expr.callee {
             Expression::Identifier(id)
                 if id.name.as_str() == "Date"
@@ -2815,6 +2973,15 @@ impl SkeletonBuilder {
                     && !date_shadowed =>
             {
                 senv.types.intern(&ts_aot_core::Type::Date)
+            }
+            Expression::Identifier(id)
+                if id.name.as_str() == "Array"
+                    && scope.lookup("Array").is_none()
+                    && scope.visible_class("Array").is_none()
+                    && self.captured_local_id("Array").is_none()
+                    && !array_shadowed =>
+            {
+                new_array_ty(senv, &args)
             }
             Expression::Identifier(id) if scope.lookup(id.name.as_str()).is_none() => {
                 let class_binding = scope.visible_class(id.name.as_str());
@@ -2942,6 +3109,39 @@ impl SkeletonBuilder {
         }
     }
 
+    fn declared_static_without_storage(
+        &self,
+        senv: &SkeletonEnv<'_>,
+        scope: &BodyScope,
+        obj: &str,
+        property: &str,
+    ) -> bool {
+        if scope.visible_binding(obj).is_some()
+            || self.module_lets.contains(obj)
+            || self.module_vars.contains(obj)
+            || self.captured_local_id(obj).is_some()
+            || SkeletonBuilder::captured_name_is_visible(senv, obj)
+            || self
+                .class_value_globals
+                .get(obj)
+                .is_some_and(|classes| classes.len() > 1)
+        {
+            return false;
+        }
+        let Some(class_ty) = self.class_types.get(obj).copied() else {
+            return false;
+        };
+        let Some(field_ty) = self
+            .declared_static_fields
+            .get(&class_ty)
+            .and_then(|fields| fields.get(&Atom::from(property)))
+            .copied()
+        else {
+            return false;
+        };
+        !crate::decl::nullish_kinds_of(senv.types, field_ty).undefined
+    }
+
     fn walk_member(
         &mut self,
         senv: &mut SkeletonEnv,
@@ -2969,6 +3169,29 @@ impl SkeletonBuilder {
                             span: core_span_from_oxc(s.span),
                         };
                     }
+                }
+                if let Expression::Identifier(obj) = &s.object
+                    && self.declared_static_without_storage(
+                        senv,
+                        scope,
+                        obj.name.as_str(),
+                        s.property.name.as_str(),
+                    )
+                {
+                    senv.report_unsupported(
+                        "E0429",
+                        format!(
+                            "the static property `{}.{}` is declared with `declare`, which emits \
+                             no runtime storage: JavaScript reads it as `undefined`, but the \
+                             property's declared type cannot hold `undefined` in this AOT target. \
+                             Give the property an initializer, or remove the `declare` modifier",
+                            obj.name.as_str(),
+                            s.property.name.as_str()
+                        )
+                        .as_str(),
+                        s.span,
+                    );
+                    return HirExpr::Unit(core_span_from_oxc(s.span));
                 }
                 if let Expression::Identifier(obj) = &s.object
                     && scope.visible_binding(obj.name.as_str()).is_none()
@@ -3038,7 +3261,11 @@ impl SkeletonBuilder {
                     owner
                 };
                 let prop = s.property.name.as_str();
-                let owner_ty = owner.ty();
+                let owner_ty = if owner.has_static_type() {
+                    owner.ty()
+                } else {
+                    literal_hir_ty(senv.types, &owner).unwrap_or_else(|| owner.ty())
+                };
                 let classified = match &owner {
                     HirExpr::OptionalChain { base, .. } => base.as_ref(),
                     other => other,
@@ -3278,7 +3505,12 @@ impl SkeletonBuilder {
                     owner
                 };
                 let index = self.walk_expr(senv, &computed.expression, scope);
-                let ty = index_element_ty(senv, owner.ty());
+                let owner_ty = if owner.has_static_type() {
+                    owner.ty()
+                } else {
+                    literal_hir_ty(senv.types, &owner).unwrap_or_else(|| owner.ty())
+                };
+                let ty = index_element_ty(senv, owner_ty);
                 HirExpr::Index {
                     owner: Box::new(owner),
                     index: Box::new(index),
@@ -4297,7 +4529,7 @@ impl SkeletonBuilder {
             HirExpr::DefaultConstruct { ty, span, .. } => {
                 let (class_ty, span) = (*ty, *span);
                 let tag = self.class_value_tag(class_ty);
-                *rhs = HirExpr::Int(tag, span);
+                *rhs = HirExpr::Int(i128::from(tag), span);
                 Some(vec![class_ty])
             }
             HirExpr::Global { name, .. } => {
@@ -4315,7 +4547,7 @@ impl SkeletonBuilder {
                 }
                 let class_ty = *self.class_types.get(&name)?;
                 let tag = self.class_value_tag(class_ty);
-                *rhs = HirExpr::Int(tag, span);
+                *rhs = HirExpr::Int(i128::from(tag), span);
                 Some(vec![class_ty])
             }
             HirExpr::Local { id, .. } => {
@@ -4533,7 +4765,7 @@ impl SkeletonBuilder {
             let cond = HirExpr::Binary {
                 op: HirBinaryOp::StrictEq,
                 lhs: Box::new(owner.clone()),
-                rhs: Box::new(HirExpr::Int(tag, hir_span)),
+                rhs: Box::new(HirExpr::Int(i128::from(tag), hir_span)),
                 ty: bool_ty,
                 span: hir_span,
             };
@@ -4567,6 +4799,20 @@ impl SkeletonBuilder {
             );
             return self.walk_expr(senv, &a.right, scope);
         };
+        if a.operator == AssignmentOperator::Assign
+            && let m @ match_member_expression!(SimpleAssignmentTarget) = simple_target
+            && let oxc_ast::ast::MemberExpression::StaticMemberExpression(s) =
+                m.to_member_expression()
+            && let Expression::Identifier(obj) = &s.object
+            && self.declared_static_without_storage(
+                senv,
+                scope,
+                obj.name.as_str(),
+                s.property.name.as_str(),
+            )
+        {
+            return self.walk_expr(senv, &a.right, scope);
+        }
         let mut target = self.walk_simple_target(senv, simple_target, scope);
         if let HirExpr::Index {
             owner, index, span, ..
@@ -4683,7 +4929,7 @@ impl SkeletonBuilder {
                     if let HirExpr::DefaultConstruct { ty, span, .. } = &rhs {
                         let (class_ty, span) = (*ty, *span);
                         let tag = self.class_value_tag(class_ty);
-                        rhs = HirExpr::Int(tag, span);
+                        rhs = HirExpr::Int(i128::from(tag), span);
                         Some(vec![class_ty])
                     } else {
                         final_source
@@ -4734,7 +4980,7 @@ impl SkeletonBuilder {
                     HirExpr::DefaultConstruct { ty, span, .. } => {
                         let (class_ty, span) = (*ty, *span);
                         let tag = self.class_value_tag(class_ty);
-                        rhs = HirExpr::Int(tag, span);
+                        rhs = HirExpr::Int(i128::from(tag), span);
                         if !keeps_old_value {
                             self.unknown_class_value_locals.remove(&id);
                         }
@@ -5194,7 +5440,14 @@ impl SkeletonBuilder {
                 }
             }
             CompoundOp::Unsupported => {
-                senv.report_unwalked("assignment operator is not supported", a.span);
+                senv.report_unsupported(
+                    "E0500",
+                    "the exponentiation assignment operator `**=` is not supported by the AOT \
+                     target: it has no counterpart in the generated Rust, so the statement is not \
+                     lowered and the target keeps its previous value; rewrite it (for example with \
+                     repeated `*`, or with `Math.pow` when the base and the exponent are numbers)",
+                    a.span,
+                );
                 HirExpr::Unit(core_span_from_oxc(a.span))
             }
         }
@@ -5912,4 +6165,70 @@ fn collect_capture_refs(
             })
         })
         .collect()
+}
+
+fn new_array_ty(senv: &mut SkeletonEnv, args: &[HirExpr]) -> TypeId {
+    if args.len() == 1 && is_numeric_array_len_arg(&args[0], senv.types) {
+        return senv.error_ty();
+    }
+    let mut element: Option<TypeId> = None;
+    for arg in args {
+        let ty = match arg {
+            HirExpr::Int(..) | HirExpr::Float(..) => senv.types.intern(&ts_aot_core::Type::F64),
+            HirExpr::String(..) => senv.types.intern(&ts_aot_core::Type::String),
+            HirExpr::Bool(..) => senv.types.intern(&ts_aot_core::Type::Bool),
+            _ if arg.has_static_type() => arg.ty(),
+            _ => return senv.error_ty(),
+        };
+        if matches!(
+            senv.types.resolve(ty),
+            None | Some(ts_aot_core::Type::Error)
+        ) {
+            return senv.error_ty();
+        }
+        match element {
+            None => element = Some(ty),
+            Some(previous) if previous == ty => {}
+            Some(_) => return senv.error_ty(),
+        }
+    }
+    match element {
+        Some(element) => senv.types.intern(&ts_aot_core::Type::Array { element }),
+        None => senv.error_ty(),
+    }
+}
+
+fn unwalked_binary_message(op: BinaryOperator) -> &'static str {
+    if matches!(op, BinaryOperator::Exponential) {
+        "the exponentiation operator `**` is not supported by the AOT target: it has no \
+         counterpart in the generated Rust, so the expression is not lowered; rewrite it (for \
+         example as a helper that multiplies in a loop, or with `Math.pow` when the base and the \
+         exponent are numbers)"
+    } else {
+        "binary operator is not supported by the body walker"
+    }
+}
+
+fn is_numeric_array_len_arg(arg: &HirExpr, types: &ts_aot_core::TypeTable) -> bool {
+    if matches!(arg, HirExpr::Int(..) | HirExpr::Float(..)) {
+        return true;
+    }
+    if !arg.has_static_type() {
+        return false;
+    }
+    matches!(
+        types.resolve(arg.ty()),
+        Some(
+            ts_aot_core::Type::I8
+                | ts_aot_core::Type::I16
+                | ts_aot_core::Type::I32
+                | ts_aot_core::Type::I64
+                | ts_aot_core::Type::U8
+                | ts_aot_core::Type::U16
+                | ts_aot_core::Type::U32
+                | ts_aot_core::Type::U64
+                | ts_aot_core::Type::F32
+                | ts_aot_core::Type::F64
+        )
+    )
 }

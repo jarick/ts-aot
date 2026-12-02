@@ -1868,8 +1868,12 @@ fn e2e_in_operator_borrows_operands_and_types_bool() {
     assert!(!out.has_errors(), "got {:?}", out.diagnostics);
     let rust = out.rust_source.expect("rust_source");
     assert!(
-        rust.contains("bool = __ts_aot_op_in (& 0 , & arr)"),
-        "`in` must borrow both operands (`&value`, `&object`) and bind a `bool` result, got:\n{rust}"
+        rust.contains(
+            "bool = __ts_aot_array_has_index (& arr , __ts_aot_array_index_or_absent (0.0))"
+        ),
+        "`in` on an array must borrow the receiver and resolve the key through the bounds-checked \
+         index helper; the previous `__ts_aot_op_in (& 0 , & arr)` required `'static` operands, \
+         which an arena-backed array is not, so it never compiled, got:\n{rust}"
     );
 }
 

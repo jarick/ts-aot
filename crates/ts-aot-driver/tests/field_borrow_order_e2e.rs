@@ -230,8 +230,11 @@ fn a_place_the_right_operand_cannot_invalidate_gains_no_temporary() {
     let rust = emit("field_borrow_pure", PURE_SOURCE);
     let body = function_body(&rust, "callPlain");
     assert!(
-        body.contains("->i64{returna+pure(__ctx,a);}"),
-        "a bare local cannot be invalidated by a call, so the sum must stay inline; got:\n{body}"
+        body.contains(
+            "->i64{returnts_aot_runtime::__ts_aot_array_integer_element_from::<i64,i128>(((a)asi128)+((pure(__ctx,a))asi128));}"
+        ),
+        "a bare local cannot be invalidated by a call, so the checked sum must stay inline; \
+         got:\n{body}"
     );
     assert!(
         !body.contains("let") && !body.contains("__tmp"),

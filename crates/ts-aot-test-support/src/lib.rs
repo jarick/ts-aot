@@ -1,20 +1,35 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static GENERATED_CRATE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static GENERATED_CRATE_NONCE: OnceLock<u64> = OnceLock::new();
+
+fn generated_crate_nonce() -> u64 {
+    *GENERATED_CRATE_NONCE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+            });
+        nanos.rotate_left(29) ^ u64::from(std::process::id())
+    })
+}
 
 struct Cleanup {
     dir: PathBuf,
     target_dir: PathBuf,
     key: String,
+    lib: String,
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
-        reap_target_artifacts(&self.target_dir, &self.key);
+        reap_target_artifacts(&self.target_dir, &self.key, &self.lib);
     }
 }
 
@@ -43,8 +58,9 @@ fn metadata_hash_suffixes(names: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn reap_target_artifacts(target_dir: &Path, key: &str) {
+fn reap_target_artifacts(target_dir: &Path, key: &str, lib: &str) {
     let debug = target_dir.join("debug");
+    let lib_prefix = format!("lib{lib}-");
     let mut fingerprint_names: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(debug.join(".fingerprint")) {
         let entries: Vec<_> = entries.flatten().collect();
@@ -71,15 +87,24 @@ fn reap_target_artifacts(target_dir: &Path, key: &str) {
         for entry in entries {
             let name = entry.file_name().to_string_lossy().into_owned();
             let stem = name.split('.').next().unwrap_or(&name);
-            if name.starts_with(key) || suffixes.iter().any(|suffix| stem.ends_with(suffix)) {
+            if name.starts_with(key)
+                || (stem.starts_with(&lib_prefix)
+                    && suffixes.iter().any(|suffix| stem.ends_with(suffix)))
+            {
                 remove_entry(&entry.path());
             }
         }
     }
 }
 
+const GENERATED_LIB_NAME_LIMIT: usize = 12;
+
 fn lib_name(package: &str) -> String {
-    package.replace('-', "_")
+    package
+        .replace('-', "_")
+        .chars()
+        .take(GENERATED_LIB_NAME_LIMIT)
+        .collect()
 }
 
 fn generated_crate_manifest(unique: &str, package: &str, runtime: &str) -> String {
@@ -91,6 +116,16 @@ fn generated_crate_manifest(unique: &str, package: &str, runtime: &str) -> Strin
     )
 }
 
+fn generated_main_source(lib: &str, package: &str, main: &str) -> String {
+    let alias = package.replace('-', "_");
+    if lib == alias {
+        main.to_owned()
+    } else {
+        let separator = if main.ends_with('\n') { "" } else { "\n" };
+        format!("{main}{separator}extern crate {lib} as {alias};\n")
+    }
+}
+
 fn prepare_generated_crate_dir(dir: &Path) -> PathBuf {
     let _ = std::fs::remove_dir_all(dir);
     let src = dir.join("src");
@@ -99,15 +134,16 @@ fn prepare_generated_crate_dir(dir: &Path) -> PathBuf {
 }
 
 fn materialize_generated_crate(package: &str, rust: &str) -> (PathBuf, String, Cleanup) {
-    let pid = std::process::id();
+    let nonce = generated_crate_nonce();
     let counter = GENERATED_CRATE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let unique = format!("{package}_{pid}_{counter}_");
+    let unique = format!("gc_{counter}_{nonce:x}_");
     let dir = std::env::temp_dir().join(format!("ts_aot_generated_crate_{unique}"));
     let target_dir = generated_crate_target_dir();
     let cleanup = Cleanup {
         dir: dir.clone(),
         target_dir,
         key: unique.clone(),
+        lib: lib_name(package),
     };
     let src = prepare_generated_crate_dir(&dir);
 
@@ -126,7 +162,7 @@ fn materialize_generated_crate(package: &str, rust: &str) -> (PathBuf, String, C
 
 fn generated_crate_target_dir() -> PathBuf {
     match std::env::var_os("CARGO_TARGET_DIR") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("generated-crate-cargo-check"),
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("gc"),
         _ => std::env::temp_dir().join("ts_aot_generated_crate_target"),
     }
 }
@@ -179,6 +215,7 @@ pub fn run_generated_crate_output(package: &str, rust: &str, main: &str) -> Outp
     let mut last_build = None;
     for _ in 0..2 {
         let (dir, name, cleanup) = materialize_generated_crate(package, rust);
+        let main = generated_main_source(&lib_name(package), package, main);
         std::fs::write(dir.join("src").join("main.rs"), main)
             .expect("write generated crate main.rs");
         let build = run_cargo(&dir, &["build", "--quiet", "--bin", &name]);
@@ -228,8 +265,10 @@ pub fn assert_exact_f64(actual: f64, expected: f64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        assert_exact_f64, generated_crate_manifest, metadata_hash_suffixes,
-        prepare_generated_crate_dir, run_generated_crate, run_generated_crate_output,
+        GENERATED_LIB_NAME_LIMIT, assert_exact_f64, generated_crate_manifest,
+        generated_crate_nonce, generated_main_source, lib_name, materialize_generated_crate,
+        metadata_hash_suffixes, prepare_generated_crate_dir, reap_target_artifacts,
+        run_generated_crate, run_generated_crate_output,
     };
 
     fn panics(f: impl FnOnce() + std::panic::UnwindSafe) -> bool {
@@ -328,6 +367,72 @@ mod tests {
         assert!(plain.contains("[lib]\nname = \"probe\"\npath = \"src/lib.rs\""));
     }
 
+    #[test]
+    fn the_generated_lib_name_is_bounded_for_long_labels() {
+        assert_eq!(lib_name("probe"), "probe");
+        assert_eq!(lib_name("probe-name"), "probe_name");
+        let bounded = lib_name(&"b".repeat(200));
+        assert_eq!(bounded.len(), GENERATED_LIB_NAME_LIMIT);
+        assert_eq!(bounded, "b".repeat(GENERATED_LIB_NAME_LIMIT));
+    }
+
+    #[test]
+    fn the_generated_main_aliases_the_short_lib_to_the_package_label() {
+        let main = generated_main_source("gc_0_1_", "a_long_package_label", "fn main() {}\n");
+        assert_eq!(
+            main,
+            "fn main() {}\nextern crate gc_0_1_ as a_long_package_label;\n"
+        );
+        assert_eq!(
+            generated_main_source("gc_0_1_", "gc_0_1_", "fn main() {}\n"),
+            "fn main() {}\n"
+        );
+    }
+
+    #[test]
+    fn a_hyphenated_package_label_builds_and_runs() {
+        let package = "probe-name";
+        let main = "fn main() { println!(\"{}\", probe_name::probe()); }\n";
+        let stdout = run_generated_crate(package, "pub fn probe() -> i64 { 7 }", main);
+        assert!(stdout.contains('7'), "got stdout:\n{stdout}");
+    }
+
+    #[test]
+    fn a_truncated_package_label_keeps_crate_level_attributes_before_the_alias() {
+        let package = "identity_probe";
+        let main =
+            "#![allow(dead_code)]\nfn main() { println!(\"{}\", identity_probe::probe()); }\n";
+        let stdout = run_generated_crate(package, "pub fn probe() -> i64 { 7 }", main);
+        assert!(stdout.contains('7'), "got stdout:\n{stdout}");
+    }
+
+    #[test]
+    fn the_generated_identity_does_not_grow_with_the_package_label() {
+        let short_label = "l".repeat(40);
+        let long_label = "l".repeat(200);
+        let (dir_a, name_a, cleanup_a) =
+            materialize_generated_crate(&short_label, "pub fn probe() {}");
+        let (dir_b, name_b, cleanup_b) =
+            materialize_generated_crate(&long_label, "pub fn probe() {}");
+        assert_ne!(name_a, name_b);
+        assert!(name_a.len() <= 32, "got {name_a:?}");
+        assert!(name_b.len() <= 32, "got {name_b:?}");
+        assert!(!name_a.contains("llll"));
+        assert!(!name_b.contains("llll"));
+        drop(cleanup_a);
+        drop(cleanup_b);
+        assert!(!dir_a.exists());
+        assert!(!dir_b.exists());
+    }
+
+    #[test]
+    fn a_generated_program_reaches_the_lib_through_the_package_label() {
+        let package = "a_package_label_far_longer_than_the_generated_identity";
+        let main = format!("fn main() {{ println!(\"{{}}\", {package}::probe()); }}\n");
+        let stdout = run_generated_crate(package, "pub fn probe() -> i64 { 7 }", &main);
+        assert!(stdout.contains('7'), "got stdout:\n{stdout}");
+    }
+
     fn unique_marker(label: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -390,5 +495,86 @@ mod tests {
             "a failing generated program must execute exactly once"
         );
         let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn every_generated_crate_gets_a_distinct_identity() {
+        let (dir_a, name_a, cleanup_a) =
+            materialize_generated_crate("identity_probe", "pub fn probe() {}");
+        let (dir_b, name_b, cleanup_b) =
+            materialize_generated_crate("identity_probe", "pub fn probe() {}");
+        assert_ne!(name_a, name_b);
+        assert_ne!(dir_a, dir_b);
+        assert!(dir_a.is_dir());
+        assert!(dir_b.is_dir());
+        drop(cleanup_a);
+        drop(cleanup_b);
+        assert!(!dir_a.exists());
+        assert!(!dir_b.exists());
+    }
+
+    #[test]
+    fn reaping_deletes_only_this_invocations_own_artifacts() {
+        let target = std::env::temp_dir().join(format!(
+            "ts_aot_reap_scope_probe_{}_{:x}",
+            std::process::id(),
+            generated_crate_nonce()
+        ));
+        let debug = target.join("debug");
+        let deps = debug.join("deps");
+        let fingerprints = debug.join(".fingerprint");
+        let key = "scope_probe_label_1_1_";
+        let other_key = "other";
+        let lib = "scope_probe_label";
+        let hash = "0123456789abcdef";
+        std::fs::create_dir_all(&deps).expect("create deps");
+        std::fs::create_dir_all(fingerprints.join(format!("{key}-{hash}")))
+            .expect("create the fingerprint dir");
+        std::fs::create_dir_all(debug.join("build").join(key)).expect("create the own build dir");
+        std::fs::create_dir_all(debug.join("build").join(other_key))
+            .expect("create the other build dir");
+        std::fs::write(debug.join(format!("{key}probe.exe")), b"").expect("write the own exe");
+        std::fs::write(deps.join(format!("lib{lib}-{hash}.rlib")), b"").expect("write own rlib");
+        std::fs::write(deps.join(format!("libother_label-{hash}.rlib")), b"")
+            .expect("write the other lib rlib");
+        std::fs::write(deps.join(format!("{other_key}-{hash}.d")), b"")
+            .expect("write the other dep-info");
+
+        reap_target_artifacts(&target, key, lib);
+
+        assert!(!debug.join(format!("{key}probe.exe")).exists());
+        assert!(!fingerprints.join(format!("{key}-{hash}")).exists());
+        assert!(!debug.join("build").join(key).exists());
+        assert!(!deps.join(format!("lib{lib}-{hash}.rlib")).exists());
+        assert!(debug.join("build").join(other_key).exists());
+        assert!(deps.join(format!("libother_label-{hash}.rlib")).exists());
+        assert!(deps.join(format!("{other_key}-{hash}.d")).exists());
+        let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn concurrent_generated_crates_with_the_same_label_do_not_interfere() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let output = run_generated_crate_output(
+                        "concurrent_label",
+                        "pub fn probe() {}",
+                        "fn main() { println!(\"ok\"); }\n",
+                    );
+                    (
+                        output.status.success(),
+                        String::from_utf8_lossy(&output.stderr).into_owned(),
+                    )
+                })
+            })
+            .collect();
+        for handle in handles {
+            let (ok, stderr) = handle.join().expect("join the concurrent generated crate");
+            assert!(
+                ok,
+                "a concurrent generated crate must build and run;\nstderr:\n{stderr}"
+            );
+        }
     }
 }

@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use ts_aot_core::{Atom, LocalId, Span, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{
-    HirCallee, HirDecl, HirExpr, HirFunction, HirProgram, HirStmt, VisitorMut, walk_expr_mut,
-    walk_stmt_mut,
+    HirBinaryOp, HirCallee, HirDecl, HirExpr, HirFunction, HirProgram, HirStmt, VisitorMut,
+    walk_expr_mut, walk_stmt_mut,
 };
 
 use crate::PassContext;
@@ -40,6 +40,7 @@ pub(super) fn propagate_generator_types(
                 namespace_path: &namespace_path,
                 generator_locals: std::mem::take(&mut generator_locals),
                 reported_generator_value_uses: std::mem::take(&mut reported_generator_value_uses),
+                retyped: 0,
                 types: &mut *types,
                 ctx: &mut *ctx,
             };
@@ -156,6 +157,7 @@ struct GenTypeWalker<'a> {
     namespace_path: &'a [String],
     generator_locals: HashMap<LocalId, TypeId>,
     reported_generator_value_uses: HashSet<(Atom, Span)>,
+    retyped: usize,
     types: &'a mut TypeTable,
     ctx: &'a mut PassContext,
 }
@@ -209,25 +211,107 @@ impl<'a> GenTypeWalker<'a> {
         }
         None
     }
+
+    fn record_local_ty(&mut self, id: LocalId, init_ty: TypeId) {
+        if matches!(self.types.resolve(init_ty), Some(Type::Error) | None) {
+            return;
+        }
+        self.generator_locals.insert(id, init_ty);
+    }
+
+    fn set_known_ty(&mut self, ty: &mut TypeId, value: TypeId) {
+        if *ty != value {
+            *ty = value;
+            self.retyped = self.retyped.saturating_add(1);
+        }
+    }
+
+    fn unknown_ty(&self, ty: TypeId) -> bool {
+        matches!(self.types.resolve(ty), Some(Type::Error) | None)
+    }
+
+    fn coalesce_result_ty(&mut self, lhs_ty: TypeId, rhs: &HirExpr) -> Option<TypeId> {
+        let Some(Type::Optional { inner, .. }) = self.types.resolve(lhs_ty) else {
+            return None;
+        };
+        let inner = *inner;
+        if matches!(
+            self.types.resolve(inner),
+            Some(Type::Error | Type::Optional { .. }) | None
+        ) {
+            return None;
+        }
+        let literal_kinds = match rhs {
+            HirExpr::Null(_) => Some(ts_aot_core::NullishKinds::NULL_ONLY),
+            HirExpr::Undefined(_)
+            | HirExpr::Unit(_)
+            | HirExpr::Unary {
+                op: ts_aot_ir_hir::HirUnaryOp::Void,
+                ..
+            } => Some(ts_aot_core::NullishKinds::UNDEFINED_ONLY),
+            _ => None,
+        };
+        if let Some(nullish) = literal_kinds {
+            return Some(self.types.intern(&Type::Optional { inner, nullish }));
+        }
+        let fallback_kinds = match self.types.resolve(rhs.ty()) {
+            Some(Type::Optional {
+                inner: rhs_inner,
+                nullish,
+            }) if *rhs_inner == inner => Some(*nullish),
+            Some(Type::Null) => Some(ts_aot_core::NullishKinds::NULL_ONLY),
+            Some(Type::Void) => Some(ts_aot_core::NullishKinds::UNDEFINED_ONLY),
+            _ => None,
+        };
+        Some(match fallback_kinds {
+            Some(nullish) => self.types.intern(&Type::Optional { inner, nullish }),
+            None => inner,
+        })
+    }
 }
 
 impl<'a> VisitorMut for GenTypeWalker<'a> {
     fn visit_stmt_mut(&mut self, stmt: &mut HirStmt) {
         if let HirStmt::Let { id, ty, init, .. } = stmt {
             if let Some(init_expr) = init {
+                let retyped_before = self.retyped;
                 self.visit_expr_mut(init_expr);
                 let init_ty = init_expr.ty();
-                if is_generator_type_id(self.types, init_ty)
+                let generator_init = is_generator_type_id(self.types, init_ty)
                     || matches!(
                         self.types.resolve(init_ty),
-                        Some(Type::AsyncGenYield { .. })
-                    )
-                {
+                        Some(Type::AsyncGenYield { .. } | Type::GeneratorResult { .. })
+                    );
+                let stale_generator_init = self.retyped != retyped_before
+                    && self.unknown_ty(*ty)
+                    && !self.unknown_ty(init_ty);
+                if generator_init || stale_generator_init {
                     *ty = init_ty;
-                    self.generator_locals.insert(*id, init_ty);
+                    self.record_local_ty(*id, init_ty);
                 }
             }
             return;
+        }
+        match stmt {
+            HirStmt::ForOf {
+                binding,
+                iter,
+                body,
+            }
+            | HirStmt::ForAwaitOf {
+                binding,
+                iter,
+                body,
+            } => {
+                self.visit_expr_mut(iter);
+                let binding_id = *binding;
+                if let Some(Type::Generator { inner, .. }) = self.types.resolve(iter.ty()) {
+                    self.record_local_ty(binding_id, *inner);
+                }
+                self.visit_stmt_mut(body);
+                return;
+            }
+            _ => {}
         }
         walk_stmt_mut(self, stmt);
     }
@@ -241,9 +325,9 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
                     match inner.as_mut() {
                         HirExpr::Global { name, .. } => {
                             if let Some(lookup) = self.lookup_generator_name(name)
-                                && let Some(gen_ty) = self.name_to_gen_ty.get(&lookup)
+                                && let Some(gen_ty) = self.name_to_gen_ty.get(&lookup).copied()
                             {
-                                *ty = *gen_ty;
+                                self.set_known_ty(ty, gen_ty);
                             }
                         }
                         HirExpr::Field {
@@ -262,14 +346,16 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
                                 if is_async {
                                     let yield_ty =
                                         self.types.intern(&Type::AsyncGenYield { inner: inner_ty });
-                                    *ty = self.types.intern(&Type::Promise {
+                                    let promise_ty = self.types.intern(&Type::Promise {
                                         ok: yield_ty,
                                         err: None,
                                     });
+                                    self.set_known_ty(ty, promise_ty);
                                 } else {
-                                    *ty = self
+                                    let result_ty = self
                                         .types
                                         .intern(&Type::GeneratorResult { inner: inner_ty });
+                                    self.set_known_ty(ty, result_ty);
                                 }
                             } else {
                                 let recv_ty = match self.types.resolve(owner.ty()) {
@@ -280,14 +366,15 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
                                     .method_to_gen_ty
                                     .get(&recv_ty)
                                     .and_then(|methods| methods.get(&*field_name))
+                                    .copied()
                                 {
-                                    *ty = *gen_ty;
+                                    self.set_known_ty(ty, gen_ty);
                                 } else if let HirExpr::Global { name, .. } = owner.as_ref()
                                     && let Some(lookup) =
                                         self.lookup_generator_method(name, field_name.as_str())
-                                    && let Some(gen_ty) = self.name_to_gen_ty.get(&lookup)
+                                    && let Some(gen_ty) = self.name_to_gen_ty.get(&lookup).copied()
                                 {
-                                    *ty = *gen_ty;
+                                    self.set_known_ty(ty, gen_ty);
                                 }
                             }
                         }
@@ -301,8 +388,47 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
                 }
             }
             HirExpr::Local { id, ty, .. } => {
-                if let Some(gen_ty) = self.generator_locals.get(id) {
-                    *ty = *gen_ty;
+                if let Some(gen_ty) = self.generator_locals.get(id).copied() {
+                    self.set_known_ty(ty, gen_ty);
+                }
+            }
+            HirExpr::Field {
+                owner,
+                field_name,
+                ty,
+                ..
+            } => {
+                self.visit_expr_mut(owner);
+                if let Some(Type::GeneratorResult { inner }) = self.types.resolve(owner.ty()) {
+                    let inner = *inner;
+                    let field_ty = match field_name.as_str() {
+                        "value" => Some(self.types.intern(&Type::Optional {
+                            inner,
+                            nullish: ts_aot_core::NullishKinds::UNDEFINED_ONLY,
+                        })),
+                        "done" => Some(self.types.intern(&Type::Bool)),
+                        _ => None,
+                    };
+                    if let Some(field_ty) = field_ty {
+                        self.set_known_ty(ty, field_ty);
+                    }
+                }
+            }
+            HirExpr::Binary {
+                op: HirBinaryOp::Coalesce,
+                lhs,
+                rhs,
+                ty,
+                ..
+            } => {
+                let retyped_before = self.retyped;
+                self.visit_expr_mut(lhs);
+                self.visit_expr_mut(rhs);
+                if self.retyped != retyped_before
+                    && self.unknown_ty(*ty)
+                    && let Some(result_ty) = self.coalesce_result_ty(lhs.ty(), rhs)
+                {
+                    self.set_known_ty(ty, result_ty);
                 }
             }
             HirExpr::Assignment { target, value, .. } => {
@@ -311,7 +437,7 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
                     && is_generator_type_id(self.types, value.ty())
                 {
                     let gen_ty = value.ty();
-                    self.generator_locals.insert(*target_id, gen_ty);
+                    self.record_local_ty(*target_id, gen_ty);
                 }
                 self.visit_expr_mut(target);
             }
@@ -342,7 +468,8 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
             HirExpr::Await { expr, ty, .. } => {
                 self.visit_expr_mut(expr);
                 if let Some(Type::Promise { ok, .. }) = self.types.resolve(expr.ty()) {
-                    *ty = *ok;
+                    let ok = *ok;
+                    self.set_known_ty(ty, ok);
                 }
             }
             _ => walk_expr_mut(self, expr),

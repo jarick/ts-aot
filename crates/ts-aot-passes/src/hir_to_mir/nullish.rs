@@ -12,7 +12,7 @@ pub(super) const NULLISH_UNDECIDABLE_DIAG: &str = "P0020";
 
 pub(super) const LOGICAL_DIAG: &str = "P0021";
 
-pub(super) fn kinds_of_ty(ty: TypeId, types: &TypeTable) -> NullishKinds {
+pub(crate) fn kinds_of_ty(ty: TypeId, types: &TypeTable) -> NullishKinds {
     match types.resolve(ty) {
         Some(Type::Optional { nullish, .. }) => *nullish,
         Some(Type::Union { variants }) => {
@@ -249,7 +249,8 @@ pub(super) fn check_argument_nullish_write(
     ctx: &mut PassContext,
     site: &str,
 ) -> bool {
-    if !check_assertion_nullish_write(value, declared_ty, types, span, ctx, site) {
+    let check_ty = argument_check_ty(declared_ty, types);
+    if !check_assertion_nullish_write(value, check_ty, types, span, ctx, site) {
         return false;
     }
     if nested_into_single_optional(value, declared_ty, types) {
@@ -259,7 +260,7 @@ pub(super) fn check_argument_nullish_write(
     check_nullish_kinds(
         kinds_of_hir(value, types),
         is_nullish_literal(value),
-        argument_check_ty(declared_ty, types),
+        check_ty,
         types,
         span,
         ctx,

@@ -123,6 +123,7 @@ fn convert_program_assigns_distinct_struct_ids() {
             fields: vec![HirField {
                 name: Atom::from(format!("f{}", i)),
                 ty: unit_ty(),
+                declare: false,
             }],
             methods: Vec::new(),
             extends: None,
@@ -351,6 +352,7 @@ fn convert_program_class_struct_id_shared_with_new_and_struct_literal() {
         fields: vec![HirField {
             name: Atom::new_inline("10"),
             ty: unit_ty(),
+            declare: false,
         }],
         methods: Vec::new(),
         extends: None,
@@ -463,6 +465,7 @@ fn convert_program_class_struct_id_shared_even_when_function_decl_comes_first() 
         fields: vec![HirField {
             name: Atom::new_inline("10"),
             ty: unit_ty(),
+            declare: false,
         }],
         methods: Vec::new(),
         extends: None,
@@ -591,14 +594,17 @@ fn convert_program_resolves_field_id_for_non_first_field() {
             HirField {
                 name: Atom::new_inline("a"),
                 ty: field_a_ty,
+                declare: false,
             },
             HirField {
                 name: Atom::new_inline("b"),
                 ty: field_b_ty,
+                declare: false,
             },
             HirField {
                 name: Atom::new_inline("c"),
                 ty: field_c_ty,
+                declare: false,
             },
         ],
         methods: Vec::new(),
@@ -668,6 +674,7 @@ fn convert_program_resolves_field_id_after_lower_classes_flatten() {
         fields: vec![HirField {
             name: Atom::new_inline("p"),
             ty: parent_field_ty,
+            declare: false,
         }],
         methods: Vec::new(),
         extends: None,
@@ -680,6 +687,7 @@ fn convert_program_resolves_field_id_after_lower_classes_flatten() {
         fields: vec![HirField {
             name: Atom::new_inline("c"),
             ty: child_field_ty,
+            declare: false,
         }],
         methods: Vec::new(),
         extends: Some(Atom::new_inline("Parent")),
@@ -748,6 +756,7 @@ fn convert_program_resolves_field_id_preserves_placeholder_for_unknown_field() {
         fields: vec![HirField {
             name: Atom::new_inline("a"),
             ty: TypeId::from_raw(0),
+            declare: false,
         }],
         methods: Vec::new(),
         extends: None,
@@ -1590,6 +1599,7 @@ fn convert_program_first_class_struct_id_starts_at_one() {
         fields: vec![HirField {
             name: Atom::new_inline("v"),
             ty: unit_ty(),
+            declare: false,
         }],
         methods: Vec::new(),
         extends: None,

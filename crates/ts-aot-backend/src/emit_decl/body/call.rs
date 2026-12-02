@@ -3,7 +3,8 @@ use super::coerce::{emit_owned_exprs, emit_owned_exprs_coerced};
 use super::expr::{emit_expr, emit_exprs};
 use super::globals::{emit_global_access, is_owned_global, struct_global_place_access};
 use super::place::{
-    PlaceBorrow, emit_place_expr, emit_place_ref_expr, place_paths_overlap, place_root_and_path,
+    PlaceBorrow, emit_place_expr, emit_place_opt, emit_place_ref_expr, place_paths_overlap,
+    place_root_and_path,
 };
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
@@ -63,7 +64,7 @@ pub(super) fn emit_mut_receiver(
     emit_env: &EmitEnv,
     body_ctx: &BodyCtx,
     prologue: &mut Vec<TokenStream>,
-) -> Result<(TokenStream, bool), BackendError> {
+) -> Result<(TokenStream, bool, bool), BackendError> {
     if let MirExpr::Global(name) = expr
         && ctx.is_mutable_global(name)
         && body_ctx.shared_access_for_name(name).is_none()
@@ -78,19 +79,33 @@ pub(super) fn emit_mut_receiver(
                 PlaceBorrow::Exclusive,
             )?,
             true,
+            true,
         ));
     }
-    Ok((
-        emit_place_expr(
-            expr,
-            ctx,
-            emit_env,
-            body_ctx,
-            prologue,
-            PlaceBorrow::Exclusive,
-        )?,
-        false,
-    ))
+    if let MirExpr::Local(id) = expr
+        && body_ctx
+            .shared_access_for_local(*id)
+            .is_some_and(|access| access.storage == SharedStorage::RefCell)
+    {
+        let base = body_ctx.local_place_base(*id);
+        return Ok((quote!(*#base), false, true));
+    }
+    if let MirExpr::Local(id) = expr
+        && body_ctx.shared_access_for_local(*id).is_none()
+    {
+        return Ok((emit_expr(expr, ctx, emit_env, body_ctx)?, false, true));
+    }
+    match emit_place_opt(
+        expr,
+        ctx,
+        emit_env,
+        body_ctx,
+        prologue,
+        PlaceBorrow::Exclusive,
+    )? {
+        Some(place) => Ok((place, false, true)),
+        None => Ok((emit_expr(expr, ctx, emit_env, body_ctx)?, false, false)),
+    }
 }
 
 fn indirect_callee_fn_kind(
@@ -382,6 +397,19 @@ pub(super) fn emit_indirect_call_expr(
             emit_owned_exprs_coerced(&coerced_args, Some(&param_tys), ctx, emit_env, body_ctx)?;
         let helper = EmitCtx::fn_call_ident(k);
         return Ok(quote!(#helper(__ctx, &#callee, #(#args),*)));
+    }
+    if let MirExpr::Global(name) = &**callee
+        && let Some(fid) = ctx.function_id_by_name(name)
+    {
+        let callee_ident = ctx.function_ident(fid);
+        let param_tys = ctx.function_params(fid);
+        let args = emit_owned_exprs_coerced(args, param_tys, ctx, emit_env, body_ctx)?;
+        let call = quote!(#callee_ident(__ctx, #(#args),*));
+        return Ok(if ctx.function_is_async(fid) {
+            quote!(ts_aot_runtime::__ts_aot_run_or_poll(#call))
+        } else {
+            call
+        });
     }
     let callee = emit_expr(callee, ctx, emit_env, body_ctx)?;
     let args = emit_owned_exprs(args, ctx, emit_env, body_ctx)?;

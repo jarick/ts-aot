@@ -1683,7 +1683,13 @@ impl ExprConverter {
     pub(crate) fn value_static_ty(&self, expr: &HirExpr, types: &mut TypeTable) -> Option<TypeId> {
         match expr {
             HirExpr::Bool(..) => Some(types.intern(&Type::Bool)),
-            HirExpr::Int(..) => Some(types.intern(&Type::I64)),
+            HirExpr::Int(value, _) => Some(types.intern(
+                &if ts_aot_core::integer_literal_needs_f64(*value) {
+                    Type::F64
+                } else {
+                    Type::I64
+                },
+            )),
             HirExpr::Float(..) => Some(types.intern(&Type::F64)),
             HirExpr::String(..) => Some(types.intern(&Type::String)),
             HirExpr::Unit(_) | HirExpr::Null(_) | HirExpr::Undefined(_) => None,
@@ -1740,7 +1746,11 @@ impl ExprConverter {
             .map(|f| f.ret)
     }
 
-    fn indirect_callee_result_ty(&self, inner: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    pub(super) fn indirect_callee_result_ty(
+        &self,
+        inner: &HirExpr,
+        types: &TypeTable,
+    ) -> Option<TypeId> {
         match inner {
             HirExpr::Global { name, ty, .. } => {
                 for depth in (0..=self.namespace_path.len()).rev() {
@@ -1911,7 +1921,13 @@ impl ExprConverter {
         let this = expr;
         match this {
             HirExpr::Bool(..) => Some(types.intern(&Type::Bool)),
-            HirExpr::Int(..) => Some(types.intern(&Type::I64)),
+            HirExpr::Int(value, _) => Some(types.intern(
+                &if ts_aot_core::integer_literal_needs_f64(*value) {
+                    Type::F64
+                } else {
+                    Type::I64
+                },
+            )),
             HirExpr::Float(..) => Some(types.intern(&Type::F64)),
             HirExpr::String(..) => Some(types.intern(&Type::String)),
             HirExpr::Unit(_) | HirExpr::Null(_) | HirExpr::Undefined(_) => None,

@@ -122,24 +122,21 @@ fn e2e_optional_call_lowering_wires_callee_through_optional_chain() {
 }
 
 #[test]
-fn e2e_delete_with_optional_member_lowers_inner_to_optional_chain() {
+fn e2e_delete_with_optional_member_is_refused_like_a_plain_delete() {
     let out = compile_mir("class C { x: i64 = 0; } function f(c: C | null): void { delete c?.x; }");
+    let codes: Vec<&str> = out
+        .diagnostics
+        .errors()
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect();
     assert!(
-        !out.has_errors(),
-        "delete c?.x on a class field must compile through full pipeline; got {:?}",
+        codes.contains(&"E0423"),
+        "`delete c?.x` must be refused exactly like `delete c.x`: the AOT struct always owns every \
+         declared field, so a present receiver cannot be deleted, while a nullish receiver must \
+         answer `true`; the two cases are indistinguishable before the receiver is read, and \
+         returning `true` for both would report a deletion that did not happen; got {codes:?} with \
+         diagnostics {:?}",
         out.diagnostics
-    );
-    let mir = out
-        .mir_text
-        .expect("emit-mir must populate mir_text for delete + optional e2e check");
-    let normalized = normalize_rust(&mir);
-    assert_node_with_op(
-        &normalized,
-        "opt",
-        "local(0)",
-        ".0",
-        "delete c?.x: OptionalChain wraps the Local owner directly, and `.0` field access is \
-         applied to the OptionalChain result",
     );
 }
 

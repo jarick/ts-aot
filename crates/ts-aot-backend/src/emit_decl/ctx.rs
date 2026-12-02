@@ -39,6 +39,7 @@ pub(super) struct EmitCtx {
     direct_struct_globals: HashSet<Atom>,
     function_arity: HashMap<Atom, usize>,
     function_symbols: HashSet<Atom>,
+    function_id_by_name: HashMap<Atom, FunctionId>,
     global_tys: HashMap<Atom, TypeId>,
     struct_lifetimes: HashMap<StructId, bool>,
     fn_value_index: HashMap<TypeId, usize>,
@@ -170,6 +171,7 @@ impl EmitCtx {
         let mut mutable_globals = HashSet::new();
         let mut global_tys = HashMap::new();
         let mut function_arity = HashMap::new();
+        let mut function_id_by_name: HashMap<Atom, FunctionId> = HashMap::new();
         let mut function_params: HashMap<FunctionId, Vec<TypeId>> = HashMap::new();
         let mut module_idents: HashSet<Ident> = HashSet::new();
         let mut function_symbols: HashSet<Atom> = HashSet::new();
@@ -200,6 +202,7 @@ impl EmitCtx {
                     function_arity
                         .entry(f.name.clone())
                         .or_insert(f.params.len());
+                    function_id_by_name.entry(f.name.clone()).or_insert(f.id);
                     if f.effects.is_async && f.kind != FunctionKind::Generator {
                         function_async.insert(f.id);
                     }
@@ -274,6 +277,7 @@ impl EmitCtx {
             global_tys,
             function_arity,
             function_symbols,
+            function_id_by_name,
             struct_lifetimes,
             fn_value_index,
             fn_value_sigs,
@@ -431,6 +435,10 @@ impl EmitCtx {
 
     pub(super) fn is_function_symbol(&self, name: &Atom) -> bool {
         self.function_symbols.contains(name)
+    }
+
+    pub(super) fn function_id_by_name(&self, name: &Atom) -> Option<FunctionId> {
+        self.function_id_by_name.get(name).copied()
     }
 
     pub(super) fn struct_ident(&self, id: StructId) -> Ident {
@@ -1763,6 +1771,7 @@ pub(super) fn mutably_borrowed_arg_index(op: RuntimeOp) -> Option<usize> {
         RuntimeOp::GeneratorNext
         | RuntimeOp::ArrayPush
         | RuntimeOp::ArraySet
+        | RuntimeOp::ArraySetLen
         | RuntimeOp::MapSet => Some(0),
         _ => None,
     }

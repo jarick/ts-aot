@@ -386,7 +386,7 @@ mod tests {
     use super::*;
     use ts_aot_core::{LocalId, Span, TypeId};
 
-    fn int_lit(v: i64) -> HirExpr {
+    fn int_lit(v: i128) -> HirExpr {
         HirExpr::Int(v, Span::new(0, 1))
     }
 

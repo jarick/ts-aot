@@ -306,6 +306,7 @@ mod tests {
             fields: vec![HirField {
                 name: Atom::new_inline("x"),
                 ty: TypeId::from_raw(3),
+                declare: false,
             }],
             methods: vec![empty_func("m")],
             extends: Some(Atom::new_inline("Parent")),
@@ -394,6 +395,7 @@ mod tests {
             fields: vec![HirField {
                 name: Atom::new_inline("title"),
                 ty: TypeId::from_raw(1),
+                declare: false,
             }],
             methods: Vec::new(),
             extends: None,

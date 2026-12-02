@@ -8,10 +8,10 @@ use self::stmt_flow::{
 };
 use super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use crate::error::BackendError;
-use proc_macro2::TokenStream;
+use proc_macro2::{TokenStream, TokenTree};
 use quote::{format_ident, quote};
 use ts_aot_core::Type;
-use ts_aot_ir_mir::MirFunctionDecl;
+use ts_aot_ir_mir::{FunctionKind, MirFunctionDecl};
 
 mod binary;
 mod call;
@@ -112,6 +112,29 @@ pub(crate) fn emit_body(
                     .to_string(),
             )
         })?;
+        if helpers::type_requires_arena(body_ctx.return_type_id(), ctx, emit_env) {
+            return Err(BackendError::NonStaticGeneratorBody {
+                code: "E0515",
+                message: "this generator's item type borrows from the per-call arena context: the \
+                     item type is emitted as an arena-backed Rust type, and \
+                     `__ts_aot_generator_new` requires its producer future to be `'static`, so the \
+                     producer future can never satisfy the bound. Yield a lifetime-free value \
+                     (`number`, `boolean`, `undefined`, `void`, or a union of those), or compute \
+                     the arena-backed value outside the generator and yield an owned value instead",
+            });
+        }
+        if generator_captures_borrowed_context(f, &stmts, ctx, emit_env, body_ctx) {
+            return Err(BackendError::NonStaticGeneratorBody {
+                code: "E0515",
+                message: "this generator body captures a value that borrows from the per-call \
+                     arena context: it calls a function, builds an arena-backed value, or reads a \
+                     parameter whose type carries a lifetime, and `__ts_aot_generator_new` \
+                     requires its producer future to be `'static`; the capture does not outlive \
+                     the call, so no valid Rust exists for this generator. Compute the value \
+                     outside the generator (before `next()` or the `for...of` loop) and yield a \
+                     lifetime-free local instead",
+            });
+        }
         if body_ctx.is_async_generator() {
             Ok(quote!({
                 ts_aot_runtime::__ts_aot_async_generator_new(|#co| async move { #(#stmts)* })
@@ -124,6 +147,79 @@ pub(crate) fn emit_body(
     } else {
         Ok(quote!({ #(#stmts)* }))
     }
+}
+
+fn generator_captures_borrowed_context(
+    f: &MirFunctionDecl,
+    stmts: &[TokenStream],
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> bool {
+    if tokens_reference_arena_context(stmts) {
+        return true;
+    }
+    for param in &f.params {
+        if helpers::type_requires_arena(param.ty, ctx, emit_env)
+            && tokens_reference_ident(stmts, &body_ctx.local_ident(param.id).to_string())
+        {
+            return true;
+        }
+    }
+    if let FunctionKind::GeneratorMethod { owner, .. } = f.kind
+        && ctx.struct_needs_lifetime(owner)
+        && tokens_reference_ident(stmts, "self")
+    {
+        return true;
+    }
+    false
+}
+
+fn tokens_reference_arena_context(stmts: &[TokenStream]) -> bool {
+    stmts.iter().any(token_stream_reference_arena_context)
+}
+
+fn token_stream_reference_arena_context(tokens: &TokenStream) -> bool {
+    tokens.clone().into_iter().any(|tree| match tree {
+        TokenTree::Ident(ident) => ident == "__ctx",
+        TokenTree::Group(group) => token_stream_reference_arena_context(&group.stream()),
+        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+    })
+}
+
+fn tokens_reference_ident(stmts: &[TokenStream], name: &str) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| token_stream_reference_ident(stmt, name))
+}
+
+fn token_stream_reference_ident(tokens: &TokenStream, name: &str) -> bool {
+    let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let mut after_path_separator = false;
+    for (index, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Ident(ident) => {
+                let names_a_field = trees.get(index + 1).is_some_and(
+                    |next| matches!(next, TokenTree::Punct(punct) if punct.as_char() == ':'),
+                );
+                if !after_path_separator && !names_a_field && ident == name {
+                    return true;
+                }
+                after_path_separator = false;
+            }
+            TokenTree::Punct(punct) => {
+                after_path_separator = matches!(punct.as_char(), '.' | ':');
+            }
+            TokenTree::Group(group) => {
+                if token_stream_reference_ident(&group.stream(), name) {
+                    return true;
+                }
+                after_path_separator = false;
+            }
+            TokenTree::Literal(_) => after_path_separator = false,
+        }
+    }
+    false
 }
 
 fn return_signal_enum() -> TokenStream {

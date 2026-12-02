@@ -15,7 +15,7 @@ use common::{convert, count_runtime_ops, find_mir_function, has_errors};
 fn yield_stmt(value: i64, i64_ty: TypeId) -> HirStmt {
     HirStmt::Expr {
         expr: HirExpr::Yield {
-            expr: Some(Box::new(HirExpr::Int(value, Span::default()))),
+            expr: Some(Box::new(HirExpr::Int(i128::from(value), Span::default()))),
             ty: i64_ty,
             span: Span::default(),
         },

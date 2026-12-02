@@ -371,7 +371,7 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
     let tokens = emit_decls(&prog, &types).expect("decls should emit");
     let s = norm(&tokens.to_string());
     let receiver_at = s
-        .find("grid[whichasusize]")
+        .find("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
         .expect("the receiver must select the row before the index runs");
     let index_at = s
         .find("advance(__ctx)")
@@ -380,7 +380,8 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
         .find("__ts_aot_array_get_or_default")
         .expect("the lookup must use the bound receiver and index");
     assert_eq!(
-        s.matches("grid[whichasusize]").count(),
+        s.matches("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
+            .count(),
         1,
         "the receiver must be selected exactly once, before the index can change the selection; \
          got: {s}"
@@ -477,7 +478,7 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
     let rust = tokens.to_string();
     let s = norm(&rust);
     let receiver_at = s
-        .find("grid[whichasusize]")
+        .find("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
         .expect("the receiver must select the row before the index runs");
     let index_at = s
         .find("advance(__ctx)")
@@ -493,7 +494,8 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
          got: {s}"
     );
     assert_eq!(
-        s.matches("grid[whichasusize]").count(),
+        s.matches("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
+            .count(),
         1,
         "the receiver must be selected exactly once, before the index can change the selection; \
          got: {s}"
@@ -678,5 +680,53 @@ fn array_index_of_undefined_needle_searches_optional_elements() {
     assert!(
         norm.contains("&::core::option::Option::None"),
         "the None needle arm must compare against `None` rather than returning -1; got: {s}"
+    );
+}
+
+#[test]
+fn array_push_from_a_wider_integer_uses_the_exported_checked_conversion() {
+    let mut types = TypeTable::new();
+    let i64_ty = types.intern(&Type::I64);
+    let i32_ty = types.intern(&Type::I32);
+    let arr_ty = types.intern(&Type::Array { element: i32_ty });
+    let array_param = LocalId::from_raw(0);
+    let mut f = empty_func("grow");
+    f.ret = i32_ty;
+    f.params = vec![MirParam {
+        id: array_param,
+        name: Atom::from("arr"),
+        ty: arr_ty,
+    }];
+    let value = LocalId::from_raw(1);
+    f.body = MirBody {
+        locals: vec![MirLocalDecl {
+            id: value,
+            name: Atom::from("v"),
+            ty: i64_ty,
+            mutable: false,
+            narrowed: false,
+        }],
+        block: MirBlock {
+            stmts: vec![
+                MirStmt::Runtime {
+                    op: RuntimeOp::ArrayPush,
+                    args: vec![MirExpr::Local(array_param), MirExpr::Local(value)],
+                    dest: None,
+                    ty: arr_ty,
+                    target_ty: None,
+                },
+                MirStmt::Return(Some(MirExpr::Local(value))),
+            ],
+        },
+    };
+    let mut prog = MirProgram::new(ModuleId::from_raw(0));
+    prog.push_decl(MirDecl::Function(f));
+    let s = emit_decls(&prog, &types)
+        .expect("decls should emit")
+        .to_string();
+    assert!(
+        s.contains("__ts_aot_array_integer_element_from :: < i32 , i64 >"),
+        "an i64 item pushed into an i32 array must go through the checked conversion, which the \
+         runtime re-exports; got:\n{s}"
     );
 }

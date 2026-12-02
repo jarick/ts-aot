@@ -256,6 +256,15 @@ fn a_module_closure_whose_try_always_returns_is_not_refused_for_absence() {
         "{LABEL}: the unreachable catch break must not produce a P0025 absence refusal; got {:?}",
         out.diagnostics
     );
+    assert!(
+        out.diagnostics.errors().any(|diagnostic| {
+            diagnostic.code.as_str() == "E0300" && diagnostic.message.contains("arena-backed")
+        }),
+        "{LABEL}: the module-level closure is refused because its global storage is arena-backed, \
+         so this fixture cannot require Rust output or a `got() == 11` run until that global form \
+         is supported; got {:?}",
+        out.diagnostics
+    );
 }
 
 #[test]

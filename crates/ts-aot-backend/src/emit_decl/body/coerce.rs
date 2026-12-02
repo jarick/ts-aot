@@ -1,15 +1,22 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
-use super::super::literals::{emit_float_from_int, emit_whole_number_literal};
+use super::super::literals::{
+    emit_checked_integer_literal, emit_float_from_int, emit_integer_literal_in,
+    integer_literal_fits, integer_literal_value,
+};
 use super::super::types::emit_type_id_with_ctx;
+use super::binary::emit_binary_expr_in;
 use super::equality::{SourceNullish, is_nullish_literal, source_nullish_kind};
 use super::equality_optional::optional_operand_kinds;
-use super::expr::emit_value_expr;
-use super::helpers::{is_dynamic_expr, is_float_type, is_integer_type, is_numeric_type, value_ty};
-use super::place::is_non_copy_place;
+use super::expr::{emit_expr, emit_value_expr};
+use super::helpers::{
+    is_dynamic_expr, is_float_type, is_integer_type, is_numeric_type, is_unsigned_integer_type,
+    value_ty,
+};
+use super::place::{expr_base_ty, is_non_copy_place};
 use crate::error::BackendError;
 use proc_macro2::{Literal, TokenStream};
 use quote::quote;
-use ts_aot_core::{Type, TypeId, TypeTable};
+use ts_aot_core::{Type, TypeId, TypeTable, numeric_array_element_coercion_allowed};
 use ts_aot_ir_mir::{BinaryOp, MirExpr, UnaryOp};
 
 pub(super) fn emit_owned_value(
@@ -104,6 +111,10 @@ fn int32_wide_type_id(types: &TypeTable) -> Option<TypeId> {
 
 fn covers_whole_int32(ty: &Type) -> bool {
     matches!(ty, Type::I32 | Type::I64)
+}
+
+fn is_signed_integer_type(ty: &Type) -> bool {
+    matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64)
 }
 
 fn common_numeric_id(
@@ -226,6 +237,22 @@ pub(super) fn numeric_expr_ty(
         } else {
             common_numeric_target(left_ty, right_ty, emit_env)
         };
+    }
+    if let MirExpr::Unary {
+        op: UnaryOp::Neg,
+        expr: operand,
+        ..
+    } = expr
+    {
+        let operand_unsigned = value_ty(operand, ctx, emit_env, body_ctx)
+            .and_then(|ty| emit_env.types.resolve(ty))
+            .is_some_and(is_unsigned_integer_type);
+        if operand_unsigned
+            && let Some(ty) = expr_base_ty(expr, body_ctx)
+            && emit_env.types.resolve(ty).is_some_and(is_numeric_type)
+        {
+            return Some(ty);
+        }
     }
     if let Some(ty) = value_ty(expr, ctx, emit_env, body_ctx)
         && emit_env.types.resolve(ty).is_some_and(is_numeric_type)
@@ -392,18 +419,6 @@ pub(super) fn optional_coerce(
         return Ok(quote!((#tokens).map(|__value| ((__value) as #dst_tokens))));
     }
     let payload = numeric_coerce(expr, tokens, inner, ctx, emit_env, body_ctx);
-    let float_width_mismatch = matches!(
-        (
-            value_ty(expr, ctx, emit_env, body_ctx).and_then(|ty| emit_env.types.resolve(ty)),
-            emit_env.types.resolve(inner),
-        ),
-        (Some(source), Some(target))
-            if is_float_type(source) && is_float_type(target) && source != target
-    );
-    if float_width_mismatch {
-        let dst_tokens = emit_type_id_with_ctx(inner, emit_env, ctx);
-        return Ok(quote!(::core::option::Option::Some((#payload) as #dst_tokens)));
-    }
     Ok(quote!(::core::option::Option::Some(#payload)))
 }
 
@@ -479,6 +494,609 @@ pub(super) fn numeric_coerce_tokens(
     }
 }
 
+fn array_numeric_coerce(
+    expr: &MirExpr,
+    tokens: &TokenStream,
+    target: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TokenStream> {
+    let Type::Array {
+        element: target_element,
+    } = emit_env.types.resolve(target)?
+    else {
+        return None;
+    };
+    let source_ty = value_ty(expr, ctx, emit_env, body_ctx)?;
+    let Type::Array {
+        element: source_element,
+    } = emit_env.types.resolve(source_ty)?
+    else {
+        return None;
+    };
+    if source_element == target_element {
+        return None;
+    }
+    if !array_element_coercible(*source_element, *target_element, emit_env.types) {
+        return None;
+    }
+    Some(array_element_coerce_tokens(
+        tokens,
+        *source_element,
+        *target_element,
+        ctx,
+        emit_env,
+    ))
+}
+
+fn array_element_coercible(source: TypeId, target: TypeId, types: &TypeTable) -> bool {
+    match (types.resolve(source), types.resolve(target)) {
+        (
+            Some(Type::Array {
+                element: source_inner,
+            }),
+            Some(Type::Array {
+                element: target_inner,
+            }),
+        ) => array_element_coercible(*source_inner, *target_inner, types),
+        (Some(source), Some(target)) => numeric_array_element_coercion_allowed(source, target),
+        _ => false,
+    }
+}
+
+fn array_element_coerce_tokens(
+    tokens: &TokenStream,
+    source_element: TypeId,
+    target_element: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+) -> TokenStream {
+    let nested = (
+        emit_env.types.resolve(source_element),
+        emit_env.types.resolve(target_element),
+    );
+    let cast = if let (
+        Some(Type::Array {
+            element: source_inner,
+        }),
+        Some(Type::Array {
+            element: target_inner,
+        }),
+    ) = nested
+    {
+        let inner = quote!(__ts_aot_item);
+        array_element_coerce_tokens(&inner, *source_inner, *target_inner, ctx, emit_env)
+    } else {
+        let target_tokens = emit_type_id_with_ctx(target_element, emit_env, ctx);
+        let source_is_float = emit_env
+            .types
+            .resolve(source_element)
+            .is_some_and(is_float_type);
+        let target_is_integer = emit_env
+            .types
+            .resolve(target_element)
+            .is_some_and(is_integer_type);
+        if source_is_float && target_is_integer {
+            quote!(
+                ts_aot_runtime::__ts_aot_array_integer_element::<#target_tokens>(
+                    (__ts_aot_item) as f64
+                )
+            )
+        } else {
+            quote!((__ts_aot_item) as #target_tokens)
+        }
+    };
+    quote!(ts_aot_runtime::__ts_aot_array_from_mapped(
+        __ctx,
+        &(#tokens),
+        |__ts_aot_item, _| #cast
+    ))
+}
+
+pub(super) fn array_element_coerce(
+    expr: &MirExpr,
+    tokens: TokenStream,
+    element_ty: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> TokenStream {
+    if let Some(tokens) =
+        unsigned_negation_in_wide_integer(expr, element_ty, ctx, emit_env, body_ctx)
+    {
+        return tokens;
+    }
+    let Some(target) = emit_env.types.resolve(element_ty) else {
+        return tokens;
+    };
+    if is_integer_type(target) {
+        if let Some(value) = integer_literal_value(expr) {
+            if integer_literal_fits(value, target) {
+                return emit_integer_literal_in(value, target);
+            }
+            return emit_checked_integer_literal(value, element_ty, ctx, emit_env);
+        }
+        let source = numeric_expr_ty(expr, ctx, emit_env, body_ctx);
+        let source_resolved = source.and_then(|ty| emit_env.types.resolve(ty));
+        if source_resolved.is_some_and(is_float_type) {
+            let target_tokens = emit_type_id_with_ctx(element_ty, emit_env, ctx);
+            return quote!(
+                ts_aot_runtime::__ts_aot_array_integer_element::<#target_tokens>((#tokens) as f64)
+            );
+        }
+        if let (Some(source), Some(source_resolved)) = (source, source_resolved)
+            && is_integer_type(source_resolved)
+            && source_resolved != target
+            && !numeric_array_element_coercion_allowed(source_resolved, target)
+        {
+            let target_tokens = emit_type_id_with_ctx(element_ty, emit_env, ctx);
+            let source_tokens = emit_type_id_with_ctx(source, emit_env, ctx);
+            return quote!(
+                ts_aot_runtime::__ts_aot_array_integer_element_from::<#target_tokens, #source_tokens>(
+                    #tokens
+                )
+            );
+        }
+    }
+    numeric_coerce_exact(expr, tokens, element_ty, ctx, emit_env, body_ctx)
+}
+
+fn integer_literal_operand_ty(
+    expr: &MirExpr,
+    own: Option<TypeId>,
+    other: Option<TypeId>,
+    emit_env: &EmitEnv,
+) -> Option<TypeId> {
+    let Some(other_ty) = other.and_then(|ty| emit_env.types.resolve(ty)) else {
+        return own;
+    };
+    if !is_integer_type(other_ty) {
+        return own;
+    }
+    let Some(value) = integer_literal_value(expr) else {
+        return own;
+    };
+    if !integer_literal_fits(value, other_ty) {
+        return own;
+    }
+    other.or(own)
+}
+
+fn integer_arithmetic_natural_ty(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TypeId> {
+    let MirExpr::Binary {
+        op, left, right, ..
+    } = expr
+    else {
+        return None;
+    };
+    if !matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+        return None;
+    }
+    let left_base = arithmetic_natural_operand_ty(left, ctx, emit_env, body_ctx);
+    let right_base = arithmetic_natural_operand_ty(right, ctx, emit_env, body_ctx);
+    let left_ty = integer_literal_operand_ty(
+        left,
+        bitwise_operand_ty(left, right_base, emit_env).or(left_base),
+        right_base,
+        emit_env,
+    );
+    let right_ty = integer_literal_operand_ty(
+        right,
+        bitwise_operand_ty(right, left_base, emit_env).or(right_base),
+        left_ty,
+        emit_env,
+    );
+    let natural = common_numeric_target(left_ty, right_ty, emit_env)?;
+    emit_env
+        .types
+        .resolve(natural)
+        .is_some_and(is_integer_type)
+        .then_some(natural)
+}
+
+fn arithmetic_natural_operand_ty(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TypeId> {
+    integer_arithmetic_natural_ty(expr, ctx, emit_env, body_ctx)
+        .or_else(|| numeric_expr_ty(expr, ctx, emit_env, body_ctx))
+}
+
+fn arithmetic_can_be_negative(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> bool {
+    match expr {
+        MirExpr::Int { value, .. } => *value < 0,
+        MirExpr::Unary {
+            op: UnaryOp::Neg, ..
+        }
+        | MirExpr::Binary {
+            op: BinaryOp::Sub, ..
+        } => true,
+        MirExpr::Binary {
+            op: BinaryOp::Add | BinaryOp::Mul,
+            left,
+            right,
+            ..
+        } => {
+            arithmetic_can_be_negative(left, ctx, emit_env, body_ctx)
+                || arithmetic_can_be_negative(right, ctx, emit_env, body_ctx)
+        }
+        _ => !numeric_expr_ty(expr, ctx, emit_env, body_ctx)
+            .and_then(|ty| emit_env.types.resolve(ty))
+            .is_some_and(|ty| is_integer_type(ty) && !is_signed_integer_type(ty)),
+    }
+}
+
+fn arithmetic_magnitude_bits(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<u32> {
+    match expr {
+        MirExpr::Int { value, .. } => Some(128 - value.unsigned_abs().leading_zeros()),
+        MirExpr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => arithmetic_magnitude_bits(expr, ctx, emit_env, body_ctx),
+        MirExpr::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub,
+            left,
+            right,
+            ..
+        } => {
+            let left = arithmetic_magnitude_bits(left, ctx, emit_env, body_ctx)?;
+            let right = arithmetic_magnitude_bits(right, ctx, emit_env, body_ctx)?;
+            Some(left.max(right).saturating_add(1))
+        }
+        MirExpr::Binary {
+            op: BinaryOp::Mul,
+            left,
+            right,
+            ..
+        } => {
+            let left = arithmetic_magnitude_bits(left, ctx, emit_env, body_ctx)?;
+            let right = arithmetic_magnitude_bits(right, ctx, emit_env, body_ctx)?;
+            Some(left.saturating_add(right))
+        }
+        _ => {
+            let ty = numeric_expr_ty(expr, ctx, emit_env, body_ctx)
+                .and_then(|ty| emit_env.types.resolve(ty))?;
+            integer_width(ty).map(|(_, bits)| u32::from(bits))
+        }
+    }
+}
+
+fn wide_checked_binary(
+    op: BinaryOp,
+    left: &TokenStream,
+    right: &TokenStream,
+    checked: bool,
+) -> TokenStream {
+    if !checked {
+        let op = match op {
+            BinaryOp::Add => quote!(+),
+            BinaryOp::Sub => quote!(-),
+            _ => quote!(*),
+        };
+        return quote!((#left) #op (#right));
+    }
+    let checked = match op {
+        BinaryOp::Add => quote!(checked_add),
+        BinaryOp::Sub => quote!(checked_sub),
+        _ => quote!(checked_mul),
+    };
+    quote!(match (#left).#checked(#right) {
+        ::core::option::Option::Some(__ts_aot_wide_value) => __ts_aot_wide_value,
+        ::core::option::Option::None => ts_aot_runtime::__ts_aot_throw(
+            ::std::string::String::from(
+                "RangeError: this integer arithmetic result is outside the range the AOT \
+                 wide-integer domain can compute exactly"
+            )
+        ),
+    })
+}
+
+fn wide_integer_operand(
+    expr: &MirExpr,
+    wide: &TokenStream,
+    checked: bool,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TokenStream> {
+    if let MirExpr::Unary {
+        op: UnaryOp::Neg,
+        expr: inner,
+        ..
+    } = expr
+        && numeric_expr_ty(inner, ctx, emit_env, body_ctx)
+            .and_then(|ty| emit_env.types.resolve(ty))
+            .is_some_and(is_integer_type)
+    {
+        let value = wide_integer_operand(inner, wide, checked, ctx, emit_env, body_ctx)?;
+        return Some(quote!(-(#value)));
+    }
+    if integer_arithmetic_natural_ty(expr, ctx, emit_env, body_ctx).is_some() {
+        let MirExpr::Binary {
+            op, left, right, ..
+        } = expr
+        else {
+            return None;
+        };
+        let left = wide_integer_operand(left, wide, checked, ctx, emit_env, body_ctx)?;
+        let right = wide_integer_operand(right, wide, checked, ctx, emit_env, body_ctx)?;
+        return Some(wide_checked_binary(*op, &left, &right, checked));
+    }
+    let tokens = emit_expr(expr, ctx, emit_env, body_ctx).ok()?;
+    Some(quote!((#tokens) as #wide))
+}
+
+fn const_integer_expr(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<(i128, bool)> {
+    let fits_natural = |value: i128, expr: &MirExpr| {
+        numeric_expr_ty(expr, ctx, emit_env, body_ctx)
+            .and_then(|ty| emit_env.types.resolve(ty))
+            .is_none_or(|ty| integer_literal_fits(value, ty))
+    };
+    match expr {
+        MirExpr::Int { value, ty } => {
+            let fits = emit_env
+                .types
+                .resolve(*ty)
+                .is_none_or(|ty| integer_literal_fits(*value, ty));
+            Some((*value, fits))
+        }
+        MirExpr::Unary {
+            op: UnaryOp::Neg,
+            expr: inner,
+            ..
+        } => {
+            let (value, fits) = const_integer_expr(inner, ctx, emit_env, body_ctx)?;
+            let value = value.checked_neg()?;
+            Some((value, fits && fits_natural(value, expr)))
+        }
+        MirExpr::Binary {
+            op, left, right, ..
+        } => {
+            if !matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+                return None;
+            }
+            let (left, left_fits) = const_integer_expr(left, ctx, emit_env, body_ctx)?;
+            let (right, right_fits) = const_integer_expr(right, ctx, emit_env, body_ctx)?;
+            let value = match op {
+                BinaryOp::Add => left.checked_add(right)?,
+                BinaryOp::Sub => left.checked_sub(right)?,
+                _ => left.checked_mul(right)?,
+            };
+            Some((value, left_fits && right_fits && fits_natural(value, expr)))
+        }
+        _ => None,
+    }
+}
+
+fn integer_arithmetic_in_wide_integer(
+    expr: &MirExpr,
+    dst: &Type,
+    target: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TokenStream> {
+    let (dst_signed, _) = integer_width(dst)?;
+    let MirExpr::Binary {
+        op, left, right, ..
+    } = expr
+    else {
+        return None;
+    };
+    if !matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+        return None;
+    }
+    let natural = integer_arithmetic_natural_ty(expr, ctx, emit_env, body_ctx)?;
+    let (natural_signed, _) = integer_width(emit_env.types.resolve(natural)?)?;
+    if const_integer_expr(expr, ctx, emit_env, body_ctx)
+        .is_some_and(|(value, fits)| fits && integer_literal_fits(value, dst))
+    {
+        return None;
+    }
+    let can_be_negative = arithmetic_can_be_negative(expr, ctx, emit_env, body_ctx);
+    let operands_non_negative = !arithmetic_can_be_negative(left, ctx, emit_env, body_ctx)
+        && !arithmetic_can_be_negative(right, ctx, emit_env, body_ctx);
+    let wide_unsigned =
+        if matches!(op, BinaryOp::Sub) && !natural_signed && !dst_signed && operands_non_negative {
+            true
+        } else {
+            !natural_signed && !can_be_negative && (!dst_signed || matches!(op, BinaryOp::Mul))
+        };
+    let wide = if wide_unsigned {
+        quote!(u128)
+    } else {
+        quote!(i128)
+    };
+    let capacity_bits = if wide_unsigned { 128 } else { 127 };
+    let checked = arithmetic_magnitude_bits(expr, ctx, emit_env, body_ctx)
+        .is_none_or(|bits| bits > capacity_bits);
+    let left = wide_integer_operand(left, &wide, checked, ctx, emit_env, body_ctx)?;
+    let right = wide_integer_operand(right, &wide, checked, ctx, emit_env, body_ctx)?;
+    let dst_tokens = emit_type_id_with_ctx(target, emit_env, ctx);
+    if wide_unsigned && matches!(op, BinaryOp::Sub) {
+        return Some(quote!(
+            ts_aot_runtime::__ts_aot_unsigned_difference::<#dst_tokens, #wide>((#left), (#right))
+        ));
+    }
+    let combined = wide_checked_binary(*op, &left, &right, checked);
+    Some(quote!(
+        ts_aot_runtime::__ts_aot_array_integer_element_from::<#dst_tokens, #wide>(#combined)
+    ))
+}
+
+fn integer_negation_in_float(
+    expr: &MirExpr,
+    dst: &Type,
+    target: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TokenStream> {
+    let MirExpr::Unary {
+        op: UnaryOp::Neg,
+        expr: operand,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let operand_ty = numeric_expr_ty(operand, ctx, emit_env, body_ctx)?;
+    if !emit_env
+        .types
+        .resolve(operand_ty)
+        .is_some_and(is_signed_integer_type)
+    {
+        return None;
+    }
+    let float_target = existing_f64_id(emit_env.types)?;
+    let operand_tokens = emit_expr(operand, ctx, emit_env, body_ctx).ok()?;
+    let operand_tokens = numeric_coerce_exact(
+        operand,
+        operand_tokens,
+        float_target,
+        ctx,
+        emit_env,
+        body_ctx,
+    );
+    let negated = quote!(-(#operand_tokens));
+    if matches!(dst, Type::F64) {
+        Some(negated)
+    } else {
+        let dst_tokens = emit_type_id_with_ctx(target, emit_env, ctx);
+        Some(quote!((#negated) as #dst_tokens))
+    }
+}
+
+pub(super) fn integer_arithmetic_in_float(
+    expr: &MirExpr,
+    target: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TokenStream> {
+    let dst = emit_env.types.resolve(target)?;
+    if is_integer_type(dst) {
+        return integer_arithmetic_in_wide_integer(expr, dst, target, ctx, emit_env, body_ctx);
+    }
+    if !is_float_type(dst) {
+        return None;
+    }
+    if let Some(tokens) = integer_negation_in_float(expr, dst, target, ctx, emit_env, body_ctx) {
+        return Some(tokens);
+    }
+    let MirExpr::Binary {
+        op, left, right, ..
+    } = expr
+    else {
+        return None;
+    };
+    if !matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+    ) {
+        return None;
+    }
+    let left_base = numeric_expr_ty(left, ctx, emit_env, body_ctx);
+    let right_base = numeric_expr_ty(right, ctx, emit_env, body_ctx);
+    let left_ty = bitwise_operand_ty(left, right_base, emit_env).or(left_base);
+    let right_ty = bitwise_operand_ty(right, left_base, emit_env).or(right_base);
+    let natural = common_numeric_target(left_ty, right_ty, emit_env)
+        .and_then(|ty| emit_env.types.resolve(ty));
+    if !natural.is_some_and(is_integer_type) {
+        return None;
+    }
+    let float_target = existing_f64_id(emit_env.types)?;
+    let tokens = emit_binary_expr_in(
+        *op,
+        left,
+        right,
+        Some(float_target),
+        ctx,
+        emit_env,
+        body_ctx,
+    )
+    .ok()?;
+    let tokens = quote!((#tokens));
+    if matches!(dst, Type::F64) {
+        Some(tokens)
+    } else {
+        Some(quote!((#tokens) as f32))
+    }
+}
+
+pub(super) fn unsigned_negation_in_wide_integer(
+    expr: &MirExpr,
+    target: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TokenStream> {
+    let MirExpr::Unary {
+        op: UnaryOp::Neg,
+        expr: inner,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    unsigned_operand_negation_in_wide_integer(inner, target, ctx, emit_env, body_ctx)
+}
+
+pub(super) fn unsigned_operand_negation_in_wide_integer(
+    inner: &MirExpr,
+    target: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TokenStream> {
+    let dst = emit_env.types.resolve(target)?;
+    if !is_numeric_type(dst) {
+        return None;
+    }
+    let inner_ty = numeric_expr_ty(inner, ctx, emit_env, body_ctx)?;
+    let (inner_signed, _) = integer_width(emit_env.types.resolve(inner_ty)?)?;
+    if inner_signed {
+        return None;
+    }
+    let wide = quote!(i128);
+    let checked =
+        arithmetic_magnitude_bits(inner, ctx, emit_env, body_ctx).is_none_or(|bits| bits > 127);
+    let value = wide_integer_operand(inner, &wide, checked, ctx, emit_env, body_ctx)?;
+    let negated = quote!(-(#value));
+    let dst_tokens = emit_type_id_with_ctx(target, emit_env, ctx);
+    if is_integer_type(dst) {
+        Some(quote!(
+            ts_aot_runtime::__ts_aot_array_integer_element_from::<#dst_tokens, i128>(#negated)
+        ))
+    } else {
+        Some(quote!((#negated) as #dst_tokens))
+    }
+}
+
 fn numeric_coerce_impl(
     expr: &MirExpr,
     tokens: TokenStream,
@@ -488,11 +1106,26 @@ fn numeric_coerce_impl(
     body_ctx: &BodyCtx,
     cast_int_widths: bool,
 ) -> TokenStream {
+    if let Some(tokens) = array_numeric_coerce(expr, &tokens, target, ctx, emit_env, body_ctx) {
+        return tokens;
+    }
+    if let Some(tokens) = integer_arithmetic_in_float(expr, target, ctx, emit_env, body_ctx) {
+        return tokens;
+    }
+    if let Some(tokens) = unsigned_negation_in_wide_integer(expr, target, ctx, emit_env, body_ctx) {
+        return tokens;
+    }
     let dst = emit_env.types.resolve(target);
     match expr {
         MirExpr::Int { value, .. } => match dst {
             Some(t) if is_float_type(t) => emit_float_from_int(*value),
-            Some(t) if is_integer_type(t) => emit_whole_number_literal(*value),
+            Some(t) if is_integer_type(t) => {
+                if integer_literal_fits(*value, t) {
+                    emit_integer_literal_in(*value, t)
+                } else {
+                    emit_checked_integer_literal(*value, target, ctx, emit_env)
+                }
+            }
             _ => tokens,
         },
         MirExpr::Unary {
@@ -503,6 +1136,15 @@ fn numeric_coerce_impl(
             (MirExpr::Int { value, .. }, Some(t)) if is_float_type(t) => {
                 let inner = emit_float_from_int(*value);
                 quote!(-(#inner))
+            }
+            (MirExpr::Int { value, .. }, Some(t)) if is_integer_type(t) => {
+                match value.checked_neg() {
+                    Some(negated) if integer_literal_fits(negated, t) => {
+                        emit_integer_literal_in(negated, t)
+                    }
+                    Some(negated) => emit_checked_integer_literal(negated, target, ctx, emit_env),
+                    None => tokens,
+                }
             }
             (MirExpr::Float { .. }, Some(t)) if is_integer_type(t) => {
                 let dst_tokens = emit_type_id_with_ctx(target, emit_env, ctx);
@@ -582,12 +1224,27 @@ fn numeric_coerce_from_source_ty(
     let both_numeric = (is_float_type(src) || is_integer_type(src))
         && (is_float_type(dst) || is_integer_type(dst));
     let width_mismatch = cast_int_widths && src != dst;
-    if both_numeric && (is_float_type(src) != is_float_type(dst) || width_mismatch) {
+    let float_width_mismatch = is_float_type(src) && is_float_type(dst) && src != dst;
+    if both_numeric
+        && (is_float_type(src) != is_float_type(dst) || width_mismatch || float_width_mismatch)
+    {
         let dst_tokens = emit_type_id_with_ctx(target, emit_env, ctx);
         quote!(((#tokens) as #dst_tokens))
     } else {
         tokens
     }
+}
+
+pub(super) fn generator_item_coerce(
+    expr: &MirExpr,
+    tokens: TokenStream,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<TokenStream, BackendError> {
+    let target = body_ctx.return_type_id();
+    let tokens = numeric_coerce(expr, tokens, target, ctx, emit_env, body_ctx);
+    optional_coerce(expr, tokens, target, ctx, emit_env, body_ctx, false)
 }
 
 pub(crate) fn emit_float(value: f64) -> TokenStream {

@@ -416,7 +416,10 @@ fn cross_yield_local_keeps_immutable_binding() {
     );
     assert!(r.contains("yield_ (x)"), "first yield, got:\n{r}");
     assert!(
-        r.contains("yield_ ((x + 1))"),
+        r.contains(
+            "yield_ (ts_aot_runtime::__ts_aot_array_integer_element_from::<i64, i128>(((x) as \
+             i128) + ((1) as i128)))"
+        ),
         "second yield x+1, got:\n{r}"
     );
 }

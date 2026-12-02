@@ -127,13 +127,13 @@ const ACCESSOR_ASSIGNMENT: &str = "class C { private _v: number = 0; set v(x: nu
      get v(): number { return this._v; } } \
      export function got(): number { const c = new C(); c.v = null as number; return c.v; }";
 
-const NULLABLE_ARGUMENT: &str = "function h(v: number | null): number { return v ?? 0; } \
+const NULLABLE_ARGUMENT: &str = "function h(v: number | null): number { return v === null ? 1 : 2; } \
      export function got(): number { return h(null as number); }";
 
-const NULLABLE_TARGET_ARGUMENT: &str = "function h(v: number | null): number { return v ?? 0; } \
+const NULLABLE_TARGET_ARGUMENT: &str = "function h(v: number | null): number { return v === null ? 1 : 2; } \
      export function got(): number { return h(null as number | null); }";
 
-const UNDEFINED_TARGET_ARGUMENT: &str = "function h(v: number | undefined): number { return v ?? 0; } \
+const UNDEFINED_TARGET_ARGUMENT: &str = "function h(v: number | undefined): number { return v === undefined ? 1 : 2; } \
      export function got(): number { return h(undefined as number | undefined); }";
 
 const NARROWED_NON_NULL_ASSIGNMENT: &str = "function g(z: number | null): number { \
@@ -141,6 +141,19 @@ const NARROWED_NON_NULL_ASSIGNMENT: &str = "function g(z: number | null): number
      export function got(): number { return g(5); }";
 
 const NARROWED_ASSERTION_ASSIGNMENT: &str = "function g(z: number | null): number { \
+     let x: number | null = 7; if (z !== null) { x = z as number; } return x ?? 9; } \
+     export function got(): number { return g(3) * 100 + g(null); }";
+
+const NULLISH_ARGUMENT: &str = "function h(v: number | null): number { return v ?? 0; } \
+     export function got(): number { return h(null as number); }";
+
+const NULLISH_TARGET_ARGUMENT: &str = "function h(v: number | null): number { return v ?? 0; } \
+     export function got(): number { return h(null as number | null); }";
+
+const NULLISH_UNDEFINED_TARGET_ARGUMENT: &str = "function h(v: number | undefined): number { return v ?? 0; } \
+     export function got(): number { return h(undefined as number | undefined); }";
+
+const NULLISH_NARROWED_ASSERTION_ASSIGNMENT: &str = "function g(z: number | null): number { \
      let x: number | null = 0; x = z as number; return x ?? 5; } \
      export function got(): number { return g(5); }";
 
@@ -167,16 +180,16 @@ fn a_null_assertion_written_through_a_setter_is_refused() {
 #[test]
 fn a_null_assertion_written_to_a_nullable_target_stays_accepted() {
     for (label, source, expected) in [
-        ("rv11n_nullable_argument", NULLABLE_ARGUMENT, 0.0),
+        ("rv11n_nullable_argument", NULLABLE_ARGUMENT, 1.0),
         (
             "rv11n_nullable_target_argument",
             NULLABLE_TARGET_ARGUMENT,
-            0.0,
+            1.0,
         ),
         (
             "rv11n_undefined_target_argument",
             UNDEFINED_TARGET_ARGUMENT,
-            0.0,
+            1.0,
         ),
     ] {
         assert_accepted_matches_node(label, source, expected);
@@ -193,6 +206,30 @@ fn an_assertion_on_a_narrowed_local_stays_accepted() {
     assert_accepted_matches_node(
         "rv11n_narrowed_assertion_assignment",
         NARROWED_ASSERTION_ASSIGNMENT,
+        307.0,
+    );
+}
+
+#[test]
+fn a_nullish_coalescing_read_of_a_nullable_target_stays_accepted() {
+    for (label, source, expected) in [
+        ("rv11n_nullish_argument", NULLISH_ARGUMENT, 0.0),
+        (
+            "rv11n_nullish_target_argument",
+            NULLISH_TARGET_ARGUMENT,
+            0.0,
+        ),
+        (
+            "rv11n_nullish_undefined_target_argument",
+            NULLISH_UNDEFINED_TARGET_ARGUMENT,
+            0.0,
+        ),
+    ] {
+        assert_accepted_matches_node(label, source, expected);
+    }
+    assert_accepted_matches_node(
+        "rv11n_nullish_narrowed_assertion_assignment",
+        NULLISH_NARROWED_ASSERTION_ASSIGNMENT,
         5.0,
     );
 }

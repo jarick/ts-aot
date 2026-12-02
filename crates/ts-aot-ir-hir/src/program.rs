@@ -160,6 +160,7 @@ mod tests {
             fields: vec![HirField {
                 name: Atom::new_inline("4"),
                 ty: TypeId::from_raw(5),
+                declare: false,
             }],
             methods: vec![],
             extends: None,

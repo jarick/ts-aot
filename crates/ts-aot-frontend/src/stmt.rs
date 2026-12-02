@@ -16,8 +16,8 @@ use ts_aot_core::{
     Atom, LocalId, NARROWED_LOCAL_PREFIX, NullishKinds, Span, Type, TypeId, TypeTable,
 };
 use ts_aot_ir_hir::{
-    HirBinaryOp, HirCallee, HirCatchBinding, HirCatchClause, HirExpr, HirStmt, HirSwitchCase,
-    HirUnaryOp, Visitor, walk_expr, walk_stmt,
+    HirBinaryOp, HirCallee, HirCatchBinding, HirCatchClause, HirDecl, HirExpr, HirStmt,
+    HirSwitchCase, HirUnaryOp, Visitor, walk_expr, walk_stmt,
 };
 
 use crate::body::LoopEffects;
@@ -210,7 +210,7 @@ impl SkeletonEnv<'_> {
             args: vec![
                 temp_ref.clone(),
                 HirExpr::Int(
-                    i64::try_from(idx).expect("array index fits in i64 (usize overflow)"),
+                    i128::try_from(idx).expect("array index fits in i128 (usize overflow)"),
                     span,
                 ),
             ],
@@ -2280,9 +2280,16 @@ impl SkeletonBuilder {
                 out.push(HirStmt::Throw { expr });
             }
             Statement::BreakStatement(b) => {
-                if b.label.is_some() {
-                    senv.report_unwalked(
-                        "labeled `break` is not supported by the body walker",
+                if let Some(label) = b.label.as_ref() {
+                    senv.report_unsupported(
+                        "E0500",
+                        format!(
+                            "a labeled `break {}` cannot be lowered: loop labels are dropped when \
+                             the body walker builds MIR, so the jump would target the innermost \
+                             loop or switch; remove the label or restructure the loop",
+                            label.name
+                        )
+                        .as_str(),
                         b.span,
                     );
                 }
@@ -2292,9 +2299,16 @@ impl SkeletonBuilder {
                 });
             }
             Statement::ContinueStatement(c) => {
-                if c.label.is_some() {
-                    senv.report_unwalked(
-                        "labeled `continue` is not supported by the body walker",
+                if let Some(label) = c.label.as_ref() {
+                    senv.report_unsupported(
+                        "E0500",
+                        format!(
+                            "a labeled `continue {}` cannot be lowered: loop labels are dropped \
+                             when the body walker builds MIR, so the jump would target the \
+                             innermost loop; remove the label or restructure the loop",
+                            label.name
+                        )
+                        .as_str(),
                         c.span,
                     );
                 }
@@ -2480,11 +2494,7 @@ impl SkeletonBuilder {
             self.invalidate_captured_narrowings(scope);
         }
         scope.push();
-        let element_ty = match senv.types.resolve(iter.ty()) {
-            Some(Type::Array { element }) => Some(*element),
-            Some(Type::String) => Some(senv.types.intern(&Type::String)),
-            _ => None,
-        };
+        let element_ty = for_of_element_ty(senv, &iter);
         let binding = self.for_binding(senv, &f.left, scope, element_ty);
         let body = self.walk_child(senv, &f.body, scope);
         scope.pop();
@@ -3255,7 +3265,7 @@ impl SkeletonBuilder {
                 && !generic_class
             {
                 let tag = self.class_value_tag(class_ty);
-                init = Some(HirExpr::Int(tag, span));
+                init = Some(HirExpr::Int(i128::from(tag), span));
                 ty = senv.types.intern(&ts_aot_core::Type::I64);
             }
             let id = if is_var && self.rust_scope_depth == 0 {
@@ -3502,6 +3512,51 @@ impl SkeletonBuilder {
         );
         let ty = senv.error_ty();
         scope.declare("_", ty)
+    }
+}
+
+fn for_of_element_ty(senv: &mut SkeletonEnv<'_>, iter: &HirExpr) -> Option<TypeId> {
+    match senv.types.resolve(iter.ty()).cloned() {
+        Some(Type::Array { element }) => Some(element),
+        Some(Type::Generator { inner, .. }) => Some(inner),
+        Some(Type::String) => Some(senv.types.intern(&Type::String)),
+        _ => generator_call_element_ty(senv, iter),
+    }
+}
+
+fn generator_call_element_ty(senv: &SkeletonEnv<'_>, iter: &HirExpr) -> Option<TypeId> {
+    let HirExpr::Call { callee, .. } = iter else {
+        return None;
+    };
+    let HirCallee::Indirect(inner) = callee else {
+        return None;
+    };
+    match inner.as_ref() {
+        HirExpr::Global { name, .. } => senv
+            .program
+            .find_function_by_name(name)
+            .filter(|function| function.is_generator)
+            .map(|function| function.ret),
+        HirExpr::Field {
+            owner, field_name, ..
+        } => {
+            let owner_ty = match senv.types.resolve(owner.ty()) {
+                Some(Type::Optional { inner, .. }) => *inner,
+                _ => owner.ty(),
+            };
+            senv.program
+                .declarations
+                .iter()
+                .find_map(|decl| match decl {
+                    HirDecl::Class(class) if class.ty == owner_ty => class
+                        .methods
+                        .iter()
+                        .find(|method| method.name == *field_name && method.is_generator)
+                        .map(|method| method.ret),
+                    _ => None,
+                })
+        }
+        _ => None,
     }
 }
 
@@ -3946,7 +4001,7 @@ enum SwitchStart {
 
 fn constant_switch_start(
     disc: &HirExpr,
-    known: Option<i64>,
+    known: Option<i128>,
     cases: &[HirSwitchCase],
 ) -> SwitchStart {
     let matches_test = |case: &HirSwitchCase| match (disc, case.test.as_ref()) {
@@ -3995,7 +4050,7 @@ fn hir_case_ends_early(stmts: &[HirStmt]) -> bool {
 fn check_switch_case_tdz(
     senv: &mut SkeletonEnv<'_>,
     disc: &HirExpr,
-    known: Option<i64>,
+    known: Option<i128>,
     cases: &[HirSwitchCase],
     events: &[Vec<SwitchCaseEvent>],
     span: oxc_span::Span,

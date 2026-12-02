@@ -7,7 +7,6 @@ use ts_aot_ir_mir::{FunctionKind, MirBlock, MirBody, MirExpr, MirLocalDecl, MirS
 fn async_generator_nested_finally_throw_uses_raw_path_for_outer_catch() {
     let mut types = ts_aot_core::TypeTable::new();
     let i64_ty = types.intern(&Type::I64);
-    let str_ty = types.intern(&Type::String);
     let gen_ty = types.intern(&Type::Generator {
         inner: i64_ty,
         is_async: true,
@@ -23,11 +22,11 @@ fn async_generator_nested_finally_throw_uses_raw_path_for_outer_catch() {
         catch: None,
         finally: Some(MirBlock {
             stmts: vec![MirStmt::Throw {
-                error: MirExpr::String {
-                    id: Atom::from("boom"),
-                    ty: str_ty,
+                error: MirExpr::Int {
+                    value: 1,
+                    ty: i64_ty,
                 },
-                error_ty: str_ty,
+                error_ty: i64_ty,
             }],
         }),
     };
@@ -35,7 +34,7 @@ fn async_generator_nested_finally_throw_uses_raw_path_for_outer_catch() {
         locals: vec![MirLocalDecl {
             id: catch_local,
             name: Atom::from("e"),
-            ty: str_ty,
+            ty: i64_ty,
             mutable: false,
             narrowed: false,
         }],
@@ -53,7 +52,7 @@ fn async_generator_nested_finally_throw_uses_raw_path_for_outer_catch() {
         .to_string();
     let normalized: String = s.split_whitespace().collect();
     assert!(
-        normalized.contains("__ts_aot_catch_string"),
+        normalized.contains("__ts_aot_catch_typed"),
         "the enclosing catch must be emitted so it can run for the nested-finally throw, got:\n{s}"
     );
     assert!(
@@ -64,6 +63,50 @@ fn async_generator_nested_finally_throw_uses_raw_path_for_outer_catch() {
         !normalized.contains("__ts_aot_async_generator_throw("),
         "a nested-finally throw must not be wrapped as an async-generator throw (the enclosing catch would miss it), got:\n{s}"
     );
+}
+
+#[test]
+fn async_generator_with_a_string_catch_binding_is_refused() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let i64_ty = types.intern(&Type::I64);
+    let str_ty = types.intern(&Type::String);
+    let gen_ty = types.intern(&Type::Generator {
+        inner: i64_ty,
+        is_async: true,
+    });
+    let catch_local = LocalId::from_raw(0);
+    let mut f = empty_func("g");
+    f.ret = gen_ty;
+    f.kind = FunctionKind::Generator;
+    f.effects.is_async = true;
+    f.body = MirBody {
+        locals: vec![MirLocalDecl {
+            id: catch_local,
+            name: Atom::from("e"),
+            ty: str_ty,
+            mutable: false,
+            narrowed: false,
+        }],
+        block: MirBlock {
+            stmts: vec![MirStmt::Try {
+                body: MirBlock {
+                    stmts: vec![MirStmt::Throw {
+                        error: MirExpr::String {
+                            id: Atom::from("boom"),
+                            ty: str_ty,
+                        },
+                        error_ty: str_ty,
+                    }],
+                },
+                catch_param: Some(catch_local),
+                catch: Some(MirBlock::new()),
+                finally: None,
+            }],
+        },
+    };
+    let err = emit_function(&f, &types)
+        .expect_err("a generator body whose catch binding borrows the arena cannot be `'static`");
+    assert_eq!(err.code(), "E0515");
 }
 
 #[test]

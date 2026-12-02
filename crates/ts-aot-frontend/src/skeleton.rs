@@ -421,7 +421,7 @@ pub(crate) struct SkeletonBuilder {
     pub(crate) class_value_poison_writes: Vec<ClassValuePoisonWrite>,
     pub(crate) class_value_exits: Vec<ClassValueExit>,
     pub(crate) class_value_loop_frames: Vec<ClassValueLoopFrame>,
-    pub(super) constant_int_locals: HashMap<LocalId, i64>,
+    pub(super) constant_int_locals: HashMap<LocalId, i128>,
     pub(crate) switch_case_frames: Vec<SwitchCaseFrame>,
     pub(crate) class_value_branch_frames: Vec<ClassValueBranchFrame>,
     pub(crate) class_value_branch_records: Vec<ClassValueBranchRecord>,
@@ -438,6 +438,7 @@ pub(crate) struct SkeletonBuilder {
     pub(crate) current_super_class: Option<Atom>,
     pub(crate) module: bool,
     pub(crate) static_field_globals: HashMap<TypeId, HashMap<Atom, (Atom, TypeId)>>,
+    pub(crate) declared_static_fields: HashMap<TypeId, HashMap<Atom, TypeId>>,
     pub(crate) module_static_class_types: HashSet<TypeId>,
     pub(crate) static_method_globals: HashMap<TypeId, HashMap<Atom, (Atom, TypeId, TypeId)>>,
     pub(crate) static_method_captures: HashMap<Atom, Vec<StaticMethodCapture>>,
@@ -463,6 +464,7 @@ pub(crate) struct SkeletonBuilder {
     pub(super) own_statement_expr: bool,
     pub(super) pending_narrowed_updates: Vec<NarrowedUpdate>,
     pub(crate) array_literal_hints: HashMap<u32, TypeId>,
+    pub(super) pending_fn_param_hints: Option<crate::param_infer::ParamHints>,
     pub(super) provable_array_facts: HashMap<ts_aot_core::LocalId, ProvableArrayFact>,
     pub(super) module_global_writes: crate::stmt::ModuleGlobalWrites,
     pub(crate) class_method_rets: HashMap<(TypeId, Atom, bool), TypeId>,
@@ -1409,6 +1411,7 @@ impl SkeletonBuilder {
             current_super_class: None,
             module,
             static_field_globals: HashMap::new(),
+            declared_static_fields: HashMap::new(),
             module_static_class_types: HashSet::new(),
             static_method_globals: HashMap::new(),
             static_method_captures: HashMap::new(),
@@ -1434,6 +1437,7 @@ impl SkeletonBuilder {
             own_statement_expr: false,
             pending_narrowed_updates: Vec::new(),
             array_literal_hints: HashMap::new(),
+            pending_fn_param_hints: None,
             provable_array_facts: HashMap::new(),
             module_global_writes: crate::stmt::ModuleGlobalWrites::default(),
             class_method_rets: HashMap::new(),
@@ -2148,15 +2152,15 @@ impl SkeletonBuilder {
         }
     }
 
-    pub(super) fn snapshot_constant_int_locals(&self) -> HashMap<LocalId, i64> {
+    pub(super) fn snapshot_constant_int_locals(&self) -> HashMap<LocalId, i128> {
         self.constant_int_locals.clone()
     }
 
-    pub(super) fn restore_constant_int_locals(&mut self, state: &HashMap<LocalId, i64>) {
+    pub(super) fn restore_constant_int_locals(&mut self, state: &HashMap<LocalId, i128>) {
         self.constant_int_locals.clone_from(state);
     }
 
-    pub(super) fn intersect_constant_int_locals(&mut self, other: &HashMap<LocalId, i64>) {
+    pub(super) fn intersect_constant_int_locals(&mut self, other: &HashMap<LocalId, i128>) {
         self.constant_int_locals
             .retain(|id, value| other.get(id) == Some(value));
     }
@@ -2721,6 +2725,26 @@ fn peel_optional(types: &TypeTable, ty: TypeId) -> Option<TypeId> {
     }
 }
 
+fn array_push_argument_ty(types: &TypeTable, callee: &HirCallee) -> Option<TypeId> {
+    let HirCallee::Indirect(inner) = callee else {
+        return None;
+    };
+    let HirExpr::Field {
+        owner, field_name, ..
+    } = inner.as_ref()
+    else {
+        return None;
+    };
+    if field_name.as_str() != "push" {
+        return None;
+    }
+    let owner_ty = peel_optional(types, static_expr_ty(owner)?)?;
+    match types.resolve(owner_ty) {
+        Some(Type::Array { element }) => Some(*element),
+        _ => None,
+    }
+}
+
 pub(crate) fn coerce_array_literal_to_declared(
     value: &mut HirExpr,
     declared_ty: TypeId,
@@ -2736,6 +2760,13 @@ pub(crate) fn coerce_array_literal_to_declared(
         coerce_array_literal_to_declared(else_branch, declared_ty, types);
         return;
     }
+    if let HirExpr::New { callee, ty, .. } = value
+        && matches!(callee.as_ref(), HirExpr::Global { name, .. } if name.as_str() == "Array")
+    {
+        *ty = peel_optional(types, declared_ty).unwrap_or(declared_ty);
+        return;
+    }
+    let declared_ty = peel_optional(types, declared_ty).unwrap_or(declared_ty);
     let mismatch = array_element_mismatch(declared_ty, value, types);
     let HirExpr::ArrayLiteral { ty, elements, .. } = value else {
         return;
@@ -3481,7 +3512,8 @@ impl FnValueAligner<'_> {
                 for (index, arg) in args.iter_mut().enumerate() {
                     let arg_expected = params
                         .as_ref()
-                        .and_then(|params| params.get(index).copied());
+                        .and_then(|params| params.get(index).copied())
+                        .or_else(|| array_push_argument_ty(self.types, callee));
                     self.align_expr(arg, arg_expected);
                 }
                 if let HirCallee::Indirect(inner) = callee {
@@ -3491,6 +3523,21 @@ impl FnValueAligner<'_> {
             HirExpr::New {
                 callee, args, ty, ..
             } => {
+                if matches!(callee.as_ref(), HirExpr::Global { name, .. } if name.as_str() == "Array")
+                    && matches!(
+                        self.types.resolve(*ty),
+                        None | Some(Type::Error | Type::Array { .. })
+                    )
+                {
+                    let array = expected
+                        .and_then(|expected| peel_optional(self.types, expected))
+                        .filter(|expected| {
+                            matches!(self.types.resolve(*expected), Some(Type::Array { .. }))
+                        });
+                    if let Some(array) = array {
+                        *ty = array;
+                    }
+                }
                 let ctor = self.lookups.ctor_params.get(ty).cloned();
                 for (index, arg) in args.iter_mut().enumerate() {
                     let arg_expected = ctor.as_ref().and_then(|params| params.get(index).copied());
@@ -3499,9 +3546,11 @@ impl FnValueAligner<'_> {
                 self.align_expr(callee, None);
             }
             HirExpr::ArrayLiteral { elements, ty, .. } => {
-                let direct_array = expected.filter(|expected| {
-                    matches!(self.types.resolve(*expected), Some(Type::Array { .. }))
-                });
+                let direct_array = expected
+                    .and_then(|expected| peel_optional(self.types, expected))
+                    .filter(|expected| {
+                        matches!(self.types.resolve(*expected), Some(Type::Array { .. }))
+                    });
                 if let Some(direct_array) = direct_array {
                     *ty = direct_array;
                 }

@@ -1,6 +1,8 @@
 use super::super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
+use super::super::super::literals::emit_float_from_int;
 use super::super::super::runtime_op::runtime_op_ident;
 use super::super::super::types::emit_type_id_with_ctx;
+use super::super::call::emit_array_slice_arg;
 use super::super::coerce::{emit_owned_value, numeric_coerce_exact};
 use super::super::equality::{emit_same_value, same_place};
 use super::super::equality_optional::emit_typeof;
@@ -102,6 +104,38 @@ pub(super) fn emit_misc_runtime_call(
             }))
         }
         RuntimeOp::OpIn => {
+            let object_ty = value_ty(&args[1], ctx, emit_env, body_ctx)
+                .and_then(|ty| types.resolve(ty))
+                .cloned();
+            if matches!(object_ty, Some(Type::Array { .. })) {
+                let object = emit_array_slice_arg(&args[1], ctx, emit_env, body_ctx)?;
+                let key_ty = value_ty(&args[0], ctx, emit_env, body_ctx)
+                    .and_then(|ty| types.resolve(ty))
+                    .cloned();
+                if matches!(key_ty, Some(Type::String)) {
+                    let key = emit_js_string_arg(&args[0], ctx, emit_env, body_ctx)?;
+                    return Ok(quote!(__ts_aot_array_has_key(#object, #key)));
+                }
+                let key = match &args[0] {
+                    MirExpr::Int { value, .. } => emit_float_from_int(*value),
+                    other => {
+                        let key = emit_expr(other, ctx, emit_env, body_ctx)?;
+                        quote!((#key) as f64)
+                    }
+                };
+                return Ok(quote!(__ts_aot_array_has_index(
+                    #object,
+                    __ts_aot_array_index_or_absent(#key)
+                )));
+            }
+            if matches!(object_ty, Some(Type::Struct { .. } | Type::String)) {
+                return Err(BackendError::NotImplemented(
+                    "the `in` operator: the AOT target can decide this test only for a dense \
+                     array, whose indices and `length` it owns; a struct always holds every \
+                     declared field and JavaScript's `in` also consults the prototype chain, and a \
+                     primitive has no properties at all",
+                ));
+            }
             let value = emit_expr(&args[0], ctx, emit_env, body_ctx)?;
             let object = emit_expr(&args[1], ctx, emit_env, body_ctx)?;
             Ok(quote!(__ts_aot_op_in(&#value, &#object)))

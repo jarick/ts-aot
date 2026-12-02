@@ -232,11 +232,17 @@ pub fn monomorphize(
     let mut mapping_by_fid: HashMap<FunctionId, TypeParamMap> = HashMap::new();
     let mut mapping_by_name: HashMap<Atom, TypeParamMap> = HashMap::new();
     let mut mapping_by_owner: HashMap<(TypeId, Atom, bool), TypeParamMap> = HashMap::new();
+    let mut ret_by_fid: HashMap<FunctionId, TypeId> = HashMap::new();
     for ((generic_fid, type_args), mono_fid) in &mono_for_specialization {
         let Some(generic_fn) = fn_index.get(generic_fid) else {
             continue;
         };
         let mapping = build_mapping(generic_fn, type_args);
+        let mut subst = TypeSubstitutionResult::default();
+        ret_by_fid.insert(
+            *mono_fid,
+            substitute_type(generic_fn.ret, &mapping, types, &mut subst),
+        );
         mapping_by_fid.insert(*mono_fid, mapping.clone());
         if let Some(&(owner_ty, is_static)) = method_owner.get(generic_fid)
             && let Some(name) = specialization_names.get(mono_fid)
@@ -253,6 +259,7 @@ pub fn monomorphize(
         &mapping_by_name,
         &mapping_by_owner,
         &method_to_generic.class_types,
+        &ret_by_fid,
         &inference,
         &mut struct_shapes,
     );
@@ -264,6 +271,7 @@ pub fn monomorphize(
                 by_name: &mapping_by_name,
                 by_owner: &mapping_by_owner,
                 class_types: &method_to_generic.class_types,
+                ret_by_fid: &ret_by_fid,
                 converter: &inference,
                 struct_shapes: &mut struct_shapes,
                 local_tys: HashMap::new(),
@@ -285,6 +293,7 @@ struct CallTypeRepair<'a> {
     by_name: &'a HashMap<Atom, TypeParamMap>,
     by_owner: &'a HashMap<(TypeId, Atom, bool), TypeParamMap>,
     class_types: &'a HashMap<Atom, TypeId>,
+    ret_by_fid: &'a HashMap<FunctionId, TypeId>,
     converter: &'a ExprConverter,
     struct_shapes: &'a mut StructShapes,
     local_tys: HashMap<ts_aot_core::LocalId, TypeId>,
@@ -352,6 +361,15 @@ impl CallTypeRepair<'_> {
                 }
                 let mapping = self.mapping_of(callee)?;
                 self.repair_ty(ty, &mapping);
+                if let HirCallee::Function(fid) = callee
+                    && !matches!(
+                        self.types.resolve(*ty),
+                        Some(t) if !matches!(t, Type::Error | Type::GenericParam { .. })
+                    )
+                    && let Some(&ret) = self.ret_by_fid.get(fid)
+                {
+                    *ty = ret;
+                }
                 if self.optional_chain_call(callee) {
                     *ty = optional_chain_result(*ty, self.types);
                 }
@@ -787,6 +805,7 @@ fn repair_specialized_call_types(
     by_name: &HashMap<Atom, TypeParamMap>,
     by_owner: &HashMap<(TypeId, Atom, bool), TypeParamMap>,
     class_types: &HashMap<Atom, TypeId>,
+    ret_by_fid: &HashMap<FunctionId, TypeId>,
     converter: &ExprConverter,
     struct_shapes: &mut StructShapes,
 ) {
@@ -799,6 +818,7 @@ fn repair_specialized_call_types(
                 by_name,
                 by_owner,
                 class_types,
+                ret_by_fid,
                 converter,
                 struct_shapes,
             );
@@ -810,6 +830,7 @@ fn repair_specialized_call_types(
             by_name,
             by_owner,
             class_types,
+            ret_by_fid,
             converter,
             struct_shapes,
             local_tys: HashMap::new(),

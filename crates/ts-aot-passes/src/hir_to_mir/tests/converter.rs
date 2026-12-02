@@ -562,6 +562,7 @@ fn resolve_field_id_carries_global_declared_type_through_chains() {
         fields: vec![HirField {
             name: Atom::new_inline("sub"),
             ty: inner_ty,
+            declare: false,
         }],
         methods: Vec::new(),
         extends: None,

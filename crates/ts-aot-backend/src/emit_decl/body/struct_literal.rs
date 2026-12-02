@@ -1,8 +1,8 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
-use super::super::literals::emit_float_from_int;
+use super::super::literals::{emit_float_from_int, integer_literal_fits, integer_literal_value};
 use super::coerce::{emit_owned_value, numeric_coerce, optional_coerce};
 use super::equality::is_nullish_literal;
-use super::helpers::is_float_type;
+use super::helpers::{is_float_type, is_integer_type};
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
 use quote::quote;
@@ -15,18 +15,35 @@ pub(crate) fn coerce_static_init(
     tokens: TokenStream,
     ty: TypeId,
     emit_env: &EmitEnv,
-) -> TokenStream {
+) -> Result<TokenStream, BackendError> {
     if let Some(Type::Optional { inner, .. }) = emit_env.types.resolve(ty).cloned() {
         if is_nullish_literal(expr) {
-            return quote!(::core::option::Option::None);
+            return Ok(quote!(::core::option::Option::None));
         }
-        let inner_tokens = coerce_static_init(expr, tokens, inner, emit_env);
-        return quote!(::core::option::Option::Some(#inner_tokens));
+        let inner_tokens = coerce_static_init(expr, tokens, inner, emit_env)?;
+        return Ok(quote!(::core::option::Option::Some(#inner_tokens)));
+    }
+    if let Some(target) = emit_env.types.resolve(ty)
+        && is_integer_type(target)
+        && let Some(value) = integer_literal_value(expr)
+        && !integer_literal_fits(value, target)
+    {
+        return Err(BackendError::IntegerLiteralOutOfRange {
+            code: "E0430",
+            message: format!(
+                "the initializer of this global is the integer literal {value}, which the \
+                 declared integer type of the global cannot represent: a Rust `static` is \
+                 initialized by a constant expression, so this AOT target cannot emit a checked \
+                 conversion here and the emitted literal would be out of range for that type. \
+                 Declare the global with an integer type that can represent {value}, or declare it \
+                 as `number` and convert the value where it is used"
+            ),
+        });
     }
     if !matches!(emit_env.types.resolve(ty), Some(t) if is_float_type(t)) {
-        return tokens;
+        return Ok(tokens);
     }
-    match expr {
+    Ok(match expr {
         MirExpr::Int { value, .. } => emit_float_from_int(*value),
         MirExpr::Unary {
             op: UnaryOp::Neg,
@@ -40,7 +57,7 @@ pub(crate) fn coerce_static_init(
             _ => tokens,
         },
         _ => tokens,
-    }
+    })
 }
 
 pub(super) fn emit_struct_literal_expr(

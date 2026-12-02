@@ -1,5 +1,17 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ts_aot_driver::{CompileOptions, Driver, DriverOutput, EmitStage};
 use ts_aot_test_support::run_generated_crate;
+
+static NODE_FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct NodeFixtureDirectory(std::path::PathBuf);
+
+impl Drop for NodeFixtureDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 const HEADER: &str = "class A { v: number = 0; self(): A { this.v = 5; return this; } } \
      class B extends A { m(): A { return super.self(); } } \
@@ -22,8 +34,19 @@ fn compile(source: &str) -> DriverOutput {
 }
 
 fn node_number(label: &str, source: &str, expression: &str) -> f64 {
-    let dir = std::env::temp_dir().join(format!("ts_aot_fx_e514_{}_{label}", std::process::id()));
+    let counter = NODE_FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    let dir = std::env::temp_dir().join(format!(
+        "ts_aot_fx_e514_{}_{}_{}_{}",
+        std::process::id(),
+        label,
+        counter,
+        nanos
+    ));
     std::fs::create_dir(&dir).expect("create the node fixture directory exclusively");
+    let _directory = NodeFixtureDirectory(dir.clone());
     let file = dir.join("fixture.ts");
     std::fs::write(&file, format!("{source}\nconsole.log({expression});\n"))
         .expect("write the node fixture");
@@ -32,7 +55,6 @@ fn node_number(label: &str, source: &str, expression: &str) -> f64 {
         .arg(&file)
         .output()
         .expect("run node --experimental-strip-types");
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(
         output.status.success(),
         "node --experimental-strip-types must run the fixture;\nstderr:\n{}",

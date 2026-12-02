@@ -223,8 +223,12 @@ mod tests {
     fn yield_stmt(value: Option<i64>, span_offset: u32) -> HirStmt {
         HirStmt::Expr {
             expr: HirExpr::Yield {
-                expr: value
-                    .map(|v| Box::new(HirExpr::Int(v, Span::new(span_offset, span_offset + 1)))),
+                expr: value.map(|v| {
+                    Box::new(HirExpr::Int(
+                        i128::from(v),
+                        Span::new(span_offset, span_offset + 1),
+                    ))
+                }),
                 ty: ts_aot_core::TypeId::from_raw(7),
                 span: Span::new(span_offset, span_offset + 1),
             },
@@ -237,7 +241,7 @@ mod tests {
             name: ts_aot_core::Atom::from("x"),
             ty: ts_aot_core::TypeId::from_raw(7),
             init: Some(HirExpr::Yield {
-                expr: Some(Box::new(HirExpr::Int(value, Span::default()))),
+                expr: Some(Box::new(HirExpr::Int(i128::from(value), Span::default()))),
                 ty: ts_aot_core::TypeId::from_raw(7),
                 span: Span::new(span_offset, span_offset + 1),
             }),

@@ -10,6 +10,8 @@ use std::path::Path;
 
 pub use ts_aot_core::{DiagnosticBag, Severity, is_rust_keyword, sanitize_rust_ident};
 
+const COMPILER_STACK_SIZE: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum EmitStage {
     #[default]
@@ -113,7 +115,19 @@ impl Driver {
 
     #[must_use]
     pub fn compile_source(&self, name: &str, source: &str, opts: &CompileOptions) -> DriverOutput {
-        pipeline::run(name, source, opts)
+        std::thread::scope(|scope| {
+            let spawned = std::thread::Builder::new()
+                .name("ts-aot-compile".to_owned())
+                .stack_size(COMPILER_STACK_SIZE)
+                .spawn_scoped(scope, || pipeline::run(name, source, opts));
+            match spawned {
+                Ok(handle) => match handle.join() {
+                    Ok(out) => out,
+                    Err(payload) => std::panic::resume_unwind(payload),
+                },
+                Err(_) => pipeline::run(name, source, opts),
+            }
+        })
     }
 
     pub fn compile_file(

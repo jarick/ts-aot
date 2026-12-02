@@ -23,6 +23,7 @@ pub(super) fn build_closure_fn_decl(
     params: &[HirParam],
     body: &[HirStmt],
     ret: TypeId,
+    is_async: bool,
 ) -> HirDecl {
     HirDecl::Function(HirFunction {
         name: name.clone(),
@@ -30,7 +31,7 @@ pub(super) fn build_closure_fn_decl(
         ret,
         throws: None,
         body: body.to_vec(),
-        is_async: false,
+        is_async,
         is_generator: false,
         is_exported: false,
         type_params: Vec::new(),
@@ -54,8 +55,9 @@ impl ClosureLowerer<'_> {
         *self.next_id += 1;
         self.taken.insert(name.clone());
 
-        let fn_decl =
-            build_closure_fn_decl(&name, params, body, ret_ty_from_fn_type(ty, self.types));
+        let ret = ret_ty_from_fn_type(ty, self.types);
+        let is_async = matches!(self.types.resolve(ret), Some(Type::Promise { .. }));
+        let fn_decl = build_closure_fn_decl(&name, params, body, ret, is_async);
         self.new_decls.push(fn_decl);
         self.closure_names.insert(id, name.clone());
         self.generated.push(name.clone());

@@ -102,6 +102,19 @@ impl ExprConverter {
         types: &mut TypeTable,
         ctx: &mut PassContext,
     ) -> MirExpr {
+        if let Some(element_ty) = super::control::array_element_type_of(ty, types) {
+            for element in elements {
+                let element_value_ty = self.expr_type(element, types);
+                if !super::control::integer_array_literal_element_allowed(
+                    element,
+                    element_value_ty,
+                    element_ty,
+                    types,
+                ) {
+                    super::control::report_integer_element_mismatch(ctx, element.span());
+                }
+            }
+        }
         let args: Vec<MirExpr> = elements
             .iter()
             .map(|e| self.convert_expr(e, out, shared_struct_ids, shared_next_struct, types, ctx))

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use ts_aot_core::{Span, StructId, Type, TypeId, TypeTable};
+use ts_aot_core::{Atom, Span, StructId, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{HirCallee, HirExpr, HirUnaryOp};
 use ts_aot_ir_mir::{MirExpr, MirPlace, MirStmt, RuntimeOp, UnaryOp};
 
@@ -10,9 +10,11 @@ use crate::hir_to_mir::converter::ExprConverter;
 use crate::lower_generators::GENERATOR_DIAG_DEFERRED_METHOD;
 
 use super::globals::{
-    array_push_receiver, generator_inner_type, is_array_static_type, is_global_array_reference,
-    is_global_math_reference, is_global_object_reference, is_global_reflect_reference,
-    is_global_string_reference, is_string_typed_source, type_label,
+    array_push_receiver, builtin_number_global_constant, generator_inner_type,
+    is_array_static_type, is_global_array_reference, is_global_is_nan_reference,
+    is_global_math_reference, is_global_number_reference, is_global_object_reference,
+    is_global_reflect_reference, is_global_string_reference, is_string_typed_source,
+    number_namespace_constant, type_label,
 };
 
 pub(super) fn math_runtime_op(field: &str) -> Option<RuntimeOp> {
@@ -72,6 +74,164 @@ pub(super) fn math_constant(field: &str) -> Option<f64> {
 
 fn known_math_ty(types: &TypeTable, ty: Option<TypeId>) -> Option<TypeId> {
     ty.filter(|ty| !matches!(types.resolve(*ty), None | Some(Type::Error)))
+}
+
+fn radix_digits_to_number(digits: &str, radix: u32) -> Option<f64> {
+    if digits.is_empty() {
+        return None;
+    }
+    let radix_value = f64::from(radix);
+    let mut value = 0.0_f64;
+    for digit in digits.chars() {
+        value = value * radix_value + f64::from(digit.to_digit(radix)?);
+    }
+    Some(value)
+}
+
+fn is_decimal_number_literal(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    let mut digits = 0;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+        digits += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+            index += 1;
+        }
+        let mut exponent_digits = 0;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            exponent_digits += 1;
+        }
+        if exponent_digits == 0 {
+            return false;
+        }
+    }
+    index == bytes.len()
+}
+
+fn is_java_script_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2000}'
+            ..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+    )
+}
+
+fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_java_script_whitespace)
+}
+
+fn js_string_to_number(text: &str) -> f64 {
+    let trimmed = js_trim(text);
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    let (negative, unsigned) = match trimmed.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+    };
+    if unsigned == "Infinity" {
+        return if negative {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+    }
+    if !negative
+        && let Some((radix, digits)) = [
+            ("0x", 16_u32),
+            ("0X", 16),
+            ("0b", 2),
+            ("0B", 2),
+            ("0o", 8),
+            ("0O", 8),
+        ]
+        .into_iter()
+        .find_map(|(prefix, radix)| trimmed.strip_prefix(prefix).map(|digits| (radix, digits)))
+    {
+        return radix_digits_to_number(digits, radix).unwrap_or(f64::NAN);
+    }
+    if !is_decimal_number_literal(unsigned) {
+        return f64::NAN;
+    }
+    match unsigned.parse::<f64>() {
+        Ok(value) if negative => -value,
+        Ok(value) => value,
+        Err(_) => f64::NAN,
+    }
+}
+
+fn template_constant_number(expressions: &[HirExpr], cooked_parts: &[Option<Atom>]) -> Option<f64> {
+    if !expressions.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    for part in cooked_parts {
+        text.push_str(part.as_ref()?.as_str());
+    }
+    Some(js_string_to_number(&text))
+}
+
+fn constant_number(converter: &ExprConverter, value: &HirExpr, types: &TypeTable) -> Option<f64> {
+    Some(match value {
+        HirExpr::Int(raw, _) => *raw as f64,
+        HirExpr::Float(bits, _) => f64::from_bits(*bits),
+        HirExpr::Bool(flag, _) => f64::from(u8::from(*flag)),
+        HirExpr::Null(_) => 0.0,
+        HirExpr::Undefined(_) => f64::NAN,
+        HirExpr::String(text, _) => js_string_to_number(text.as_str()),
+        HirExpr::Template {
+            tag: None,
+            expressions,
+            cooked_parts,
+            ..
+        } => template_constant_number(expressions, cooked_parts)?,
+        HirExpr::Global { name, ty, .. }
+            if converter.global_decl_type(name).is_none()
+                && matches!(types.resolve(*ty), None | Some(Type::Error)) =>
+        {
+            builtin_number_global_constant(name.as_str())?
+        }
+        HirExpr::Field {
+            owner, field_name, ..
+        } if is_global_number_reference(owner, types) => {
+            number_namespace_constant(field_name.as_str())?
+        }
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => -constant_number(converter, expr, types)?,
+        _ => return None,
+    })
 }
 
 fn is_math_numeric_type(types: &TypeTable, ty: TypeId) -> bool {
@@ -244,6 +404,97 @@ impl ExprConverter {
         Some(MirExpr::Unit)
     }
 
+    pub(in crate::hir_to_mir::convert_expr) fn try_number_constant_dispatch(
+        &self,
+        owner: &HirExpr,
+        field_name: &str,
+        span: Span,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        if !is_global_number_reference(owner, types) {
+            return None;
+        }
+        if let Some(value) = number_namespace_constant(field_name) {
+            let ty = types.intern(&Type::F64);
+            return Some(MirExpr::Float { value, ty });
+        }
+        ctx.error(
+            "E0406",
+            format!(
+                "`Number.{field_name}` is not supported in this AOT target; supported constants \
+                 are: NaN, POSITIVE_INFINITY, NEGATIVE_INFINITY"
+            ),
+            span,
+        );
+        Some(MirExpr::Unit)
+    }
+
+    fn lower_is_nan_call(
+        &mut self,
+        args: &[HirExpr],
+        mir_args: Vec<MirExpr>,
+        out: &mut Vec<MirStmt>,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+        span: Span,
+    ) -> MirExpr {
+        if args.len() != 1 {
+            ctx.error(
+                "E0406",
+                format!(
+                    "isNaN requires exactly 1 argument; got {}. This AOT target lowers `isNaN(v)` \
+                     to the IEEE-754 check `v !== v`, which needs one number",
+                    args.len()
+                ),
+                span,
+            );
+            return MirExpr::Unit;
+        }
+        if let Some(value) = constant_number(self, &args[0], types).map(f64::is_nan) {
+            return MirExpr::Bool(value);
+        }
+        let mir_arg = mir_args.into_iter().next();
+        let declared = self.operand_static_ty(&args[0], types);
+        let mir_ty = mir_arg
+            .as_ref()
+            .and_then(|mir| self.mir_expr_static_ty(mir, types));
+        let known_ty = declared.or(mir_ty);
+        let numeric_ty = known_ty.filter(|ty| is_math_numeric_type(types, *ty));
+        let unknown_non_numeric = known_ty.is_some()
+            || mir_arg
+                .as_ref()
+                .is_some_and(|mir| matches!(mir, MirExpr::Global(_) | MirExpr::String { .. }))
+            || matches!(&args[0], HirExpr::Template { tag: Some(_), .. });
+        if numeric_ty.is_none() && unknown_non_numeric {
+            ctx.error(
+                "E0406",
+                format!(
+                    "isNaN argument must be a number, but its type is `{}`; JavaScript applies \
+                     ToNumber first, and this AOT target does not perform that conversion",
+                    known_ty.map_or_else(|| "unknown".to_owned(), |ty| type_label(types, ty))
+                ),
+                span,
+            );
+            return MirExpr::Unit;
+        }
+        let arg_ty = numeric_ty.unwrap_or_else(|| types.intern(&Type::F64));
+        let temp = self.fresh_local();
+        self.push_temp_local(temp, arg_ty);
+        out.push(MirStmt::Let {
+            local: temp,
+            ty: arg_ty,
+            init: mir_arg,
+            mutable: false,
+        });
+        MirExpr::Binary {
+            op: ts_aot_ir_mir::BinaryOp::Ne,
+            left: Box::new(MirExpr::Local(temp)),
+            right: Box::new(MirExpr::Local(temp)),
+            ty: types.intern(&Type::Bool),
+        }
+    }
+
     pub(in crate::hir_to_mir::convert_expr) fn try_known_indirect_dispatch(
         &mut self,
         callee: &HirCallee,
@@ -260,6 +511,9 @@ impl ExprConverter {
         let HirCallee::Indirect(inner) = callee else {
             return None;
         };
+        if is_global_is_nan_reference(inner, types) {
+            return Some(self.lower_is_nan_call(args, mir_args, out, types, ctx, inner.span()));
+        }
         if let HirExpr::Field {
             owner, field_name, ..
         } = inner.as_ref()
@@ -391,6 +645,18 @@ impl ExprConverter {
                 recv.is_some(),
                 "convert_call must pre-evaluate the push receiver before converting arguments"
             );
+            if let Some(element_ty) = self
+                .expr_type(recv_owner, types)
+                .and_then(|owner_ty| super::control::array_element_type_of(owner_ty, types))
+            {
+                for arg in args {
+                    let arg_ty = self.expr_type(arg, types).unwrap_or(TypeId::from_raw(0));
+                    if !super::control::integer_element_sink_allowed(arg, arg_ty, element_ty, types)
+                    {
+                        super::control::report_integer_element_mismatch(ctx, arg.span());
+                    }
+                }
+            }
             let recv_mir = recv.unwrap_or_else(|| {
                 self.convert_expr(
                     recv_owner,

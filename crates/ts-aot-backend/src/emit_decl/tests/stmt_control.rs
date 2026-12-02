@@ -499,3 +499,157 @@ fn continue_in_nested_switch_and_try_in_while_targets_while_label() {
          label, got:\n{try_s}"
     );
 }
+
+#[test]
+fn a_do_while_whose_body_returns_does_not_complete_the_function() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let bool_ty = types.intern(&Type::Bool);
+    let ret_ty = types.intern(&Type::Optional {
+        inner: bool_ty,
+        nullish: ts_aot_core::NullishKinds::NULL_ONLY,
+    });
+    let mut f = empty_func("do_while_returns");
+    f.ret = ret_ty;
+    f.body = MirBody {
+        locals: Vec::new(),
+        block: MirBlock {
+            stmts: vec![MirStmt::DoWhile {
+                body: MirBlock {
+                    stmts: vec![MirStmt::Return(Some(MirExpr::Null { ty: bool_ty }))],
+                },
+                cond: MirExpr::Bool(false),
+            }],
+        },
+    };
+    let s = emit_function(&f, &types)
+        .expect("a do-while body that returns on every path cannot complete with an absent value")
+        .to_string();
+    assert!(
+        s.contains("return :: core :: option :: Option :: None") && s.contains("unreachable !"),
+        "the body's return must be emitted and the fallthrough must stay unreachable, got:\n{s}"
+    );
+}
+
+#[test]
+fn a_do_while_that_only_breaks_or_never_reaches_its_condition_keeps_its_rule() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let bool_ty = types.intern(&Type::Bool);
+    let ret_ty = types.intern(&Type::Optional {
+        inner: bool_ty,
+        nullish: ts_aot_core::NullishKinds::NULL_ONLY,
+    });
+
+    let mut breaking = empty_func("do_while_breaks");
+    breaking.ret = ret_ty;
+    breaking.body = MirBody {
+        locals: Vec::new(),
+        block: MirBlock {
+            stmts: vec![MirStmt::DoWhile {
+                body: MirBlock::with(MirStmt::Break),
+                cond: MirExpr::Bool(true),
+            }],
+        },
+    };
+    let error = emit_function(&breaking, &types).expect_err(
+        "a reachable `break` leaves the do-while, so the function can complete with an absent value",
+    );
+    assert_eq!(
+        error.code(),
+        "P0025",
+        "the refusal must be the null-only fallthrough diagnostic; got {error:?}"
+    );
+
+    let mut spinning = empty_func("do_while_spins");
+    spinning.ret = ret_ty;
+    spinning.body = MirBody {
+        locals: Vec::new(),
+        block: MirBlock {
+            stmts: vec![MirStmt::DoWhile {
+                body: MirBlock::new(),
+                cond: MirExpr::Bool(true),
+            }],
+        },
+    };
+    assert!(
+        emit_function(&spinning, &types).is_ok(),
+        "a `do ... while (true)` without a break never completes and must not be refused"
+    );
+}
+
+#[test]
+fn nested_try_catch_is_analyzed_once_per_nesting_level() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let void_ty = types.intern(&Type::Void);
+    let mut block = MirBlock::new();
+    for _ in 0..30 {
+        block = MirBlock {
+            stmts: vec![MirStmt::Try {
+                body: block,
+                catch_param: None,
+                catch: Some(MirBlock::new()),
+                finally: None,
+            }],
+        };
+    }
+    let mut f = empty_func("nested_try");
+    f.ret = void_ty;
+    f.body = MirBody {
+        locals: Vec::new(),
+        block,
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(emit_function(&f, &types).is_ok());
+    });
+    let emitted = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the flow analysis must not revisit a nested try once per enclosing level");
+    assert!(emitted, "the nested program must emit");
+}
+
+#[test]
+fn nested_loops_are_analyzed_once_per_nesting_level() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let bool_ty = types.intern(&Type::Bool);
+    let ret_ty = types.intern(&Type::Optional {
+        inner: bool_ty,
+        nullish: ts_aot_core::NullishKinds::NULL_ONLY,
+    });
+    let cond = LocalId::from_raw(0);
+    let mut block = MirBlock::new();
+    for _ in 0..30 {
+        block = MirBlock {
+            stmts: vec![MirStmt::If {
+                cond: MirExpr::Local(cond),
+                then_block: block,
+                else_block: None,
+            }],
+        };
+        block = MirBlock {
+            stmts: vec![MirStmt::While {
+                cond: MirExpr::Bool(true),
+                body: block,
+            }],
+        };
+    }
+    let mut f = empty_func("nested_loops");
+    f.ret = ret_ty;
+    f.body = MirBody {
+        locals: vec![MirLocalDecl {
+            id: cond,
+            name: Atom::from("c"),
+            ty: bool_ty,
+            mutable: false,
+            narrowed: false,
+        }],
+        block,
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(emit_function(&f, &types).is_ok());
+    });
+    let emitted = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the flow analysis must not revisit a nested loop once per enclosing level");
+    assert!(emitted, "the nested program must emit");
+}

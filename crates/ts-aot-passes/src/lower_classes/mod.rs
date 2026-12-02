@@ -37,9 +37,19 @@ pub fn lower_classes(
 
     let class_index = collect_class_index(&program.declarations);
     let mut retyped_receivers: HashMap<(TypeId, Atom), TypeId> = HashMap::new();
+    let own_inits = program.class_field_inits.clone();
+    let flattened_inits = build_flattened_field_inits(&class_index, &own_inits, types, ctx);
 
     for decl in &mut program.declarations {
-        walk_decl(decl, &class_index, &mut stats, &mut retyped_receivers, ctx);
+        walk_decl(
+            decl,
+            &class_index,
+            &mut stats,
+            &mut retyped_receivers,
+            &flattened_inits,
+            &mut program.class_field_inits,
+            ctx,
+        );
     }
 
     validate_retyped_receiver_uses(program, &retyped_receivers, types, ctx);
@@ -52,13 +62,31 @@ fn walk_decl(
     index: &HashMap<Atom, Rc<HirClass>>,
     stats: &mut LowerClassesStats,
     retyped_receivers: &mut HashMap<(TypeId, Atom), TypeId>,
+    flattened_inits: &HashMap<TypeId, Vec<(Atom, HirExpr)>>,
+    field_inits: &mut HashMap<TypeId, Vec<(Atom, HirExpr)>>,
     ctx: &mut PassContext,
 ) {
     match decl {
-        HirDecl::Class(c) => flatten_class(c, index, stats, retyped_receivers, ctx),
+        HirDecl::Class(c) => flatten_class(
+            c,
+            index,
+            stats,
+            retyped_receivers,
+            flattened_inits,
+            field_inits,
+            ctx,
+        ),
         HirDecl::Namespace { members, .. } => {
             for m in members {
-                walk_decl(m, index, stats, retyped_receivers, ctx);
+                walk_decl(
+                    m,
+                    index,
+                    stats,
+                    retyped_receivers,
+                    flattened_inits,
+                    field_inits,
+                    ctx,
+                );
             }
         }
         HirDecl::Function(_)
@@ -91,11 +119,116 @@ fn collect_into(decls: &[HirDecl], index: &mut HashMap<Atom, Rc<HirClass>>) {
     }
 }
 
+fn merge_field_init(inits: &mut Vec<(Atom, HirExpr)>, name: &Atom, init: &HirExpr) {
+    inits.push((name.clone(), init.clone()));
+}
+
+fn class_own_inits(
+    class: &HirClass,
+    own_inits: &HashMap<TypeId, Vec<(Atom, HirExpr)>>,
+) -> Vec<(Atom, HirExpr)> {
+    let mut out: Vec<(Atom, HirExpr)> = Vec::new();
+    for key in [Some(class.ty), class.pre_pass_ty] {
+        let Some(inits) = key.and_then(|key| own_inits.get(&key)) else {
+            continue;
+        };
+        for (name, init) in inits {
+            merge_field_init(&mut out, name, init);
+        }
+    }
+    out
+}
+
+fn build_flattened_field_inits(
+    index: &HashMap<Atom, Rc<HirClass>>,
+    own_inits: &HashMap<TypeId, Vec<(Atom, HirExpr)>>,
+    types: &TypeTable,
+    ctx: &mut PassContext,
+) -> HashMap<TypeId, Vec<(Atom, HirExpr)>> {
+    let mut memo: HashMap<TypeId, Vec<(Atom, HirExpr)>> = HashMap::new();
+    for class in index.values() {
+        flatten_class_field_inits(
+            class,
+            index,
+            own_inits,
+            &mut memo,
+            &mut HashSet::new(),
+            types,
+            ctx,
+        );
+    }
+    memo
+}
+
+fn flatten_class_field_inits(
+    class: &HirClass,
+    index: &HashMap<Atom, Rc<HirClass>>,
+    own_inits: &HashMap<TypeId, Vec<(Atom, HirExpr)>>,
+    memo: &mut HashMap<TypeId, Vec<(Atom, HirExpr)>>,
+    visiting: &mut HashSet<TypeId>,
+    types: &TypeTable,
+    ctx: &mut PassContext,
+) -> Vec<(Atom, HirExpr)> {
+    if let Some(cached) = memo.get(&class.ty) {
+        return cached.clone();
+    }
+    if !visiting.insert(class.ty) {
+        return class_own_inits(class, own_inits);
+    }
+    let mut merged: Vec<(Atom, HirExpr)> = Vec::new();
+    if let Some(parent) = class.extends.as_ref().and_then(|name| index.get(name)) {
+        let parent_inits =
+            flatten_class_field_inits(parent, index, own_inits, memo, visiting, types, ctx);
+        for (name, init) in &parent_inits {
+            merge_field_init(&mut merged, name, init);
+        }
+    }
+    let own = class_own_inits(class, own_inits);
+    let mut own_init_names: HashSet<Atom> = HashSet::new();
+    for (name, init) in &own {
+        own_init_names.insert(name.clone());
+        merge_field_init(&mut merged, name, init);
+    }
+    for field in &class.fields {
+        if field.declare {
+            continue;
+        }
+        if own_init_names.contains(&field.name) {
+            continue;
+        }
+        if !merged.iter().any(|(existing, _)| *existing == field.name) {
+            continue;
+        }
+        if !crate::hir_to_mir::nullish::kinds_of_ty(field.ty, types).undefined {
+            ctx.error(
+                "E0428",
+                format!(
+                    "the field `{}` of class `{}` is declared without an initializer and overrides \
+                     an initializer inherited from a base class, so JavaScript resets it to \
+                     `undefined`; this AOT target cannot represent a value that is `undefined` in \
+                     the field's declared type. Give the field an initializer, declare it as \
+                     optional (`| undefined`), or mark it `declare` to keep the inherited value",
+                    field.name.as_str(),
+                    class.name.as_str()
+                ),
+                Span::new(0, 0),
+            );
+            continue;
+        }
+        merged.push((field.name.clone(), HirExpr::Undefined(Span::default())));
+    }
+    visiting.remove(&class.ty);
+    memo.insert(class.ty, merged.clone());
+    merged
+}
+
 fn flatten_class(
     c: &mut HirClass,
     index: &HashMap<Atom, Rc<HirClass>>,
     stats: &mut LowerClassesStats,
     retyped_receivers: &mut HashMap<(TypeId, Atom), TypeId>,
+    flattened_inits: &HashMap<TypeId, Vec<(Atom, HirExpr)>>,
+    field_inits: &mut HashMap<TypeId, Vec<(Atom, HirExpr)>>,
     ctx: &mut PassContext,
 ) {
     let extends = match c.extends.clone() {
@@ -119,9 +252,21 @@ fn flatten_class(
 
     parents.reverse();
 
+    let merged_inits: Vec<(Atom, HirExpr)> =
+        flattened_inits.get(&c.ty).cloned().unwrap_or_default();
+    field_inits.insert(c.ty, merged_inits);
+
     let mut parent_fields: Vec<HirField> = Vec::new();
     for parent in &parents {
-        parent_fields.extend(parent.fields.iter().cloned());
+        for field in parent.fields.iter().cloned() {
+            match parent_fields
+                .iter_mut()
+                .find(|existing| existing.name == field.name)
+            {
+                Some(existing) => *existing = field,
+                None => parent_fields.push(field),
+            }
+        }
     }
 
     let inherited_field_count = parent_fields.len();
@@ -183,7 +328,16 @@ fn flatten_class(
     c.methods.extend(super_clones);
 
     let mut merged_fields = parent_fields;
-    merged_fields.extend(c.fields.iter().cloned());
+    for field in c.fields.iter().cloned() {
+        if let Some(existing) = merged_fields
+            .iter_mut()
+            .find(|existing| existing.name == field.name)
+        {
+            *existing = field;
+            continue;
+        }
+        merged_fields.push(field);
+    }
 
     let mut merged_methods = kept_parent_methods;
     merged_methods.extend(c.methods.iter().cloned());
@@ -503,11 +657,32 @@ enum SlotVerdict {
     Unknown,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Expect {
     None,
     Strict,
     Slot(TypeId),
+}
+
+#[derive(Default)]
+struct ExpectSet {
+    list: Vec<Expect>,
+}
+
+impl ExpectSet {
+    fn insert(&mut self, expect: Expect) {
+        if self.list.contains(&Expect::Strict) {
+            return;
+        }
+        if matches!(expect, Expect::Strict) {
+            self.list.clear();
+            self.list.push(Expect::Strict);
+            return;
+        }
+        if !self.list.contains(&expect) {
+            self.list.push(expect);
+        }
+    }
 }
 
 fn slot_expect(ty: Option<TypeId>) -> Expect {
@@ -532,6 +707,14 @@ impl RetypedReceiverUseCheck<'_> {
         }
     }
 
+    fn receiver_ty(&self, owner: &HirExpr) -> TypeId {
+        let base = match owner {
+            HirExpr::OptionalChain { base, .. } => base.as_ref(),
+            other => other,
+        };
+        self.instance_ty(base.ty())
+    }
+
     fn retyped_call(&self, expr: &HirExpr) -> Option<(Atom, TypeId)> {
         let HirExpr::Call {
             callee: HirCallee::Indirect(inner),
@@ -546,13 +729,9 @@ impl RetypedReceiverUseCheck<'_> {
         else {
             return None;
         };
-        let receiver = match owner.as_ref() {
-            HirExpr::OptionalChain { base, .. } => base.as_ref(),
-            other => other,
-        };
         let new_ret = *self
             .retyped_receivers
-            .get(&(self.instance_ty(receiver.ty()), field_name.clone()))?;
+            .get(&(self.receiver_ty(owner), field_name.clone()))?;
         Some((field_name.clone(), new_ret))
     }
 
@@ -622,7 +801,7 @@ impl RetypedReceiverUseCheck<'_> {
                 owner, field_name, ..
             } => self
                 .classes
-                .get(&owner.ty())
+                .get(&self.receiver_ty(owner))
                 .and_then(|class| class.methods.get(field_name).cloned()),
             _ => None,
         }
@@ -675,39 +854,64 @@ impl RetypedReceiverUseCheck<'_> {
     }
 
     fn check_expr(&mut self, expr: &HirExpr, expect: Expect) {
+        let expects = [expect];
+        self.check_expr_all(expr, &expects);
+    }
+
+    fn check_expr_all(&mut self, expr: &HirExpr, expects: &[Expect]) {
         if let Some((name, new_ret)) = self.retyped_call(expr) {
-            let rejects = match expect {
+            let rejects = expects.iter().any(|expect| match *expect {
                 Expect::Strict => true,
                 Expect::Slot(slot) => self.slot_rejects(slot, new_ret),
                 Expect::None => false,
-            };
+            });
             if rejects {
                 self.errors.push((retyped_use_message(&name), expr.span()));
             }
         }
-        self.walk_expr(expr, expect);
+        self.walk_expr(expr, expects);
     }
 
-    fn check_expr_against_both(&mut self, expr: &HirExpr, first: Expect, second: Expect) {
-        let before = self.errors.len();
-        self.check_expr(expr, first);
-        if self.errors.len() != before {
-            return;
-        }
-        self.check_expr(expr, second);
-    }
-
-    fn check_assignment_value(&mut self, target: &HirExpr, value: &HirExpr) {
+    fn check_assignment_value(&mut self, target: &HirExpr, value: &HirExpr, outer: &[Expect]) {
+        let mut expects = ExpectSet::default();
         let storage = target.ty();
         let temporary = value.ty();
         if self.unresolved_ty(storage) || self.unresolved_ty(temporary) {
-            self.check_expr(value, Expect::Strict);
-            return;
+            expects.insert(Expect::Strict);
+        } else {
+            expects.insert(Expect::Slot(temporary));
+            expects.insert(Expect::Slot(storage));
         }
-        self.check_expr_against_both(value, Expect::Slot(temporary), Expect::Slot(storage));
+        for expect in outer {
+            if !matches!(expect, Expect::None) {
+                expects.insert(*expect);
+            }
+        }
+        self.check_expr_all(value, &expects.list);
     }
 
-    fn walk_expr(&mut self, expr: &HirExpr, expect: Expect) {
+    fn ternary_value_ty(&self, then_branch: &HirExpr, else_branch: &HirExpr, ty: TypeId) -> TypeId {
+        if !self.unresolved_ty(ty) {
+            return ty;
+        }
+        let then_ty = then_branch.ty();
+        if then_ty == else_branch.ty() {
+            then_ty
+        } else {
+            ty
+        }
+    }
+
+    fn ternary_branch_expect(&self, expect: Expect, value_ty: TypeId) -> Expect {
+        match expect {
+            Expect::Strict => Expect::Strict,
+            Expect::Slot(slot) if self.slot_rejects(slot, value_ty) => Expect::Strict,
+            Expect::None | Expect::Slot(_) if self.unresolved_ty(value_ty) => Expect::Strict,
+            Expect::None | Expect::Slot(_) => Expect::Slot(value_ty),
+        }
+    }
+
+    fn walk_expr(&mut self, expr: &HirExpr, expects: &[Expect]) {
         match expr {
             HirExpr::Unit(_)
             | HirExpr::Bool(_, _)
@@ -765,26 +969,30 @@ impl RetypedReceiverUseCheck<'_> {
                 ..
             } => {
                 self.check_expr(cond, Expect::None);
-                let branch_expected = match expect {
-                    Expect::Strict => Expect::Strict,
-                    Expect::Slot(slot) if self.slot_rejects(slot, *ty) => Expect::Strict,
-                    Expect::None | Expect::Slot(_) if self.unresolved_ty(*ty) => Expect::Strict,
-                    Expect::None | Expect::Slot(_) => Expect::Slot(*ty),
-                };
-                self.check_expr(then_branch, branch_expected);
-                self.check_expr(else_branch, branch_expected);
+                let value_ty = self.ternary_value_ty(then_branch, else_branch, *ty);
+                let mut branch = ExpectSet::default();
+                for expect in expects {
+                    branch.insert(self.ternary_branch_expect(*expect, value_ty));
+                }
+                self.check_expr_all(then_branch, &branch.list);
+                self.check_expr_all(else_branch, &branch.list);
             }
             HirExpr::ArrayLiteral { elements, ty, .. } => {
-                let element_expected = match expect {
-                    Expect::Strict => Expect::Strict,
-                    Expect::Slot(slot) => slot_expect(
-                        self.array_element(Some(slot))
-                            .or_else(|| self.array_element(Some(*ty))),
-                    ),
-                    Expect::None => slot_expect(self.array_element(Some(*ty))),
-                };
-                for element in elements {
-                    self.check_expr(element, element_expected);
+                let mut element = ExpectSet::default();
+                for expect in expects {
+                    match *expect {
+                        Expect::Strict => element.insert(Expect::Strict),
+                        Expect::Slot(slot) => element.insert(slot_expect(
+                            self.array_element(Some(slot))
+                                .or_else(|| self.array_element(Some(*ty))),
+                        )),
+                        Expect::None => {
+                            element.insert(slot_expect(self.array_element(Some(*ty))));
+                        }
+                    }
+                }
+                for item in elements {
+                    self.check_expr_all(item, &element.list);
                 }
             }
             HirExpr::Closure {
@@ -829,19 +1037,25 @@ impl RetypedReceiverUseCheck<'_> {
                 self.check_expr(callee, Expect::None);
             }
             HirExpr::OptionalChain { base, .. } => self.check_expr(base, Expect::None),
-            HirExpr::TypeAssertion { expr, target, .. } => match expect {
-                Expect::Strict => self.check_expr(expr, Expect::Strict),
-                Expect::None => self.check_expr(expr, Expect::Slot(*target)),
-                Expect::Slot(slot) if slot == *target => {
-                    self.check_expr(expr, Expect::Slot(*target));
+            HirExpr::TypeAssertion { expr, target, .. } => {
+                let mut operand = ExpectSet::default();
+                for expect in expects {
+                    match *expect {
+                        Expect::Strict => operand.insert(Expect::Strict),
+                        Expect::None => operand.insert(Expect::Slot(*target)),
+                        Expect::Slot(slot) => {
+                            operand.insert(Expect::Slot(*target));
+                            if slot != *target {
+                                operand.insert(Expect::Slot(slot));
+                            }
+                        }
+                    }
                 }
-                Expect::Slot(slot) => {
-                    self.check_expr_against_both(expr, Expect::Slot(*target), Expect::Slot(slot));
-                }
-            },
+                self.check_expr_all(expr, &operand.list);
+            }
             HirExpr::Assignment { target, value, .. } => {
                 self.check_expr(target, Expect::None);
-                self.check_assignment_value(target, value);
+                self.check_assignment_value(target, value, expects);
             }
             HirExpr::CompoundUpdate { target, rhs, .. } => {
                 self.check_expr(target, Expect::None);
@@ -850,8 +1064,11 @@ impl RetypedReceiverUseCheck<'_> {
             HirExpr::Sequence { exprs, .. } => {
                 let last = exprs.len().saturating_sub(1);
                 for (index, item) in exprs.iter().enumerate() {
-                    let item_expected = if index == last { expect } else { Expect::None };
-                    self.check_expr(item, item_expected);
+                    if index == last {
+                        self.check_expr_all(item, expects);
+                    } else {
+                        self.check_expr(item, Expect::None);
+                    }
                 }
             }
             HirExpr::Import { source, .. } => self.check_expr(source, Expect::None),

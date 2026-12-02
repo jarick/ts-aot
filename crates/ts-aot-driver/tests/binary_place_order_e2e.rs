@@ -241,8 +241,10 @@ fn operands_that_never_interfere_gain_no_temporary() {
     let rust = emit("binary_place_order_control", CONTROL_SOURCE);
     let body = function_body(&rust, "control");
     assert!(
-        body.contains("->i64{returna+b;}"),
-        "the sum must stay inline; got:\n{body}"
+        body.contains(
+            "->i64{returnts_aot_runtime::__ts_aot_array_integer_element_from::<i64,i128>(((a)asi128)+((b)asi128));}"
+        ),
+        "the checked `i64` sum must stay inline; got:\n{body}"
     );
     assert!(
         !body.contains("let") && !body.contains("__tmp"),

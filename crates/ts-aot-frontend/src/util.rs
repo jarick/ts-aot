@@ -286,7 +286,10 @@ fn destructure(
                 };
                 let index = HirExpr::Index {
                     owner: Box::new(base.clone()),
-                    index: Box::new(HirExpr::Int(i64::try_from(i).unwrap_or(i64::MAX), span)),
+                    index: Box::new(HirExpr::Int(
+                        i128::try_from(i).unwrap_or(i128::from(i64::MAX)),
+                        span,
+                    )),
                     ty: element_ty,
                     span,
                 };

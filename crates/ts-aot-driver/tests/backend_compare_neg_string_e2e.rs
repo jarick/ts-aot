@@ -41,6 +41,47 @@ fn messages(source: &str) -> String {
         .join("\n")
 }
 
+fn assert_composite_negation_widening(flat: &str, rust: &str) {
+    assert!(
+        flat.contains("->f64{return-((((a)asf64)+((b)asf64)));}"),
+        "a negation of a composite expression must widen both operands to `f64` before the \
+         negation; got:\n{rust}"
+    );
+    assert!(
+        flat.contains("->f64{return-((((a)asf64)*((b)asf64)));}"),
+        "a negated product must widen both operands to `f64` before the multiplication; got:\n{rust}"
+    );
+    assert!(
+        flat.contains("->f64{return-((((a)asf64)+((b)asf64)))+0.5;}"),
+        "the negated sum inside a wider `f64` expression must stay in `f64`; got:\n{rust}"
+    );
+    assert!(
+        flat.contains("->f64{return(1.5+-(((a)asf64)))+-(((a)asf64));}"),
+        "each `-a` feeding a `number` sum must negate the `f64` value; got:\n{rust}"
+    );
+    assert!(
+        flat.contains("->f64{return(((a)asf64)+((b)asf64));}"),
+        "an `i64` binary expression returned as `number` must widen both operands to `f64`; \
+         got:\n{rust}"
+    );
+    assert!(
+        flat.contains("->f64{return-(((y)asf64));}"),
+        "`-y` on an `i64` local must widen to `f64` before the negation; got:\n{rust}"
+    );
+    assert!(
+        flat.contains("->f64{return-(((o.v.borrow().clone())asf64));}"),
+        "`-o.v` on an `i64` field must widen to `f64` before the negation; got:\n{rust}"
+    );
+    assert!(
+        flat.contains("->f64{return-(((id(__ctx,a))asf64));}"),
+        "`-id(a)` on an `i64` call must widen to `f64` before the negation; got:\n{rust}"
+    );
+    assert!(
+        !flat.contains("(a+b)"),
+        "no sum may stay in the `i64` domain when the destination is `number`; got:\n{rust}"
+    );
+}
+
 #[test]
 fn strict_equality_of_two_optionals_with_the_same_inner_type_keeps_the_option_comparison() {
     const SOURCE: &str = "export function cmp(a: number | null, b: number | null): boolean { return a === b; } \
@@ -162,6 +203,39 @@ fn main() {
     assert_eq!(backend_compare_neg_string::add(&ctx, 2, 3), 5.0);
     assert_eq!(backend_compare_neg_string::negLocal(&ctx, 5), -5.0);
     assert_eq!(
+        backend_compare_neg_string::neg(&ctx, 4611686018427387904, 4611686018427387904),
+        -9223372036854775808.0
+    );
+    assert_eq!(backend_compare_neg_string::neg(&ctx, -5, 3), 2.0);
+    assert_eq!(
+        backend_compare_neg_string::neg(&ctx, i64::MIN, 0),
+        9223372036854775808.0
+    );
+    assert_eq!(
+        backend_compare_neg_string::negMul(&ctx, 4611686018427387904, 4611686018427387904),
+        -2.1267647932558654e37
+    );
+    assert_eq!(
+        backend_compare_neg_string::negMul(&ctx, 2147483648, 4294967296),
+        -9223372036854775808.0
+    );
+    assert_eq!(
+        backend_compare_neg_string::negSumHalf(&ctx, 4611686018427387904, 4611686018427387904),
+        -9223372036854775808.0
+    );
+    assert_eq!(
+        backend_compare_neg_string::neg2(&ctx, i64::MIN),
+        18446744073709551616.0
+    );
+    assert_eq!(
+        backend_compare_neg_string::negLocal(&ctx, i64::MIN),
+        9223372036854775808.0
+    );
+    assert_eq!(
+        backend_compare_neg_string::add(&ctx, 4611686018427387904, 4611686018427387904),
+        9223372036854775808.0
+    );
+    assert_eq!(
         backend_compare_neg_string::negField(
             &ctx,
             backend_compare_neg_string::Box {
@@ -178,26 +252,7 @@ fn main() {
 "#;
     let rust = rust_of(SOURCE);
     let flat = norm(&rust);
-    assert!(
-        flat.contains("((-((a+b)))asf64)"),
-        "a negation of a composite expression must be cast to `f64`; got:\n{rust}"
-    );
-    assert!(
-        flat.contains("((a+b)asf64)"),
-        "an `i64` binary expression returned as `number` must be cast to `f64`; got:\n{rust}"
-    );
-    assert!(
-        flat.contains("((-(y))asf64)"),
-        "`-y` on an `i64` local must still be cast; got:\n{rust}"
-    );
-    assert!(
-        flat.contains("((-(o.v.borrow().clone()))asf64)"),
-        "`-o.v` on an `i64` field must still be cast; got:\n{rust}"
-    );
-    assert!(
-        flat.contains("((-(id(__ctx,a)))asf64)"),
-        "`-id(a)` on an `i64` call must still be cast; got:\n{rust}"
-    );
+    assert_composite_negation_widening(&flat, &rust);
     check_generated_crate("backend_compare_neg_string", &rust);
 
     let stdout = run_generated_crate("backend_compare_neg_string", &rust, MAIN);
