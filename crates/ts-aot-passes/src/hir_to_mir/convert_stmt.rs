@@ -83,7 +83,7 @@ impl ExprConverter {
         declared
     }
 
-    fn check_declared_nullish_write(
+    pub(super) fn check_declared_nullish_write(
         &self,
         value: &HirExpr,
         target_ty: TypeId,
@@ -411,6 +411,7 @@ impl ExprConverter {
                     continue_flag,
                     0,
                     &continue_count,
+                    false,
                 ));
                 inner_stmts.push(MirStmt::Break);
 
@@ -493,6 +494,7 @@ impl ExprConverter {
                     continue_flag,
                     0,
                     &continue_count,
+                    false,
                 ));
                 inner_stmts.push(MirStmt::Break);
 
@@ -1086,11 +1088,15 @@ fn rewrite_break_continue_for_loop(
     continue_flag_local: LocalId,
     switch_depth: usize,
     continue_count: &std::cell::Cell<u32>,
+    in_finally: bool,
 ) -> Vec<MirStmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
         match s {
             MirStmt::Continue => {
+                if in_finally {
+                    out.push(assign_bool(is_break_local, false));
+                }
                 if switch_depth > 0 {
                     continue_count.set(continue_count.get() + 1);
                     out.push(assign_bool(continue_flag_local, true));
@@ -1112,6 +1118,7 @@ fn rewrite_break_continue_for_loop(
                     continue_flag_local,
                     switch_depth,
                     continue_count,
+                    in_finally,
                 );
                 let new_else = else_block.map(|b| MirBlock {
                     stmts: rewrite_break_continue_for_loop(
@@ -1120,6 +1127,7 @@ fn rewrite_break_continue_for_loop(
                         continue_flag_local,
                         switch_depth,
                         continue_count,
+                        in_finally,
                     ),
                 });
                 out.push(MirStmt::If {
@@ -1147,6 +1155,7 @@ fn rewrite_break_continue_for_loop(
                                     continue_flag_local,
                                     switch_depth + 1,
                                     continue_count,
+                                    in_finally,
                                 ),
                             },
                         }
@@ -1159,6 +1168,7 @@ fn rewrite_break_continue_for_loop(
                         continue_flag_local,
                         switch_depth + 1,
                         continue_count,
+                        in_finally,
                     ),
                 });
                 let has_continue = continue_count.get() > before;
@@ -1188,6 +1198,7 @@ fn rewrite_break_continue_for_loop(
                         continue_flag_local,
                         switch_depth,
                         continue_count,
+                        in_finally,
                     ),
                 };
                 let new_catch = catch.map(|c| MirBlock {
@@ -1197,6 +1208,7 @@ fn rewrite_break_continue_for_loop(
                         continue_flag_local,
                         switch_depth,
                         continue_count,
+                        in_finally,
                     ),
                 });
                 let new_finally = finally.map(|f| MirBlock {
@@ -1206,6 +1218,7 @@ fn rewrite_break_continue_for_loop(
                         continue_flag_local,
                         switch_depth,
                         continue_count,
+                        true,
                     ),
                 });
                 out.push(MirStmt::Try {

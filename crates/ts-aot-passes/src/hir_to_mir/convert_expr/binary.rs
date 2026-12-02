@@ -6,6 +6,7 @@ use ts_aot_ir_mir::{BinaryOp, MirBlock, MirExpr, MirPlace, MirStmt, RuntimeOp};
 
 use crate::PassContext;
 use crate::hir_to_mir::convert_expr::call::is_numeric_type;
+use crate::hir_to_mir::convert_expr::extras::optional_index_read;
 use crate::hir_to_mir::convert_expr::util::{
     has_potential_side_effects, hir_expr_type_id, is_place, mir_expr_ty,
 };
@@ -18,6 +19,20 @@ fn logical_op_name(op: HirBinaryOp) -> &'static str {
         HirBinaryOp::And => "&&",
         HirBinaryOp::Coalesce => "??",
         _ => "||",
+    }
+}
+
+const DELETE_DIAG: &str = "E0423";
+
+const IN_OBJECT_DIAG: &str = "E0426";
+
+fn is_undeletable_place(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::Index { owner, .. } | HirExpr::Field { owner, .. } => {
+            !matches!(owner.as_ref(), HirExpr::OptionalChain { .. })
+        }
+        HirExpr::Local { .. } | HirExpr::Global { .. } => true,
+        _ => false,
     }
 }
 
@@ -506,7 +521,7 @@ fn hir_expr_may_reassign(expr: &HirExpr) -> bool {
     }
 }
 
-fn hir_expr_contains_call(expr: &HirExpr) -> bool {
+pub(super) fn hir_expr_contains_call(expr: &HirExpr) -> bool {
     match expr {
         HirExpr::DefaultConstruct { .. } => true,
         HirExpr::Call { .. }
@@ -813,6 +828,23 @@ impl ExprConverter {
         }
         match op {
             HirBinaryOp::In => {
+                let rhs_ty = self.operand_static_ty(rhs, types);
+                if matches!(
+                    rhs_ty.and_then(|ty| types.resolve(ty)),
+                    Some(Type::Struct { .. })
+                ) {
+                    ctx.error(
+                        IN_OBJECT_DIAG,
+                        "`in` on an AOT struct cannot be decided: the struct always owns every \
+                         declared field, so a declared field is always present even when its value \
+                         is `undefined`, while JavaScript's `in` also consults the prototype chain \
+                         and would find `toString` and the other Object.prototype members; test a \
+                         declared field against `undefined`, or use an array whose keys the target \
+                         can enumerate"
+                            .to_owned(),
+                        rhs.span(),
+                    );
+                }
                 let (lhs_mir, rhs_mir) = self.convert_binary_operands(
                     lhs,
                     rhs,
@@ -1288,18 +1320,54 @@ impl ExprConverter {
             }
             _ => {}
         }
-        let lhs_hir_ty = known_type(hir_expr_type_id(lhs), types);
-        let left_mir = self.convert_without_expected(
-            lhs,
-            out,
-            shared_struct_ids,
-            shared_next_struct,
-            types,
-            ctx,
-        );
-        let lhs_ty = lhs_hir_ty
-            .or_else(|| self.mir_expr_static_ty(&left_mir, types))
-            .or_else(|| self.hir_static_ty(lhs, types));
+        let optional_index = optional_index_read(lhs, types);
+        let (left_mir, lhs_ty) = if let Some((owner, index, read_ty, op)) = optional_index {
+            let saved_expected = self.expected_ty;
+            self.expected_ty = None;
+            let owner_mir = self.convert_expr(
+                owner,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            );
+            let checkpoint = out.len();
+            let index_mir = self.convert_array_index(
+                index,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            );
+            let owner_mir =
+                self.snapshot_receiver_before_index(owner_mir, owner, checkpoint, out, types);
+            self.expected_ty = saved_expected;
+            let dest = self.fresh_local();
+            self.push_temp_local(dest, read_ty);
+            out.push(MirStmt::Runtime {
+                op,
+                args: vec![owner_mir, index_mir],
+                dest: Some(dest),
+                ty: read_ty,
+                target_ty: None,
+            });
+            (MirExpr::Local(dest), Some(read_ty))
+        } else {
+            let left_mir = self.convert_without_expected(
+                lhs,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            );
+            let lhs_ty = known_type(hir_expr_type_id(lhs), types)
+                .or_else(|| self.mir_expr_static_ty(&left_mir, types))
+                .or_else(|| self.hir_static_ty(lhs, types));
+            (left_mir, lhs_ty)
+        };
         let lhs_ty = self.nullable_mir_type(lhs_ty, &left_mir, types);
         let parameter_abi_read =
             matches!(lhs, HirExpr::Local { id, .. } if self.param_locals.contains(id));
@@ -1517,7 +1585,17 @@ impl ExprConverter {
                     let target = optional_value_ty(inner, types);
                     literal_fits(rhs, target, types) && int_literal_fits(Some(rhs), target, types)
                 }
-                None => true,
+                None => match rhs {
+                    HirExpr::Unary {
+                        op: HirUnaryOp::Neg,
+                        expr: operand,
+                        ..
+                    } if is_literal(operand) => {
+                        let target = optional_value_ty(inner, types);
+                        literal_fits(operand, target, types)
+                    }
+                    _ => true,
+                },
                 Some(ty) => {
                     rhs_resolved.is_none()
                         || matches!(types.resolve(ty), Some(Type::Error))
@@ -2427,6 +2505,19 @@ impl ExprConverter {
                 MirExpr::Unit
             }
             HirUnaryOp::Delete => {
+                if is_undeletable_place(expr) {
+                    ctx.error(
+                        DELETE_DIAG,
+                        "`delete` on a property, an indexed element, or a binding cannot be \
+                         represented in this AOT target: JavaScript removes the key and leaves a \
+                         hole, but the AOT array is a dense vector that cannot hold a hole, and an \
+                         AOT struct always owns every declared field, so the value would stay \
+                         readable and `Object.keys` and `in` would still report the key; the target \
+                         refuses instead of returning a result it cannot produce"
+                            .to_owned(),
+                        expr.span(),
+                    );
+                }
                 let inner =
                     self.convert_expr(expr, out, shared_struct_ids, shared_next_struct, types, ctx);
                 if has_potential_side_effects(&inner) {

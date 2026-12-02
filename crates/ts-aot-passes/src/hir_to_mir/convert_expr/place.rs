@@ -176,6 +176,7 @@ impl ExprConverter {
     ) -> MirExpr {
         match expr {
             MirExpr::Local(id) => MirExpr::Local(id),
+            MirExpr::Global(name) => MirExpr::Global(name),
             MirExpr::Field { base, field, ty } => {
                 let new_base = self.ensure_mir_expr_pure_components(*base, out);
                 MirExpr::Field {

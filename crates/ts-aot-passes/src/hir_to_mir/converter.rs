@@ -6,15 +6,31 @@ use ts_aot_core::{
 };
 use ts_aot_ir_hir::{HirCallee, HirClass, HirDecl, HirExpr, HirProgram};
 
-use ts_aot_ir_mir::{MirExpr, MirLocalDecl};
+use ts_aot_ir_mir::{MirExpr, MirLocalDecl, MirStmt};
 
 use crate::PassContext;
+use crate::hir_to_mir::convert_expr::rebind::{GlobalWriteSummary, RebindContext, RebindFacts};
 use crate::hir_to_mir::{PLACEHOLDER_FUNCTION, qualified_name};
+
+pub(crate) struct ClassAllocTarget<'a> {
+    pub(crate) struct_id: StructId,
+    pub(crate) out: &'a mut Vec<MirStmt>,
+    pub(crate) shared_struct_ids: &'a mut HashMap<TypeId, StructId>,
+    pub(crate) shared_next_struct: &'a mut u32,
+}
 
 enum RecordedCallee {
     Declared(Atom),
     Method(Atom),
 }
+
+const FIELD_INIT_THROWS_MARKER: &str = "__ts_aot_field_init_throws";
+
+pub(super) type RebindSources = (
+    Arc<HirProgram>,
+    Arc<HashMap<Atom, FunctionId>>,
+    Arc<HashMap<FunctionId, GlobalWriteSummary>>,
+);
 
 fn resolve_free_function(
     namespace_path: &[String],
@@ -39,6 +55,7 @@ pub(super) fn module_throws(program: &HirProgram, types: &mut TypeTable) -> Hash
         declarations: &'a HashMap<Atom, TypeId>,
         types: &'a TypeTable,
         namespace_path: &'a [String],
+        include_field_inits: bool,
     }
     impl Visitor for Callees<'_> {
         fn visit_stmt(&mut self, stmt: &ts_aot_ir_hir::HirStmt) {
@@ -64,6 +81,14 @@ pub(super) fn module_throws(program: &HirProgram, types: &mut TypeTable) -> Hash
             if let HirExpr::New { ty, .. } = expr
                 && let Some(class) = self.class_keys.get(&unwrap_optional_ty(*ty, self.types))
             {
+                if self.include_field_inits {
+                    self.out.push(RecordedCallee::Declared(
+                        crate::hir_to_mir::program::extend_qualified(
+                            class,
+                            FIELD_INIT_THROWS_MARKER,
+                        ),
+                    ));
+                }
                 self.out.push(RecordedCallee::Declared(
                     crate::hir_to_mir::program::extend_qualified(class, "constructor"),
                 ));
@@ -154,11 +179,13 @@ pub(super) fn module_throws(program: &HirProgram, types: &mut TypeTable) -> Hash
 
     fn collect(
         decls: &[HirDecl],
+        root_decls: &[HirDecl],
         namespace_path: &mut Vec<String>,
         explicit: &mut HashMap<Atom, TypeId>,
         callees: &mut Vec<(Atom, Vec<RecordedCallee>)>,
         class_keys: &HashMap<TypeId, Atom>,
         returns: &HashMap<Atom, TypeId>,
+        field_inits: &HashMap<TypeId, Vec<(Atom, ts_aot_ir_hir::HirExpr)>>,
         types: &mut TypeTable,
     ) {
         for decl in decls {
@@ -186,6 +213,7 @@ pub(super) fn module_throws(program: &HirProgram, types: &mut TypeTable) -> Hash
                         declarations: returns,
                         types,
                         namespace_path,
+                        include_field_inits: false,
                     };
                     visitor.visit_block(&f.body);
                     callees.push((key, visitor.out));
@@ -220,20 +248,43 @@ pub(super) fn module_throws(program: &HirProgram, types: &mut TypeTable) -> Hash
                             declarations: returns,
                             types,
                             namespace_path,
+                            include_field_inits: false,
                         };
                         visitor.visit_block(&method.body);
                         callees.push((key, visitor.out));
+                    }
+                    let field_init_key = crate::hir_to_mir::program::extend_qualified(
+                        &class_key,
+                        FIELD_INIT_THROWS_MARKER,
+                    );
+                    let mut inits_visitor = Callees {
+                        out: Vec::new(),
+                        class_keys,
+                        declarations: returns,
+                        types,
+                        namespace_path,
+                        include_field_inits: true,
+                    };
+                    let mut has_inits = false;
+                    for (_, init) in class_field_init_chain(root_decls, field_inits, c) {
+                        has_inits = true;
+                        inits_visitor.visit_expr(&init);
+                    }
+                    if has_inits {
+                        callees.push((field_init_key, inits_visitor.out));
                     }
                 }
                 HirDecl::Namespace { name, members } => {
                     namespace_path.push(name.as_str().to_owned());
                     collect(
                         members,
+                        root_decls,
                         namespace_path,
                         explicit,
                         callees,
                         class_keys,
                         returns,
+                        field_inits,
                         types,
                     );
                     namespace_path.pop();
@@ -252,11 +303,13 @@ pub(super) fn module_throws(program: &HirProgram, types: &mut TypeTable) -> Hash
     let mut namespace_path = Vec::new();
     collect(
         &program.declarations,
+        &program.declarations,
         &mut namespace_path,
         &mut explicit,
         &mut callees,
         &class_keys,
         &returns,
+        &program.class_field_inits,
         types,
     );
     let class_names: HashSet<&str> = class_keys.values().map(|name| name.as_str()).collect();
@@ -352,6 +405,8 @@ pub struct ExprConverter {
     pub(super) local_names: HashMap<LocalId, Atom>,
     pub(super) function_remap: HashMap<FunctionId, FunctionId>,
     pub(super) name_to_function: Arc<HashMap<Atom, FunctionId>>,
+    pub(super) function_globals: Arc<HashMap<FunctionId, GlobalWriteSummary>>,
+    pub(super) rebind_facts: RebindFacts,
     pub(super) function_params: Arc<HashMap<FunctionId, Vec<(TypeId, bool)>>>,
     pub(super) program: Arc<HirProgram>,
     pub(super) namespace_path: Vec<String>,
@@ -372,7 +427,12 @@ pub struct ExprConverter {
     pub(super) throws_by_name: OnceLock<HashMap<Atom, TypeId>>,
     pub(super) current_throws: Option<TypeId>,
     pub(super) try_depth: u32,
+    pub(super) self_param: Option<LocalId>,
     pub(super) nullish_fixed_locals: HashSet<LocalId>,
+    pub(super) class_alloc_in_progress: Vec<TypeId>,
+    pub(super) class_alloc_helpers: HashMap<TypeId, FunctionId>,
+    pub(super) class_alloc_helper_requests: Vec<(TypeId, StructId, Vec<String>)>,
+    pub(super) next_class_alloc_helper_id: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -400,6 +460,8 @@ impl ExprConverter {
             local_names: HashMap::new(),
             function_remap: remap,
             name_to_function: Arc::new(HashMap::new()),
+            function_globals: Arc::new(HashMap::new()),
+            rebind_facts: RebindFacts::default(),
             function_params: Arc::new(HashMap::new()),
             program: Arc::new(HirProgram::new(ModuleId::from_raw(0))),
             namespace_path: Vec::new(),
@@ -420,7 +482,12 @@ impl ExprConverter {
             throws_by_name: OnceLock::new(),
             current_throws: None,
             try_depth: 0,
+            self_param: None,
             nullish_fixed_locals: HashSet::new(),
+            class_alloc_in_progress: Vec::new(),
+            class_alloc_helpers: HashMap::new(),
+            class_alloc_helper_requests: Vec::new(),
+            next_class_alloc_helper_id: u32::MAX / 2,
         }
     }
 
@@ -478,6 +545,37 @@ impl ExprConverter {
         self.current_throws = throws;
     }
 
+    pub(super) fn class_alloc_helper(&mut self, ty: TypeId, struct_id: StructId) -> FunctionId {
+        if let Some(&id) = self.class_alloc_helpers.get(&ty) {
+            return id;
+        }
+        let id = FunctionId::from_raw(self.next_class_alloc_helper_id);
+        self.next_class_alloc_helper_id = self.next_class_alloc_helper_id.saturating_add(1);
+        self.class_alloc_helpers.insert(ty, id);
+        self.class_alloc_helper_requests
+            .push((ty, struct_id, self.namespace_path.clone()));
+        id
+    }
+
+    pub(super) fn class_key_for_ty(&mut self, ty: TypeId) -> Option<Atom> {
+        let class_index = self
+            .class_index
+            .get_or_init(|| build_class_index(&self.program.declarations));
+        let path = class_index.get(&ty)?.clone();
+        qualified_class_at_path(&self.program.declarations, &path)
+    }
+
+    pub(super) fn class_field_init_throws(
+        &mut self,
+        ty: TypeId,
+        types: &mut TypeTable,
+    ) -> Option<TypeId> {
+        let key = self.class_key_for_ty(ty)?;
+        self.ensure_throws_types(types);
+        let marker = crate::hir_to_mir::program::extend_qualified(&key, FIELD_INIT_THROWS_MARKER);
+        self.function_throws(&marker)
+    }
+
     pub(super) fn global_decl_type(&self, name: &Atom) -> Option<TypeId> {
         let map = self.global_types.get_or_init(|| {
             let mut map = HashMap::new();
@@ -515,6 +613,35 @@ impl ExprConverter {
 
     pub(super) fn take_temp_locals(&mut self) -> Vec<MirLocalDecl> {
         std::mem::take(&mut self.temp_locals)
+    }
+
+    pub(super) fn rebuild_rebind_facts(
+        &mut self,
+        body: &[ts_aot_ir_hir::HirStmt],
+        types: &TypeTable,
+    ) {
+        let program = Arc::clone(&self.program);
+        let name_to_function = Arc::clone(&self.name_to_function);
+        let function_globals = Arc::clone(&self.function_globals);
+        let facts = {
+            let rebind_ctx = RebindContext {
+                program: &program,
+                name_to_function: &name_to_function,
+                function_globals: &function_globals,
+                types,
+                self_param: self.self_param,
+            };
+            RebindFacts::build(body, &rebind_ctx)
+        };
+        self.rebind_facts = facts;
+    }
+
+    pub(super) fn rebind_sources(&self) -> RebindSources {
+        (
+            Arc::clone(&self.program),
+            Arc::clone(&self.name_to_function),
+            Arc::clone(&self.function_globals),
+        )
     }
 
     pub(super) fn push_temp_local(&mut self, id: LocalId, ty: TypeId) {
@@ -628,6 +755,7 @@ impl ExprConverter {
         self.current_call_type_args.clear();
         self.current_return_ty = None;
         self.expected_ty = None;
+        self.self_param = None;
         self.nullish_fixed_locals.clear();
         self.seed_params(param_ids);
     }
@@ -801,7 +929,10 @@ impl ExprConverter {
             );
             return placeholder;
         };
-        if matches!(types.resolve(ty), Some(Type::AsyncGenYield { .. })) {
+        if matches!(
+            types.resolve(ty),
+            Some(Type::AsyncGenYield { .. } | Type::GeneratorResult { .. })
+        ) {
             return match field_name.as_str() {
                 "value" => FieldId::from_raw(0),
                 "done" => FieldId::from_raw(1),
@@ -984,6 +1115,25 @@ pub(crate) fn index_decl(decl: &HirDecl, path: ClassPath, index: &mut HashMap<Ty
     }
 }
 
+fn qualified_class_at_path(declarations: &[HirDecl], path: &ClassPath) -> Option<Atom> {
+    let (first, rest) = path.0.split_first()?;
+    let mut current = declarations.get(*first)?;
+    let mut namespaces: Vec<String> = Vec::new();
+    for &idx in rest {
+        match current {
+            HirDecl::Namespace { name, members } => {
+                namespaces.push(name.as_str().to_owned());
+                current = members.get(idx)?;
+            }
+            _ => return None,
+        }
+    }
+    match current {
+        HirDecl::Class(c) => Some(qualified_name(&namespaces, c.name.as_str())),
+        _ => None,
+    }
+}
+
 pub(crate) fn class_at_path(declarations: &[HirDecl], path: ClassPath) -> Option<&HirClass> {
     let (first, rest) = path.0.split_first()?;
     let mut current = declarations.get(*first)?;
@@ -997,6 +1147,39 @@ pub(crate) fn class_at_path(declarations: &[HirDecl], path: ClassPath) -> Option
         HirDecl::Class(c) => Some(c),
         _ => None,
     }
+}
+
+pub(crate) fn class_field_init_chain(
+    declarations: &[HirDecl],
+    field_inits: &HashMap<TypeId, Vec<(Atom, HirExpr)>>,
+    class: &HirClass,
+) -> Vec<(Atom, HirExpr)> {
+    let mut layers: Vec<Vec<(Atom, HirExpr)>> = Vec::new();
+    let mut visited: HashSet<TypeId> = HashSet::new();
+    let mut current: Option<&HirClass> = Some(class);
+    while let Some(current_class) = current {
+        if !visited.insert(current_class.ty) {
+            break;
+        }
+        let mut layer: Vec<(Atom, HirExpr)> = Vec::new();
+        for key in [Some(current_class.ty), current_class.pre_pass_ty] {
+            let Some(inits) = key.and_then(|key| field_inits.get(&key)) else {
+                continue;
+            };
+            layer.extend(inits.iter().cloned());
+        }
+        layers.push(layer);
+        current = current_class.extends.as_ref().and_then(|parent| {
+            crate::hir_to_mir::convert_expr::rebind::find_class_by_name(
+                declarations,
+                &mut Vec::new(),
+                parent,
+            )
+            .map(|(parent_class, _)| parent_class)
+        });
+    }
+    layers.reverse();
+    layers.into_iter().flatten().collect()
 }
 
 #[cfg(test)]

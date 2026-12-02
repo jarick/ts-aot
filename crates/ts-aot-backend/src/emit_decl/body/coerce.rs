@@ -590,6 +590,18 @@ fn numeric_coerce_from_source_ty(
     }
 }
 
+pub(super) fn generator_item_coerce(
+    expr: &MirExpr,
+    tokens: TokenStream,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<TokenStream, BackendError> {
+    let target = body_ctx.return_type_id();
+    let tokens = numeric_coerce(expr, tokens, target, ctx, emit_env, body_ctx);
+    optional_coerce(expr, tokens, target, ctx, emit_env, body_ctx, false)
+}
+
 pub(crate) fn emit_float(value: f64) -> TokenStream {
     if value.is_nan() {
         quote!(f64::NAN)

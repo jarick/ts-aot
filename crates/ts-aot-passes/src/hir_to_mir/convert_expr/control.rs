@@ -2,10 +2,13 @@ use std::collections::HashMap;
 
 use ts_aot_core::{LocalId, NullishKinds, Span, StructId, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{HirBinaryOp, HirExpr, HirUnaryOp};
-use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirStmt};
+use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirStmt, RuntimeOp};
 
 use crate::PassContext;
+use crate::hir_to_mir::convert_expr::binary::hir_expr_contains_call;
+use crate::hir_to_mir::convert_expr::owner_is_array;
 use crate::hir_to_mir::convert_expr::place::{mir_expr_to_place, mir_place_to_expr};
+use crate::hir_to_mir::convert_expr::rebind::RebindContext;
 use crate::hir_to_mir::convert_expr::util::{
     has_potential_side_effects, hir_expr_type_id, is_pure_place, mir_expr_ty,
 };
@@ -406,6 +409,21 @@ impl ExprConverter {
             }));
             return MirExpr::Local(value_temp);
         }
+        if let Some(mir) = self.convert_array_length_assignment(
+            target,
+            value,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        ) {
+            return mir;
+        }
+        if self.index_write_may_reassign_receiver(target, Some(value), types) {
+            self.reject_reassignable_index_receiver(target, ctx);
+            return MirExpr::Unit;
+        }
         let rhs_ty = hir_expr_type_id(value).unwrap_or(ty);
         let target_ty = self.assignment_target_ty(target, ty, types);
         if !check_assignment_value(value, rhs_ty, target_ty, types, target.span(), ctx, self) {
@@ -471,6 +489,233 @@ impl ExprConverter {
         }
         MirExpr::Local(value_temp)
     }
+
+    fn array_length_owner<'a>(
+        &self,
+        target: &'a HirExpr,
+        types: &TypeTable,
+    ) -> Option<&'a HirExpr> {
+        let HirExpr::Field {
+            owner, field_name, ..
+        } = target
+        else {
+            return None;
+        };
+        if field_name.as_str() != "length" {
+            return None;
+        }
+        let owner_ty = match owner.as_ref() {
+            HirExpr::Global { name, .. } => self.global_decl_type(name),
+            _ => hir_expr_type_id(owner),
+        }?;
+        matches!(types.resolve(owner_ty), Some(Type::Array { .. })).then_some(owner.as_ref())
+    }
+
+    fn convert_array_length_receiver(
+        &mut self,
+        owner: &HirExpr,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> MirExpr {
+        let receiver = self.convert_expr(
+            owner,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        if is_pure_place(&receiver) {
+            receiver
+        } else {
+            MirExpr::Local(self.materialize_non_place(receiver, out))
+        }
+    }
+
+    fn convert_array_length_assignment(
+        &mut self,
+        target: &HirExpr,
+        value: &HirExpr,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        let owner = self.array_length_owner(target, types)?;
+        let length_ty = types.intern(&Type::F64);
+        let rhs_ty = hir_expr_type_id(value).unwrap_or(length_ty);
+        if !check_assignment_value(value, rhs_ty, length_ty, types, target.span(), ctx, self) {
+            return Some(MirExpr::Unit);
+        }
+        let receiver = self.convert_array_length_receiver(
+            owner,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        let value_mir = self.convert_expr(
+            value,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        let value_temp = self.fresh_local();
+        self.push_temp_local(value_temp, length_ty);
+        out.push(MirStmt::Let {
+            local: value_temp,
+            ty: length_ty,
+            init: Some(value_mir),
+            mutable: false,
+        });
+        let dest = self.fresh_local();
+        self.push_temp_local(dest, length_ty);
+        out.push(MirStmt::Runtime {
+            op: RuntimeOp::ArraySetLen,
+            args: vec![receiver, MirExpr::Local(value_temp)],
+            dest: Some(dest),
+            ty: length_ty,
+            target_ty: None,
+        });
+        Some(MirExpr::Local(dest))
+    }
+
+    fn convert_array_length_compound_update(
+        &mut self,
+        target: &HirExpr,
+        op: HirBinaryOp,
+        rhs: &HirExpr,
+        post: bool,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        let owner = self.array_length_owner(target, types)?;
+        if matches!(
+            op,
+            HirBinaryOp::Coalesce | HirBinaryOp::And | HirBinaryOp::Or
+        ) {
+            ctx.error(
+                LOGICAL_DIAG,
+                "an array's `length` cannot be assigned conditionally: `length` is a computed \
+                 property, so a logical compound assignment to it has no place to write",
+                target.span(),
+            );
+            return Some(MirExpr::Unit);
+        }
+        let length_ty = types.intern(&Type::F64);
+        let rhs_ty = hir_expr_type_id(rhs).unwrap_or(length_ty);
+        if !check_assignment_value(rhs, rhs_ty, length_ty, types, target.span(), ctx, self) {
+            return Some(MirExpr::Unit);
+        }
+        let receiver = self.convert_array_length_receiver(
+            owner,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        let old_temp = self.fresh_local();
+        self.push_temp_local(old_temp, length_ty);
+        out.push(MirStmt::Runtime {
+            op: RuntimeOp::ArrayLen,
+            args: vec![receiver.clone()],
+            dest: Some(old_temp),
+            ty: length_ty,
+            target_ty: None,
+        });
+        let rhs_mir =
+            self.convert_expr(rhs, out, shared_struct_ids, shared_next_struct, types, ctx);
+        let new_temp = self.fresh_local();
+        self.push_temp_local(new_temp, length_ty);
+        out.push(MirStmt::Let {
+            local: new_temp,
+            ty: length_ty,
+            init: Some(MirExpr::Binary {
+                op: convert_binop(op, ctx),
+                left: Box::new(MirExpr::Local(old_temp)),
+                right: Box::new(rhs_mir),
+                ty: length_ty,
+            }),
+            mutable: false,
+        });
+        let dest = self.fresh_local();
+        self.push_temp_local(dest, length_ty);
+        out.push(MirStmt::Runtime {
+            op: RuntimeOp::ArraySetLen,
+            args: vec![receiver, MirExpr::Local(new_temp)],
+            dest: Some(dest),
+            ty: length_ty,
+            target_ty: None,
+        });
+        Some(if post {
+            MirExpr::Local(old_temp)
+        } else {
+            MirExpr::Local(dest)
+        })
+    }
+
+    fn index_write_may_reassign_receiver(
+        &self,
+        target: &HirExpr,
+        value: Option<&HirExpr>,
+        types: &TypeTable,
+    ) -> bool {
+        let HirExpr::Index { owner, index, .. } = target else {
+            return false;
+        };
+        if value.is_none() && !hir_expr_contains_call(index) {
+            return false;
+        }
+        let owner_ty = match owner.as_ref() {
+            HirExpr::Global { name, .. } => self
+                .global_decl_type(name)
+                .or_else(|| hir_expr_type_id(owner)),
+            _ => hir_expr_type_id(owner),
+        };
+        if !owner_ty.is_some_and(|ty| owner_is_array(ty, types)) {
+            return false;
+        }
+        let (program, name_to_function, function_globals) = self.rebind_sources();
+        let rebind_ctx = RebindContext {
+            program: &program,
+            name_to_function: &name_to_function,
+            function_globals: &function_globals,
+            types,
+            self_param: self.self_param,
+        };
+        self.rebind_facts
+            .index_write_may_reassign(owner, index, value, &rebind_ctx)
+    }
+
+    fn reject_reassignable_index_receiver(&self, target: &HirExpr, ctx: &mut PassContext) {
+        ctx.error(
+            "E0516",
+            "an expression in this array update may reassign the array the receiver denotes: \
+             JavaScript reads the receiver before it evaluates the index and the right-hand side, \
+             and this AOT target represents an array as a value, so once that expression reassigns \
+             the receiver its binding no longer denotes the array the update must write and the \
+             update has no sound emission. Bind the receiver into a local before the update \
+             (`const arr = receiver; arr[i] = v;`), which writes the array read before that \
+             expression and is the order this target can represent; reading the receiver back \
+             after it (`const i = f(); arr[i] = v;`) matches node only while no other binding \
+             observes the array the expression assigned, because an array assignment in this \
+             target copies the array instead of sharing it"
+                .to_owned(),
+            target.span(),
+        );
+    }
+
     pub(super) fn convert_compound_update(
         &mut self,
         target: &HirExpr,
@@ -497,6 +742,24 @@ impl ExprConverter {
             ctx,
         ) {
             return mir;
+        }
+        if let Some(mir) = self.convert_array_length_compound_update(
+            target,
+            op,
+            rhs,
+            post,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        ) {
+            return mir;
+        }
+
+        if self.index_write_may_reassign_receiver(target, Some(rhs), types) {
+            self.reject_reassignable_index_receiver(target, ctx);
+            return MirExpr::Unit;
         }
 
         let target_ty = self.assignment_target_ty(target, ty, types);

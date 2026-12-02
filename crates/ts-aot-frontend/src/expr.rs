@@ -33,6 +33,10 @@ const CLASS_VALUE_FIELD_LOGICAL_ASSIGN_CODE: &str = "E0419";
 const CLASS_VALUE_FIELD_LOGICAL_ASSIGN: &str = "logical assignment `&&=` to a class-value field is not supported here: the field is \
      not provably a class value at this point, so its truthiness test cannot be lowered soundly; \
      assign the class value with `=`, or make the field provably a class value first";
+const ARRAY_ELISION_MESSAGE: &str = "array elision is not supported in this AOT target: the dense \
+     array representation cannot represent a hole, so `[1, , 3]` would silently become \
+     `[1, undefined, 3]` and report an extra own key (`Object.keys`, `for...in`, `in`); write \
+     `undefined` explicitly if that is the intent, or build the array with a loop";
 
 fn nullish_initializer_kinds(value: &Expression<'_>) -> Option<NullishKinds> {
     match value {
@@ -369,7 +373,13 @@ fn index_element_ty(senv: &mut SkeletonEnv, owner_ty: TypeId) -> TypeId {
             };
             senv.types.intern(&Type::Optional { inner, nullish })
         }
-        Some(Type::String) => senv.types.intern(&Type::String),
+        Some(Type::String) => {
+            let inner = senv.types.intern(&Type::String);
+            senv.types.intern(&Type::Optional {
+                inner,
+                nullish: NullishKinds::UNDEFINED_ONLY,
+            })
+        }
         _ => senv.error_ty(),
     }
 }
@@ -586,6 +596,28 @@ fn type_may_be_null(ty: TypeId, types: &TypeTable) -> bool {
         }
         _ => false,
     }
+}
+
+fn contextual_fn_param_hints(
+    senv: &mut SkeletonEnv,
+    element_ty: Option<TypeId>,
+    element: &Expression<'_>,
+) -> Option<crate::param_infer::ParamHints> {
+    let element_ty = element_ty?;
+    let Some(Type::Fn { params, .. }) = senv.types.resolve(element_ty) else {
+        return None;
+    };
+    let params = params.clone();
+    let Expression::ArrowFunctionExpression(arrow) = element else {
+        return None;
+    };
+    let mut hints = crate::param_infer::ParamHints::new();
+    for (param, ty) in arrow.params.items.iter().zip(params) {
+        if let Some(name) = crate::util::binding_pattern_name(&param.pattern) {
+            hints.insert(name.to_string(), ty);
+        }
+    }
+    (!hints.is_empty()).then_some(hints)
 }
 
 impl SkeletonBuilder {
@@ -875,6 +907,7 @@ impl SkeletonBuilder {
         arrow: &oxc_ast::ast::ArrowFunctionExpression<'_>,
         scope: &mut BodyScope,
     ) -> HirExpr {
+        let contextual_hints = self.pending_fn_param_hints.take();
         if arrow.r#async {
             senv.diagnostics.push(Diagnostic::warning(
                 "E0502",
@@ -921,7 +954,7 @@ impl SkeletonBuilder {
             arrow.r#async,
             false,
         );
-        let hints = Self::infer_param_hints(
+        let mut hints = Self::infer_param_hints(
             senv,
             Some(&arrow.body),
             &arrow.params.items,
@@ -930,6 +963,11 @@ impl SkeletonBuilder {
             arrow.expression,
             Some(scope),
         );
+        if let Some(contextual) = contextual_hints {
+            for (name, ty) in contextual {
+                hints.insert(name, ty);
+            }
+        }
         let (params, extra_locals) = self.build_params_and_locals(
             senv,
             &arrow.params.items,
@@ -1463,6 +1501,16 @@ impl SkeletonBuilder {
         arr: &oxc_ast::ast::ArrayExpression<'_>,
         scope: &mut BodyScope,
     ) -> HirExpr {
+        self.walk_array_expression_with_element(senv, arr, scope, None)
+    }
+
+    pub(crate) fn walk_array_expression_with_element(
+        &mut self,
+        senv: &mut SkeletonEnv,
+        arr: &oxc_ast::ast::ArrayExpression<'_>,
+        scope: &mut BodyScope,
+        element_ty: Option<TypeId>,
+    ) -> HirExpr {
         use oxc_ast::ast::ArrayExpressionElement;
         enum RawPart {
             Literal(HirExpr),
@@ -1474,7 +1522,7 @@ impl SkeletonBuilder {
             .iter()
             .any(|el| matches!(el, ArrayExpressionElement::SpreadElement(_)));
         if !has_spread {
-            return self.walk_array_literal_simple(senv, arr, scope);
+            return self.walk_array_literal_simple(senv, arr, scope, element_ty);
         }
         let span = core_span_from_oxc(arr.span);
         let mut raw: Vec<RawPart> = Vec::new();
@@ -1560,19 +1608,25 @@ impl SkeletonBuilder {
         senv: &mut SkeletonEnv,
         arr: &oxc_ast::ast::ArrayExpression<'_>,
         scope: &mut BodyScope,
+        element_ty: Option<TypeId>,
     ) -> HirExpr {
         use oxc_ast::ast::ArrayExpressionElement;
         let mut elements = Vec::with_capacity(arr.elements.len());
         for el in &arr.elements {
             match el {
                 ArrayExpressionElement::Elision(elision) => {
-                    elements.push(HirExpr::Undefined(core_span_from_oxc(elision.span)));
+                    senv.report_unsupported("E0500", ARRAY_ELISION_MESSAGE, elision.span);
+                    elements.push(HirExpr::Unit(core_span_from_oxc(elision.span)));
                 }
                 ArrayExpressionElement::SpreadElement(_) => {
                     return HirExpr::Unit(core_span_from_oxc(arr.span));
                 }
                 el @ match_expression!(ArrayExpressionElement) => {
-                    elements.push(self.walk_expr(senv, el.to_expression(), scope));
+                    let element = el.to_expression();
+                    self.pending_fn_param_hints =
+                        contextual_fn_param_hints(senv, element_ty, element);
+                    elements.push(self.walk_expr(senv, element, scope));
+                    self.pending_fn_param_hints = None;
                 }
             }
         }
@@ -3038,7 +3092,11 @@ impl SkeletonBuilder {
                     owner
                 };
                 let prop = s.property.name.as_str();
-                let owner_ty = owner.ty();
+                let owner_ty = if owner.has_static_type() {
+                    owner.ty()
+                } else {
+                    literal_hir_ty(senv.types, &owner).unwrap_or_else(|| owner.ty())
+                };
                 let classified = match &owner {
                     HirExpr::OptionalChain { base, .. } => base.as_ref(),
                     other => other,
@@ -3278,7 +3336,12 @@ impl SkeletonBuilder {
                     owner
                 };
                 let index = self.walk_expr(senv, &computed.expression, scope);
-                let ty = index_element_ty(senv, owner.ty());
+                let owner_ty = if owner.has_static_type() {
+                    owner.ty()
+                } else {
+                    literal_hir_ty(senv.types, &owner).unwrap_or_else(|| owner.ty())
+                };
+                let ty = index_element_ty(senv, owner_ty);
                 HirExpr::Index {
                     owner: Box::new(owner),
                     index: Box::new(index),

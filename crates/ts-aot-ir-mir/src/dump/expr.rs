@@ -666,6 +666,7 @@ fn fmt_op(op: RuntimeOp) -> &'static str {
         RuntimeOp::NumberToPrecision => "number_to_precision",
         RuntimeOp::ArraySlice => "array_slice",
         RuntimeOp::ArrayIndexOf => "array_index_of",
+        RuntimeOp::ArraySetLen => "array_set_len",
     }
 }
 

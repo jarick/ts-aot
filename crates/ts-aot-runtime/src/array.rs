@@ -1,5 +1,7 @@
 use bumpalo::collections::Vec as BumpVec;
-use ts_aot_core::MAX_DENSE_ARRAY_LEN;
+use num_traits::ToPrimitive;
+use std::cmp::Ordering;
+use ts_aot_core::{MAX_DENSE_ARRAY_LEN, canonical_integer_index};
 
 use crate::arena::Ctx;
 use crate::host::__ts_aot_throw;
@@ -133,21 +135,193 @@ pub fn __ts_aot_array_get_or_default<T: Clone + Default>(arr: &[T], idx: i64) ->
 }
 
 #[must_use]
-pub fn __ts_aot_array_set<T>(arr: &mut [T], idx: i64, value: T) -> bool {
+pub fn __ts_aot_array_set<A>(arr: &mut A, idx: i64, value: A::Item) -> bool
+where
+    A: ArraySetLen,
+{
     let Ok(i) = usize::try_from(idx) else {
-        return false;
+        __ts_aot_throw(format!(
+            "RangeError: invalid array index {idx}: an AOT array index must be a non-negative \
+             integer"
+        ));
     };
-    if let Some(slot) = arr.get_mut(i) {
-        *slot = value;
-        true
-    } else {
-        false
+    let len = arr.current_len();
+    match i.cmp(&len) {
+        Ordering::Less => {
+            arr.set_item(i, value);
+            true
+        }
+        Ordering::Equal => {
+            arr.push_item(value);
+            true
+        }
+        Ordering::Greater => __ts_aot_throw(format!(
+            "RangeError: the AOT array cannot assign index {i} while its length is {len}: growing \
+             it would create holes, and the dense element type cannot represent them"
+        )),
     }
 }
 
 #[must_use]
 pub fn __ts_aot_array_len<T>(arr: &[T]) -> f64 {
     f64::from(u32::try_from(arr.len()).unwrap_or(u32::MAX))
+}
+
+pub const MAX_ARRAY_INDEX_EXCLUSIVE: f64 = 4_294_967_295.0;
+
+#[must_use]
+pub fn __ts_aot_array_index(index: f64) -> i64 {
+    if !index.is_finite()
+        || index.fract() != 0.0
+        || index < 0.0
+        || index >= MAX_ARRAY_INDEX_EXCLUSIVE
+    {
+        __ts_aot_throw(format!(
+            "TypeError: {index} is not a valid array index: JavaScript spells an array index as an \
+             integer in 0..4294967295, so a fractional, negative, NaN, or out-of-range number is a \
+             non-index property, and the dense AOT array has no properties to hold it"
+        ));
+    }
+    let Some(value) = index.to_i64() else {
+        __ts_aot_throw(format!(
+            "TypeError: {index} is not a valid array index: the AOT array index must fit an i64"
+        ));
+    };
+    value
+}
+
+const ABSENT_ARRAY_INDEX: i64 = -1;
+
+#[must_use]
+pub fn __ts_aot_array_index_or_absent(index: f64) -> i64 {
+    if !index.is_finite()
+        || index.fract() != 0.0
+        || index < 0.0
+        || index >= MAX_ARRAY_INDEX_EXCLUSIVE
+    {
+        return ABSENT_ARRAY_INDEX;
+    }
+    index.to_i64().unwrap_or(ABSENT_ARRAY_INDEX)
+}
+
+#[must_use]
+pub fn __ts_aot_array_has_index<T>(arr: &[T], index: i64) -> bool {
+    usize::try_from(index).is_ok_and(|index| index < arr.len())
+}
+
+#[must_use]
+pub fn __ts_aot_array_has_key<T>(arr: &[T], key: &JsString<'_>) -> bool {
+    let text = key.to_string_lossy();
+    if text == "length" {
+        return true;
+    }
+    match canonical_integer_index(&text) {
+        Some(index) => usize::try_from(index).is_ok_and(|index| index < arr.len()),
+        None => false,
+    }
+}
+
+pub trait ArraySetLen {
+    type Item;
+
+    fn current_len(&self) -> usize;
+
+    fn truncate_to(&mut self, len: usize);
+
+    fn push_item(&mut self, value: Self::Item);
+
+    fn set_item(&mut self, idx: usize, value: Self::Item);
+}
+
+impl<T> ArraySetLen for BumpVec<'_, T> {
+    type Item = T;
+
+    fn current_len(&self) -> usize {
+        self.len()
+    }
+
+    fn truncate_to(&mut self, len: usize) {
+        self.truncate(len);
+    }
+
+    fn push_item(&mut self, value: T) {
+        self.push(value);
+    }
+
+    fn set_item(&mut self, idx: usize, value: T) {
+        self[idx] = value;
+    }
+}
+
+impl<T> ArraySetLen for Vec<T> {
+    type Item = T;
+
+    fn current_len(&self) -> usize {
+        self.len()
+    }
+
+    fn truncate_to(&mut self, len: usize) {
+        self.truncate(len);
+    }
+
+    fn push_item(&mut self, value: T) {
+        self.push(value);
+    }
+
+    fn set_item(&mut self, idx: usize, value: T) {
+        self[idx] = value;
+    }
+}
+
+impl<A> ArraySetLen for &mut A
+where
+    A: ArraySetLen + ?Sized,
+{
+    type Item = A::Item;
+
+    fn current_len(&self) -> usize {
+        (**self).current_len()
+    }
+
+    fn truncate_to(&mut self, len: usize) {
+        (**self).truncate_to(len);
+    }
+
+    fn push_item(&mut self, value: Self::Item) {
+        (**self).push_item(value);
+    }
+
+    fn set_item(&mut self, idx: usize, value: Self::Item) {
+        (**self).set_item(idx, value);
+    }
+}
+
+fn js_array_length(len: f64) -> usize {
+    if !len.is_finite() || len < 0.0 || len.fract() != 0.0 || len >= 4_294_967_296.0 {
+        __ts_aot_throw(format!("RangeError: Invalid array length: {len}"));
+    }
+    let Some(len) = len.to_usize() else {
+        __ts_aot_throw(format!("RangeError: Invalid array length: {len}"));
+    };
+    if len >= MAX_DENSE_ARRAY_LEN as usize {
+        __ts_aot_throw(format!(
+            "RangeError: array length {len} exceeds the AOT dense-array cap of {MAX_DENSE_ARRAY_LEN}"
+        ));
+    }
+    len
+}
+
+#[must_use]
+pub fn __ts_aot_array_truncate<A: ArraySetLen>(arr: &mut A, len: f64) -> f64 {
+    let target = js_array_length(len);
+    if target > arr.current_len() {
+        __ts_aot_throw(format!(
+            "RangeError: the AOT array cannot extend to length {target}: its dense element type \
+             cannot represent holes"
+        ));
+    }
+    arr.truncate_to(target);
+    len
 }
 
 #[must_use]
@@ -192,4 +366,41 @@ pub fn __ts_aot_array_is_array<T: IsArray + ?Sized>(value: &T) -> bool {
 #[must_use]
 pub fn __ts_aot_array_is_array_false() -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{__ts_aot_array_index_or_absent, MAX_ARRAY_INDEX_EXCLUSIVE};
+
+    #[test]
+    fn a_non_canonical_float_index_maps_to_the_absent_index() {
+        for index in [
+            1.5,
+            -1.0,
+            -0.5,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e10,
+            MAX_ARRAY_INDEX_EXCLUSIVE,
+        ] {
+            assert_eq!(
+                __ts_aot_array_index_or_absent(index),
+                -1,
+                "index {index} is not a canonical array index"
+            );
+        }
+    }
+
+    #[test]
+    fn a_canonical_float_index_maps_to_its_integer() {
+        assert_eq!(__ts_aot_array_index_or_absent(0.0), 0);
+        assert_eq!(__ts_aot_array_index_or_absent(-0.0), 0);
+        assert_eq!(__ts_aot_array_index_or_absent(1.0), 1);
+        assert_eq!(__ts_aot_array_index_or_absent(2.0), 2);
+        assert_eq!(
+            __ts_aot_array_index_or_absent(4_294_967_294.0),
+            4_294_967_294
+        );
+    }
 }

@@ -371,7 +371,7 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
     let tokens = emit_decls(&prog, &types).expect("decls should emit");
     let s = norm(&tokens.to_string());
     let receiver_at = s
-        .find("grid[whichasusize]")
+        .find("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
         .expect("the receiver must select the row before the index runs");
     let index_at = s
         .find("advance(__ctx)")
@@ -380,7 +380,8 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
         .find("__ts_aot_array_get_or_default")
         .expect("the lookup must use the bound receiver and index");
     assert_eq!(
-        s.matches("grid[whichasusize]").count(),
+        s.matches("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
+            .count(),
         1,
         "the receiver must be selected exactly once, before the index can change the selection; \
          got: {s}"
@@ -477,7 +478,7 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
     let rust = tokens.to_string();
     let s = norm(&rust);
     let receiver_at = s
-        .find("grid[whichasusize]")
+        .find("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
         .expect("the receiver must select the row before the index runs");
     let index_at = s
         .find("advance(__ctx)")
@@ -493,7 +494,8 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
          got: {s}"
     );
     assert_eq!(
-        s.matches("grid[whichasusize]").count(),
+        s.matches("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
+            .count(),
         1,
         "the receiver must be selected exactly once, before the index can change the selection; \
          got: {s}"

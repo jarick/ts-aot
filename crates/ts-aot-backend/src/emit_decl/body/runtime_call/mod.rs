@@ -31,11 +31,13 @@ pub(super) fn emit_runtime_call(
         | RuntimeOp::ArrayFromMapped
         | RuntimeOp::ArrayBufferSlice
         | RuntimeOp::ArrayCreate
+        | RuntimeOp::ArrayCreateWithLen
         | RuntimeOp::ArrayConcat
         | RuntimeOp::ArrayHole
         | RuntimeOp::ArrayPush
         | RuntimeOp::ArraySet
         | RuntimeOp::ArrayLen
+        | RuntimeOp::ArraySetLen
         | RuntimeOp::ArraySlice => {
             self::arrays::emit_arrays_runtime_call(op, args, ty, target_ty, ctx, emit_env, body_ctx)
         }

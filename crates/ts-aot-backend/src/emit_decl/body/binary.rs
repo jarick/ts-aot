@@ -181,6 +181,41 @@ fn js_int32_operand(
     })
 }
 
+const OPTIONAL_ARITHMETIC_CODE: &str = "P0018";
+
+fn arithmetic_operator(op: BinaryOp) -> Option<&'static str> {
+    match op {
+        BinaryOp::Add => Some("+"),
+        BinaryOp::Sub => Some("-"),
+        BinaryOp::Mul => Some("*"),
+        BinaryOp::Div => Some("/"),
+        BinaryOp::Mod => Some("%"),
+        _ => None,
+    }
+}
+
+fn check_optional_arithmetic_operand(
+    operator: &'static str,
+    operand: &'static str,
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<(), BackendError> {
+    let is_optional = matches!(
+        value_ty(expr, ctx, emit_env, body_ctx).and_then(|ty| emit_env.types.resolve(ty)),
+        Some(Type::Optional { .. })
+    );
+    if is_optional {
+        return Err(BackendError::UnrepresentableOptionalArithmetic {
+            code: OPTIONAL_ARITHMETIC_CODE,
+            operator,
+            operand,
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn emit_binary_expr(
     op: BinaryOp,
     left: &MirExpr,
@@ -214,6 +249,17 @@ pub(super) fn emit_binary_expr(
     }
     check_optional_strict_equality_kinds(op, left, right, ctx, emit_env, body_ctx)?;
     check_optional_strict_equality_inner_types(op, left, right, ctx, emit_env, body_ctx)?;
+    if let Some(operator) = arithmetic_operator(op) {
+        check_optional_arithmetic_operand(operator, "left operand", left, ctx, emit_env, body_ctx)?;
+        check_optional_arithmetic_operand(
+            operator,
+            "right operand",
+            right,
+            ctx,
+            emit_env,
+            body_ctx,
+        )?;
+    }
     if matches!(
         op,
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq | BinaryOp::StrictNe
@@ -306,6 +352,9 @@ pub(super) fn emit_unary_expr(
     body_ctx: &BodyCtx,
 ) -> Result<TokenStream, BackendError> {
     let tokens = emit_expr(expr, ctx, emit_env, body_ctx)?;
+    if matches!(op, UnaryOp::Neg) {
+        check_optional_arithmetic_operand("-", "operand", expr, ctx, emit_env, body_ctx)?;
+    }
     Ok(match op {
         UnaryOp::Neg => quote!(-(#tokens)),
         UnaryOp::Not => quote!(!(#tokens)),

@@ -125,13 +125,13 @@ export function deferred(): number { let f = () => boom(); return 4; }
 }
 
 #[test]
-fn generator_method_shares_its_owned_receiver() {
+fn mutating_method_shares_its_owned_receiver() {
     let out = compile(
         r"
 class Counter {
     value: number = 0;
     bump(): void { this.value += 1; }
-    *values(): Generator<number> { this.bump(); yield this.value; }
+    values(): number { this.bump(); return this.value; }
 }
 ",
     );
@@ -143,9 +143,36 @@ class Counter {
         .filter(|c| !c.is_whitespace())
         .collect();
     assert!(
-        rust.contains("Counter::Counter__bump(&((self)),"),
-        "a generator method owns its receiver, so the mutating call borrows it sharedly: {rust}"
+        rust.contains("Counter::Counter__bump(&((*self)),"),
+        "a class owns its receiver, so the mutating call borrows it sharedly: {rust}"
     );
     assert!(!rust.contains("&mut((*self))"), "{rust}");
     assert!(!rust.contains("&mut(self)"), "{rust}");
+}
+
+#[test]
+fn a_generator_method_that_calls_a_method_is_refused() {
+    let out = compile(
+        r"
+class Counter {
+    value: number = 0;
+    bump(): void { this.value += 1; }
+    *values(): Generator<number> { this.bump(); yield this.value; }
+}
+",
+    );
+    assert_eq!(
+        out.diagnostics
+            .errors()
+            .find(|diagnostic| diagnostic.code.as_str() == "E0515")
+            .map(|diagnostic| diagnostic.code.as_str().to_owned()),
+        Some("E0515".to_owned()),
+        "the producer future cannot be `'static` once the body calls a method, so the generator is \
+         refused instead of emitted as Rust that does not compile: {:?}",
+        out.diagnostics
+    );
+    assert!(
+        out.rust_source.is_none(),
+        "a refused generator must not emit Rust"
+    );
 }

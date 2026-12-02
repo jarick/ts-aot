@@ -11,6 +11,76 @@ pub(super) fn loop_label(ident: &Ident) -> TokenStream {
     quote!(#apostrophe #ident)
 }
 
+fn index_needs_canonicalization(
+    index: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> bool {
+    if matches!(index, MirExpr::Int { .. }) {
+        return false;
+    }
+    value_ty(index, ctx, emit_env, body_ctx)
+        .and_then(|ty| emit_env.types.resolve(ty))
+        .is_some_and(is_numeric_type)
+}
+
+fn is_array_like_owner(
+    base: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> bool {
+    match value_ty(base, ctx, emit_env, body_ctx).and_then(|ty| emit_env.types.resolve(ty)) {
+        Some(Type::Array { .. }) => true,
+        Some(Type::Optional { inner, .. }) => {
+            matches!(emit_env.types.resolve(*inner), Some(Type::Array { .. }))
+        }
+        _ => false,
+    }
+}
+
+fn array_index_needs_canonicalization(
+    base: &MirExpr,
+    index: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> bool {
+    is_array_like_owner(base, ctx, emit_env, body_ctx)
+        && index_needs_canonicalization(index, ctx, emit_env, body_ctx)
+}
+
+pub(super) fn canonical_array_index(
+    base: &MirExpr,
+    index: &MirExpr,
+    tokens: TokenStream,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> TokenStream {
+    if array_index_needs_canonicalization(base, index, ctx, emit_env, body_ctx) {
+        quote!(ts_aot_runtime::__ts_aot_array_index((#tokens) as f64))
+    } else {
+        tokens
+    }
+}
+
+pub(super) fn read_array_index(
+    base: &MirExpr,
+    index: &MirExpr,
+    tokens: TokenStream,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> TokenStream {
+    if array_index_needs_canonicalization(base, index, ctx, emit_env, body_ctx) {
+        quote!(ts_aot_runtime::__ts_aot_array_index_or_absent((#tokens) as f64))
+    } else {
+        tokens
+    }
+}
+
 fn array_element_of(ty: TypeId, types: &TypeTable) -> Option<TypeId> {
     match types.resolve(ty) {
         Some(Type::Array { element }) => Some(*element),
@@ -197,6 +267,12 @@ pub(super) fn value_ty(
             }
         }
         MirExpr::Global(name) => ctx.global_ty(name).or_else(|| expr_base_ty(expr, body_ctx)),
+        MirExpr::Await { expr, ty } => value_ty(expr, ctx, emit_env, body_ctx)
+            .and_then(|promise_ty| match emit_env.types.resolve(promise_ty) {
+                Some(Type::Promise { ok, .. }) => Some(*ok),
+                _ => None,
+            })
+            .or(Some(*ty)),
         MirExpr::Unary {
             op: UnaryOp::Neg,
             expr: operand,
@@ -249,6 +325,15 @@ pub(super) fn type_requires_arena(ty: TypeId, ctx: &EmitCtx, emit_env: &EmitEnv)
             | Type::AsyncGenYield { inner },
         ) => type_requires_arena(*inner, ctx, emit_env),
         Some(Type::WeakMap { value, .. }) => type_requires_arena(*value, ctx, emit_env),
+        Some(Type::Union { variants }) => variants
+            .iter()
+            .any(|variant| type_requires_arena(*variant, ctx, emit_env)),
+        Some(Type::Tuple { elements }) => elements
+            .iter()
+            .any(|element| type_requires_arena(*element, ctx, emit_env)),
+        Some(Type::Intersection { parts }) => parts
+            .iter()
+            .any(|part| type_requires_arena(*part, ctx, emit_env)),
         Some(Type::Fn { .. }) => ctx.fn_value_kind(ty).is_some(),
         _ => false,
     }

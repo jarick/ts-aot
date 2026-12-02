@@ -8,7 +8,7 @@ use super::super::coerce::{
 };
 use super::super::expr::emit_expr;
 use super::super::globals::{emit_global_access, is_owned_global};
-use super::super::helpers::value_ty;
+use super::super::helpers::{canonical_array_index, read_array_index, value_ty};
 use super::super::place::{place_paths_overlap, place_root_and_path};
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
@@ -19,6 +19,25 @@ use ts_aot_ir_mir::{
     MirBlock, MirDecl, MirExpr, MirFunctionDecl, MirPlace, MirPlaceBase, MirProgram, MirStmt,
     RuntimeOp,
 };
+
+const ARRAY_HOLE_CODE: &str = "P0026";
+const ARRAY_HOLE_MESSAGE: &str = "an array literal elision creates a hole, and the dense AOT array \
+     representation cannot represent one: the hole would be emitted as a present element and \
+     `Object.keys`, `for...in` and `in` would report an extra own key; write `undefined` explicitly \
+     if that is the intent, or build the array with a loop";
+
+const ARRAY_LENGTH_HOLE_CODE: &str = "P0027";
+const ARRAY_LENGTH_HOLE_MESSAGE: &str = "an array built from a length alone needs a concrete \
+     element type: TypeScript types `Array.from({length: n})` as `unknown[]`, and the AOT target \
+     has no Rust representation for `unknown`, so it cannot choose the value to fill the n slots \
+     with; build the array from a literal, or push explicitly typed values in a loop";
+
+fn array_element_ty_from_declared(ty: TypeId, emit_env: &EmitEnv) -> Option<TypeId> {
+    match emit_env.types.resolve(ty) {
+        Some(Type::Array { element }) => Some(*element),
+        _ => None,
+    }
+}
 
 fn element_type_has_rust_default(ty: TypeId, emit_env: &EmitEnv, ctx: &EmitCtx) -> bool {
     match emit_env.types.resolve(ty) {
@@ -81,13 +100,23 @@ struct GlobalBindingWrites {
     opaque: bool,
 }
 
-fn scan_binding_writes_block(block: &MirBlock, name: &Atom, out: &mut GlobalBindingWrites) {
+fn scan_binding_writes_block(
+    block: &MirBlock,
+    name: &Atom,
+    lookup: &[(FunctionId, &MirFunctionDecl)],
+    out: &mut GlobalBindingWrites,
+) {
     for stmt in &block.stmts {
-        scan_binding_writes_stmt(stmt, name, out);
+        scan_binding_writes_stmt(stmt, name, lookup, out);
     }
 }
 
-fn scan_binding_writes_stmt(stmt: &MirStmt, name: &Atom, out: &mut GlobalBindingWrites) {
+fn scan_binding_writes_stmt(
+    stmt: &MirStmt,
+    name: &Atom,
+    lookup: &[(FunctionId, &MirFunctionDecl)],
+    out: &mut GlobalBindingWrites,
+) {
     match stmt {
         MirStmt::Let {
             init: Some(init), ..
@@ -108,24 +137,29 @@ fn scan_binding_writes_stmt(stmt: &MirStmt, name: &Atom, out: &mut GlobalBinding
             else_block,
         } => {
             scan_binding_writes_expr(cond, out);
-            scan_binding_writes_block(then_block, name, out);
+            scan_binding_writes_block(then_block, name, lookup, out);
             if let Some(else_block) = else_block {
-                scan_binding_writes_block(else_block, name, out);
+                scan_binding_writes_block(else_block, name, lookup, out);
             }
         }
         MirStmt::While { cond, body } | MirStmt::DoWhile { body, cond } => {
             scan_binding_writes_expr(cond, out);
-            scan_binding_writes_block(body, name, out);
+            scan_binding_writes_block(body, name, lookup, out);
         }
         MirStmt::ForOf { iterable, body, .. } | MirStmt::ForAwaitOf { iterable, body, .. } => {
             scan_binding_writes_expr(iterable, out);
-            scan_binding_writes_block(body, name, out);
+            scan_binding_writes_block(body, name, lookup, out);
         }
         MirStmt::ForIn { object, body, .. } => {
             scan_binding_writes_expr(object, out);
-            scan_binding_writes_block(body, name, out);
+            scan_binding_writes_block(body, name, lookup, out);
         }
-        MirStmt::Runtime { args, .. } => {
+        MirStmt::Runtime { op, args, .. } => {
+            if *op == RuntimeOp::ArrayFromMapped
+                && let Some(mapper) = args.get(1)
+            {
+                scan_binding_writes_mapper(mapper, lookup, out);
+            }
             for arg in args {
                 scan_binding_writes_expr(arg, out);
             }
@@ -137,10 +171,10 @@ fn scan_binding_writes_stmt(stmt: &MirStmt, name: &Atom, out: &mut GlobalBinding
         } => {
             scan_binding_writes_expr(disc, out);
             for case in cases {
-                scan_binding_writes_block(&case.body, name, out);
+                scan_binding_writes_block(&case.body, name, lookup, out);
             }
             if let Some(default) = default {
-                scan_binding_writes_block(default, name, out);
+                scan_binding_writes_block(default, name, lookup, out);
             }
         }
         MirStmt::Try {
@@ -149,18 +183,32 @@ fn scan_binding_writes_stmt(stmt: &MirStmt, name: &Atom, out: &mut GlobalBinding
             finally,
             ..
         } => {
-            scan_binding_writes_block(body, name, out);
+            scan_binding_writes_block(body, name, lookup, out);
             if let Some(catch) = catch {
-                scan_binding_writes_block(catch, name, out);
+                scan_binding_writes_block(catch, name, lookup, out);
             }
             if let Some(finally) = finally {
-                scan_binding_writes_block(finally, name, out);
+                scan_binding_writes_block(finally, name, lookup, out);
             }
         }
         MirStmt::Let { init: None, .. }
         | MirStmt::Return(None)
         | MirStmt::Break
         | MirStmt::Continue => {}
+    }
+}
+
+fn scan_binding_writes_mapper(
+    mapper: &MirExpr,
+    lookup: &[(FunctionId, &MirFunctionDecl)],
+    out: &mut GlobalBindingWrites,
+) {
+    match mapper {
+        MirExpr::Global(mapper_name) => match mapped_function_id(lookup, mapper_name) {
+            Some(id) => out.calls.push(id),
+            None => out.opaque = true,
+        },
+        _ => out.opaque = true,
     }
 }
 
@@ -260,22 +308,39 @@ fn scan_binding_writes_expr(expr: &MirExpr, out: &mut GlobalBindingWrites) {
     }
 }
 
-fn function_decl_by_id(program: &MirProgram, id: FunctionId) -> Option<&MirFunctionDecl> {
+fn function_decl_index(program: &MirProgram) -> Vec<(FunctionId, &MirFunctionDecl)> {
+    let mut index = Vec::new();
     for decl in &program.declarations {
         match decl {
-            MirDecl::Function(function) if function.id == id => return Some(function),
+            MirDecl::Function(function) => index.push((function.id, function)),
             MirDecl::Struct(struct_decl) => {
-                if let Some(method) = struct_decl.methods.iter().find(|method| method.id == id) {
-                    return Some(method);
+                for method in &struct_decl.methods {
+                    index.push((method.id, method));
                 }
             }
-            MirDecl::Function(_) | MirDecl::Global(_) => {}
+            MirDecl::Global(_) => {}
         }
     }
-    None
+    index
+}
+
+fn function_decl_by_id<'a>(
+    index: &[(FunctionId, &'a MirFunctionDecl)],
+    id: FunctionId,
+) -> Option<&'a MirFunctionDecl> {
+    index
+        .iter()
+        .find_map(|(candidate, function)| (*candidate == id).then_some(*function))
+}
+
+fn mapped_function_id(index: &[(FunctionId, &MirFunctionDecl)], name: &Atom) -> Option<FunctionId> {
+    index
+        .iter()
+        .find_map(|(id, function)| (function.name == *name).then_some(*id))
 }
 
 fn index_may_rebind_global(index: &MirExpr, name: &Atom, program: &MirProgram) -> bool {
+    let decls = function_decl_index(program);
     let mut root = GlobalBindingWrites::default();
     scan_binding_writes_expr(index, &mut root);
     if root.opaque {
@@ -287,11 +352,11 @@ fn index_may_rebind_global(index: &MirExpr, name: &Atom, program: &MirProgram) -
         if !seen.insert(id) {
             continue;
         }
-        let Some(function) = function_decl_by_id(program, id) else {
+        let Some(function) = function_decl_by_id(&decls, id) else {
             return true;
         };
         let mut scan = GlobalBindingWrites::default();
-        scan_binding_writes_block(&function.body.block, name, &mut scan);
+        scan_binding_writes_block(&function.body.block, name, &decls, &mut scan);
         if scan.opaque || scan.rebinds {
             return true;
         }
@@ -308,6 +373,7 @@ fn emit_destructured_read(
     read: impl Fn(&TokenStream, &TokenStream) -> TokenStream,
 ) -> Result<TokenStream, BackendError> {
     let idx = emit_expr(&args[1], ctx, emit_env, body_ctx)?;
+    let idx = read_array_index(&args[0], &args[1], idx, ctx, emit_env, body_ctx);
     let receiver = quote!(__ts_array);
     let index = quote!(__ts_index);
     Ok(match &args[0] {
@@ -539,6 +605,28 @@ pub(super) fn emit_arrays_runtime_call(
             emit_env,
             body_ctx,
         ),
+        RuntimeOp::ArrayCreateWithLen => {
+            let Some(element_ty_id) = array_element_ty_from_declared(ty, emit_env) else {
+                return Err(BackendError::UnrepresentableAbsentValue {
+                    code: ARRAY_LENGTH_HOLE_CODE,
+                    message: ARRAY_LENGTH_HOLE_MESSAGE,
+                });
+            };
+            if emits_erased_unit(element_ty_id, emit_env, ctx)
+                || !element_type_has_rust_default(element_ty_id, emit_env, ctx)
+            {
+                return Err(BackendError::UnrepresentableAbsentValue {
+                    code: ARRAY_LENGTH_HOLE_CODE,
+                    message: ARRAY_LENGTH_HOLE_MESSAGE,
+                });
+            }
+            let element_ty = emit_type_id_with_ctx(element_ty_id, emit_env, ctx);
+            let len = emit_expr(&args[0], ctx, emit_env, body_ctx)?;
+            Ok(quote!(__ts_aot_array_create_with_len::<#element_ty>(
+                __ctx,
+                (#len) as i64
+            )))
+        }
         RuntimeOp::ArrayConcat => emit_array_op_with_element_type(
             "__ts_aot_array_concat",
             args,
@@ -549,14 +637,10 @@ pub(super) fn emit_arrays_runtime_call(
             emit_env,
             body_ctx,
         ),
-        RuntimeOp::ArrayHole => {
-            let element_ty_id = match types.resolve(ty) {
-                Some(Type::Array { element }) => *element,
-                _ => ty,
-            };
-            let element_ty = emit_type_id_with_ctx(element_ty_id, emit_env, ctx);
-            Ok(quote!(__ts_aot_array_hole::<#element_ty>(__ctx)))
-        }
+        RuntimeOp::ArrayHole => Err(BackendError::UnrepresentableAbsentValue {
+            code: ARRAY_HOLE_CODE,
+            message: ARRAY_HOLE_MESSAGE,
+        }),
         RuntimeOp::ArrayPush => {
             let item = emit_owned_value(&args[1], ctx, emit_env, body_ctx)?;
             let item = match array_element_ty(&args[0], ctx, emit_env, body_ctx) {
@@ -580,7 +664,7 @@ pub(super) fn emit_arrays_runtime_call(
                 }));
             }
             let mut receiver_prologue: Vec<TokenStream> = Vec::new();
-            let (arr, needs_unsafe) =
+            let (arr, needs_unsafe, _) =
                 emit_mut_receiver(&args[0], ctx, emit_env, body_ctx, &mut receiver_prologue)?;
             let receiver_path = place_root_and_path(&args[0]);
             let item_path = place_root_and_path(&args[1]);
@@ -610,7 +694,7 @@ pub(super) fn emit_arrays_runtime_call(
         }
         RuntimeOp::ArraySet => {
             let mut receiver_prologue: Vec<TokenStream> = Vec::new();
-            let (arr, needs_unsafe) =
+            let (arr, needs_unsafe, _) =
                 emit_mut_receiver(&args[0], ctx, emit_env, body_ctx, &mut receiver_prologue)?;
             let receiver_path = place_root_and_path(&args[0]);
             let idx_path = place_root_and_path(&args[1]);
@@ -621,6 +705,7 @@ pub(super) fn emit_arrays_runtime_call(
                 || mir_arg_requires_staging(&args[1], body_ctx)
                 || place_paths_overlap(receiver_path.as_ref(), idx_path.as_ref());
             let idx = emit_expr(&args[1], ctx, emit_env, body_ctx)?;
+            let idx = canonical_array_index(&args[0], &args[1], idx, ctx, emit_env, body_ctx);
             let (idx, idx_bind) = if stage_idx {
                 let name = body_ctx.alloc_hoist_ident("__ts_index");
                 (quote!(#name), Some(quote!(let #name = #idx;)))
@@ -670,6 +755,35 @@ pub(super) fn emit_arrays_runtime_call(
             }
             let arr = emit_array_slice_arg(&args[0], ctx, emit_env, body_ctx)?;
             Ok(quote!(#name(#arr)))
+        }
+        RuntimeOp::ArraySetLen => {
+            let len = emit_expr(&args[1], ctx, emit_env, body_ctx)?;
+            let name = format_ident!("__ts_aot_array_truncate");
+            if let MirExpr::Global(global) = &args[0]
+                && is_owned_global(global, ctx, emit_env)
+            {
+                let ident = ident_from(global);
+                return Ok(quote!(unsafe {
+                    #name(&mut *::core::ptr::addr_of_mut!(#ident), #len)
+                }));
+            }
+            let mut receiver_prologue: Vec<TokenStream> = Vec::new();
+            let (arr, needs_unsafe, _) =
+                emit_mut_receiver(&args[0], ctx, emit_env, body_ctx, &mut receiver_prologue)?;
+            let call = quote!(#name(&mut #arr, #len));
+            let call = if needs_unsafe {
+                quote!(unsafe { #call })
+            } else {
+                call
+            };
+            Ok(if receiver_prologue.is_empty() {
+                call
+            } else {
+                quote!({
+                    #(#receiver_prologue)*
+                    #call
+                })
+            })
         }
         RuntimeOp::ArraySlice => {
             let element_ty_id = match types.resolve(ty) {

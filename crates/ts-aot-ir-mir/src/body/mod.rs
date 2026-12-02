@@ -403,6 +403,7 @@ pub enum RuntimeOp {
     ArrayGet,
     ArraySet,
     ArrayLen,
+    ArraySetLen,
     ArrayPush,
     ArrayFrom,
     ArrayFromString,

@@ -1,5 +1,6 @@
 use std::hash::{Hash, Hasher};
 
+use num_traits::ToPrimitive;
 use serde::{Serialize, Serializer};
 
 use crate::arena::Ctx;
@@ -235,6 +236,26 @@ pub fn __ts_aot_string_char_at<'a>(ctx: &Ctx<'a>, s: &JsString, idx: i64) -> JsS
         Some(&code) => JsString::Raw(ctx.arena.alloc_slice_copy(&[code])),
         None => JsString::Valid(""),
     }
+}
+
+#[must_use]
+pub fn __ts_aot_string_char_at_optional<'a>(
+    ctx: &Ctx<'a>,
+    s: &JsString,
+    index: f64,
+) -> Option<JsString<'a>> {
+    if !index.is_finite()
+        || index.fract() != 0.0
+        || index < 0.0
+        || index >= crate::array::MAX_ARRAY_INDEX_EXCLUSIVE
+    {
+        return None;
+    }
+    let i = index.to_usize()?;
+    let units = s.to_units();
+    units
+        .get(i)
+        .map(|&code| JsString::Raw(ctx.arena.alloc_slice_copy(&[code])))
 }
 
 #[must_use]

@@ -612,7 +612,7 @@ fn multiple_independent_class_pairs_all_flatten() {
 }
 
 #[test]
-fn parent_field_with_same_name_as_child_field_is_kept_twice() {
+fn parent_field_with_same_name_as_child_field_is_overridden() {
     let (mut program, mut types, mut ctx) = setup();
     program.push_decl(HirDecl::Class(class_with_fields_and_methods(
         "Parent",
@@ -630,7 +630,13 @@ fn parent_field_with_same_name_as_child_field_is_kept_twice() {
     let stats = lower_classes(&mut program, &mut types, &mut ctx);
 
     let c = find_class(&program, "Child");
-    assert_eq!(c.fields.len(), 2);
+    assert_eq!(
+        c.fields
+            .iter()
+            .map(|f| (f.name.as_str().to_owned(), f.ty))
+            .collect::<Vec<_>>(),
+        vec![("x".to_owned(), TypeId::from_raw(2))]
+    );
     assert_eq!(stats.inherited_fields, 1);
 }
 

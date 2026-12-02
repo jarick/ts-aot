@@ -1481,11 +1481,11 @@ fn index_expression_resolves_element_type() {
 }
 
 #[test]
-fn string_index_resolves_to_string() {
+fn string_index_resolves_to_an_undefined_capable_string() {
     let mut types = TypeTable::new();
     let output = FrontendPass::new().run_with_types(
         "test.ts",
-        "function f(s: string): string { return s[0]; }",
+        "function f(s: string): string | undefined { return s[0]; }",
         &mut types,
         false,
     );
@@ -1494,11 +1494,16 @@ fn string_index_resolves_to_string() {
         HirDecl::Function(f) => match &f.body[0] {
             HirStmt::Return {
                 value: Some(HirExpr::Index { ty, .. }),
-            } => assert_eq!(
-                types.resolve(*ty),
-                Some(&Type::String),
-                "a string index `s[i]` must resolve to a 1-char string, not Error"
-            ),
+            } => match types.resolve(*ty) {
+                Some(Type::Optional { inner, nullish }) => {
+                    assert_eq!(types.resolve(*inner), Some(&Type::String));
+                    assert!(nullish.undefined && !nullish.null);
+                }
+                other => panic!(
+                    "a string index `s[i]` must resolve to an undefined-capable string, not \
+                     {other:?}"
+                ),
+            },
             other => panic!("expected Return(Index), got {other:?}"),
         },
         other => panic!("expected Function, got {other:?}"),
@@ -3588,25 +3593,30 @@ fn body_walker_method_this_is_local_zero_and_params_follow() {
 }
 
 #[test]
-fn body_walker_labeled_control_flow_warns_but_does_not_error() {
+fn body_walker_refuses_labeled_control_flow_with_its_label() {
     let output = FrontendPass::new().run(
         "test.ts",
         "function f(): void { outer: while (true) { break outer; } }",
     );
     assert!(
-        !output.diagnostics.has_errors(),
-        "labeled control flow degrades to warnings, not errors: {:?}",
+        output.diagnostics.has_errors(),
+        "a labeled break cannot be lowered, so it must be an error: {:?}",
         output.diagnostics
     );
-    let warnings = output
+    let refusal = output
         .diagnostics
         .iter()
-        .filter(|d| d.code.as_str() == "E0500")
-        .count();
+        .find(|d| d.code.as_str() == "E0500" && d.message.contains("labeled `break outer`"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the labeled-break refusal must name the label: {:?}",
+                output.diagnostics
+            )
+        });
     assert!(
-        warnings >= 2,
-        "both the labeled statement and the labeled break must warn: {:?}",
-        output.diagnostics
+        refusal.message.contains("outer"),
+        "the refusal must name the label; got: {}",
+        refusal.message
     );
 }
 
@@ -4140,25 +4150,49 @@ fn body_walker_array_expression_nested_walks_inner_array() {
 }
 
 #[test]
-fn body_walker_array_expression_elision_becomes_undefined() {
-    let f = sole_function("function f(): (i64 | undefined)[] { return [1, , 3]; }");
+fn body_walker_array_expression_elision_is_refused() {
+    let output = FrontendPass.run(
+        "test.ts",
+        "function f(): (i64 | undefined)[] { return [1, , 3]; }",
+    );
+    assert!(
+        output.diagnostics.has_errors(),
+        "array elision must be refused with a hard error, got: {:?}",
+        output.diagnostics
+    );
+    let found = output.diagnostics.iter().any(|d| {
+        d.code.as_str() == "E0500"
+            && d.severity == Severity::Error
+            && d.message.contains("array elision")
+    });
+    assert!(
+        found,
+        "expected an E0500 error (not a warning) naming the array elision, got: {:?}",
+        output.diagnostics
+    );
+    let f = output
+        .program
+        .declarations
+        .iter()
+        .find_map(|d| match d {
+            HirDecl::Function(f) => Some(f),
+            _ => None,
+        })
+        .expect("expected a function declaration");
     let HirStmt::Return { value: Some(expr) } = &f.body[0] else {
         panic!("expected Return, got {:?}", f.body[0]);
     };
     let HirExpr::ArrayLiteral { elements, .. } = expr else {
         panic!("expected ArrayLiteral, got {expr:?}");
     };
-    assert_eq!(
-        elements.len(),
-        3,
-        "[1, , 3] has 3 elements (elision counted)"
-    );
+    assert_eq!(elements.len(), 3, "elision still occupies a slot");
     assert!(matches!(&elements[0], HirExpr::Int(1, _)));
     assert!(
-        matches!(&elements[1], HirExpr::Undefined(_)),
-        "elision becomes Undefined per JS spec, got: {:?}",
+        !matches!(&elements[1], HirExpr::Undefined(_)),
+        "elision must not be erased into an explicit `undefined` element, got: {:?}",
         elements[1]
     );
+    assert!(matches!(&elements[1], HirExpr::Unit(_)));
     assert!(matches!(&elements[2], HirExpr::Int(3, _)));
 }
 

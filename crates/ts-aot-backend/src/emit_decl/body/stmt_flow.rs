@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use super::super::types::emit_type_id_with_ctx;
-use super::coerce::{numeric_coerce, optional_coerce};
+use super::coerce::{generator_item_coerce, numeric_coerce, optional_coerce};
 use super::equality::is_nullish_literal;
 use super::expr::{emit_expr, emit_value_expr};
 use super::helpers::{as_promise_type, is_dynamic_expr, type_requires_arena, value_ty};
@@ -11,7 +11,7 @@ use crate::error::BackendError;
 use proc_macro2::TokenStream;
 use quote::quote;
 use ts_aot_core::{LocalId, Type, TypeId, TypeTable};
-use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirStmt, UnaryOp};
+use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirPlaceBase, MirStmt, UnaryOp};
 
 pub(super) fn block_contains_try(block: &MirBlock) -> bool {
     block.stmts.iter().any(stmt_contains_try)
@@ -57,6 +57,13 @@ fn mir_stmt_has_value_return(stmt: &MirStmt) -> bool {
     }
 }
 
+pub(super) fn promise_returning(ret_ty: TypeId, emit_env: &EmitEnv) -> bool {
+    match emit_env.types.resolve(ret_ty) {
+        Some(Type::Result { ok, .. }) => as_promise_type(*ok, emit_env).is_some(),
+        _ => as_promise_type(ret_ty, emit_env).is_some(),
+    }
+}
+
 pub(super) fn mir_block_terminates(block: &MirBlock) -> bool {
     block.stmts.last().is_some_and(|stmt| {
         matches!(
@@ -71,73 +78,71 @@ pub(super) fn mir_block_terminates(block: &MirBlock) -> bool {
 }
 
 #[derive(Clone, Copy)]
-struct Flow {
-    completes: bool,
-    breaks: bool,
-    continues: bool,
-}
+struct Flow(u8);
 
 impl Flow {
-    const COMPLETES: Self = Self {
-        completes: true,
-        breaks: false,
-        continues: false,
-    };
+    const COMPLETES: Self = Self(0b0001);
 
-    const RETURNS: Self = Self {
-        completes: false,
-        breaks: false,
-        continues: false,
-    };
+    const RETURNS: Self = Self(0b0010);
 
-    const BREAKS: Self = Self {
-        completes: false,
-        breaks: true,
-        continues: false,
-    };
+    const BREAKS: Self = Self(0b0100);
 
-    const CONTINUES: Self = Self {
-        completes: false,
-        breaks: false,
-        continues: true,
-    };
+    const CONTINUES: Self = Self(0b1000);
+
+    const DIVERGES: Self = Self(0);
 
     fn merge(self, other: Self) -> Self {
-        Self {
-            completes: self.completes || other.completes,
-            breaks: self.breaks || other.breaks,
-            continues: self.continues || other.continues,
-        }
+        Self(self.0 | other.0)
+    }
+
+    fn completes(self) -> bool {
+        self.0 & Self::COMPLETES.0 != 0
+    }
+
+    fn breaks(self) -> bool {
+        self.0 & Self::BREAKS.0 != 0
+    }
+
+    fn continues(self) -> bool {
+        self.0 & Self::CONTINUES.0 != 0
+    }
+
+    fn returns(self) -> bool {
+        self.0 & Self::RETURNS.0 != 0
     }
 
     fn may_complete(self) -> bool {
-        self.completes || self.breaks || self.continues
+        self.completes() || self.breaks() || self.continues()
+    }
+
+    fn enters_finally(self) -> bool {
+        self.0 != 0
     }
 }
 
 pub(super) fn mir_block_may_complete(block: &MirBlock) -> bool {
-    block_flow(&block.stmts).may_complete()
+    block_flow(&block.stmts, &HashSet::new()).may_complete()
 }
 
-fn block_flow(stmts: &[MirStmt]) -> Flow {
+fn block_flow(stmts: &[MirStmt], false_locals: &HashSet<LocalId>) -> Flow {
     let mut flow = Flow::COMPLETES;
-    let mut false_locals: HashSet<LocalId> = HashSet::new();
+    let mut false_locals = false_locals.clone();
     for stmt in stmts {
-        if !flow.completes {
+        if !flow.completes() {
             break;
         }
         let current = stmt_flow(stmt, &false_locals);
-        flow = Flow {
-            completes: current.completes,
-            breaks: flow.breaks || current.breaks,
-            continues: flow.continues || current.continues,
-        };
+        flow = current.merge(Flow(flow.0 & !Flow::COMPLETES.0));
         update_false_locals(&mut false_locals, stmt);
     }
     flow
 }
 
 fn update_false_locals(false_locals: &mut HashSet<LocalId>, stmt: &MirStmt) {
+    if stmt_may_invoke(stmt) {
+        false_locals.clear();
+        return;
+    }
     match stmt {
         MirStmt::Let {
             local,
@@ -152,7 +157,291 @@ fn update_false_locals(false_locals: &mut HashSet<LocalId>, stmt: &MirStmt) {
         } if is_provably_false(value) => {
             false_locals.insert(*id);
         }
-        _ => false_locals.clear(),
+        MirStmt::While { cond, body } if is_provably_true(cond) => {
+            if block_has_break_at_loop_level(&body.stmts) {
+                match block_break_facts(&body.stmts, false_locals) {
+                    Some(facts) => *false_locals = facts,
+                    None => false_locals.clear(),
+                }
+            } else {
+                false_locals.clear();
+            }
+        }
+        _ => {
+            let mut written = HashSet::new();
+            collect_written_locals_stmt(stmt, &mut written);
+            false_locals.retain(|id| !written.contains(id));
+        }
+    }
+}
+
+fn merge_break_facts(
+    left: Option<HashSet<LocalId>>,
+    right: Option<HashSet<LocalId>>,
+) -> Option<HashSet<LocalId>> {
+    match (left, right) {
+        (None, None) => None,
+        (Some(facts), None) | (None, Some(facts)) => Some(facts),
+        (Some(left), Some(right)) => Some(left.intersection(&right).copied().collect()),
+    }
+}
+
+fn block_has_break_at_loop_level(stmts: &[MirStmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        MirStmt::Break => true,
+        MirStmt::If {
+            then_block,
+            else_block,
+            ..
+        } => {
+            block_has_break_at_loop_level(&then_block.stmts)
+                || else_block
+                    .as_ref()
+                    .is_some_and(|block| block_has_break_at_loop_level(&block.stmts))
+        }
+        MirStmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            block_has_break_at_loop_level(&body.stmts)
+                || catch
+                    .as_ref()
+                    .is_some_and(|block| block_has_break_at_loop_level(&block.stmts))
+                || finally
+                    .as_ref()
+                    .is_some_and(|block| block_has_break_at_loop_level(&block.stmts))
+        }
+        _ => false,
+    })
+}
+
+fn block_break_facts(
+    stmts: &[MirStmt],
+    false_locals: &HashSet<LocalId>,
+) -> Option<HashSet<LocalId>> {
+    let mut facts: Option<HashSet<LocalId>> = None;
+    let mut current = false_locals.clone();
+    for stmt in stmts {
+        let (stmt_facts, completes) = stmt_break_facts(stmt, &current);
+        facts = merge_break_facts(facts, stmt_facts);
+        if !completes {
+            break;
+        }
+        update_false_locals(&mut current, stmt);
+    }
+    facts
+}
+
+fn stmt_break_facts(
+    stmt: &MirStmt,
+    false_locals: &HashSet<LocalId>,
+) -> (Option<HashSet<LocalId>>, bool) {
+    match stmt {
+        MirStmt::Break => (Some(false_locals.clone()), false),
+        MirStmt::Continue
+        | MirStmt::Return(_)
+        | MirStmt::ReturnResultErr { .. }
+        | MirStmt::Throw { .. } => (None, false),
+        MirStmt::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            let invokes = expr_may_invoke(cond);
+            let entry = if invokes {
+                HashSet::new()
+            } else {
+                false_locals.clone()
+            };
+            if is_definitely_false(cond, false_locals) {
+                match else_block {
+                    Some(else_block) => (
+                        block_break_facts(&else_block.stmts, &entry),
+                        block_flow(&else_block.stmts, &entry).completes(),
+                    ),
+                    None => (None, true),
+                }
+            } else if is_definitely_true(cond, false_locals) {
+                (
+                    block_break_facts(&then_block.stmts, &entry),
+                    block_flow(&then_block.stmts, &entry).completes(),
+                )
+            } else {
+                let then_facts = block_break_facts(&then_block.stmts, &entry);
+                let then_completes = block_flow(&then_block.stmts, &entry).completes();
+                match else_block {
+                    Some(else_block) => {
+                        let else_facts = block_break_facts(&else_block.stmts, &entry);
+                        let else_completes = block_flow(&else_block.stmts, &entry).completes();
+                        (
+                            merge_break_facts(then_facts, else_facts),
+                            then_completes || else_completes,
+                        )
+                    }
+                    None => (then_facts, true),
+                }
+            }
+        }
+        MirStmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            let body_completes = block_flow(&body.stmts, false_locals).completes();
+            let body_breaks = block_break_facts(&body.stmts, false_locals);
+            let (catch_completes, catch_breaks) = match catch {
+                Some(catch) if catch_reachable(body) => (
+                    block_flow(&catch.stmts, &HashSet::new()).completes(),
+                    block_break_facts(&catch.stmts, &HashSet::new()),
+                ),
+                _ => (false, None),
+            };
+            let carried = merge_break_facts(body_breaks, catch_breaks);
+            match finally {
+                Some(finally) => {
+                    let (finally_flow, finally_exit) =
+                        block_flow_facts(&finally.stmts, &HashSet::new());
+                    let finally_breaks = block_break_facts(&finally.stmts, &HashSet::new());
+                    if finally_flow.completes() {
+                        (
+                            merge_break_facts(Some(finally_exit), finally_breaks),
+                            (body_completes || catch_completes) && finally_flow.completes(),
+                        )
+                    } else {
+                        (finally_breaks, false)
+                    }
+                }
+                None => (carried, body_completes || catch_completes),
+            }
+        }
+        _ => (None, stmt_flow(stmt, false_locals).completes()),
+    }
+}
+
+fn block_flow_facts(
+    stmts: &[MirStmt],
+    false_locals: &HashSet<LocalId>,
+) -> (Flow, HashSet<LocalId>) {
+    let mut flow = Flow::COMPLETES;
+    let mut false_locals = false_locals.clone();
+    for stmt in stmts {
+        if !flow.completes() {
+            break;
+        }
+        let current = stmt_flow(stmt, &false_locals);
+        flow = current.merge(Flow(flow.0 & !Flow::COMPLETES.0));
+        update_false_locals(&mut false_locals, stmt);
+    }
+    (flow, false_locals)
+}
+
+fn block_may_invoke(block: &MirBlock) -> bool {
+    block.stmts.iter().any(stmt_may_invoke)
+}
+
+fn stmt_may_invoke(stmt: &MirStmt) -> bool {
+    match stmt {
+        MirStmt::Let { init, .. } => init.as_ref().is_some_and(expr_may_invoke),
+        MirStmt::LetInfer { init, .. } => expr_may_invoke(init),
+        MirStmt::Assign { target, value } => place_may_invoke(target) || expr_may_invoke(value),
+        MirStmt::Expr(expr) => expr_may_invoke(expr),
+        MirStmt::Return(slot) => slot.as_ref().is_some_and(expr_may_invoke),
+        MirStmt::ReturnResultErr { error, .. } | MirStmt::Throw { error, .. } => {
+            expr_may_invoke(error)
+        }
+        MirStmt::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            expr_may_invoke(cond)
+                || block_may_invoke(then_block)
+                || else_block.as_ref().is_some_and(block_may_invoke)
+        }
+        MirStmt::While { cond, body } | MirStmt::DoWhile { cond, body } => {
+            expr_may_invoke(cond) || block_may_invoke(body)
+        }
+        MirStmt::ForOf { iterable, body, .. } | MirStmt::ForAwaitOf { iterable, body, .. } => {
+            expr_may_invoke(iterable) || block_may_invoke(body)
+        }
+        MirStmt::ForIn { object, body, .. } => expr_may_invoke(object) || block_may_invoke(body),
+        MirStmt::Break | MirStmt::Continue => false,
+        MirStmt::Runtime { .. } => true,
+        MirStmt::Switch {
+            disc,
+            cases,
+            default,
+        } => {
+            expr_may_invoke(disc)
+                || cases.iter().any(|case| block_may_invoke(&case.body))
+                || default.as_ref().is_some_and(block_may_invoke)
+        }
+        MirStmt::Try {
+            body,
+            catch,
+            finally,
+            ..
+        } => {
+            block_may_invoke(body)
+                || catch.as_ref().is_some_and(block_may_invoke)
+                || finally.as_ref().is_some_and(block_may_invoke)
+        }
+    }
+}
+
+fn place_may_invoke(place: &MirPlace) -> bool {
+    match place {
+        MirPlace::Local { .. } | MirPlace::Global(_) => false,
+        MirPlace::Field { base, .. } => place_base_may_invoke(base),
+        MirPlace::Index { base, index, .. } => expr_may_invoke(base) || expr_may_invoke(index),
+    }
+}
+
+fn place_base_may_invoke(base: &MirPlaceBase) -> bool {
+    match base {
+        MirPlaceBase::Local(_) | MirPlaceBase::Global(_) => false,
+        MirPlaceBase::Field { base, .. } => place_base_may_invoke(base),
+        MirPlaceBase::Index { base, index, .. } => expr_may_invoke(base) || expr_may_invoke(index),
+        MirPlaceBase::Chain { base, .. } => expr_may_invoke(base),
+    }
+}
+
+fn expr_may_invoke(expr: &MirExpr) -> bool {
+    match expr {
+        MirExpr::Unit
+        | MirExpr::Bool(_)
+        | MirExpr::Int { .. }
+        | MirExpr::Float { .. }
+        | MirExpr::String { .. }
+        | MirExpr::Null { .. }
+        | MirExpr::Local(_)
+        | MirExpr::Global(_)
+        | MirExpr::TemplateStringsArray { .. }
+        | MirExpr::RegExp { .. }
+        | MirExpr::BigInt { .. } => false,
+        MirExpr::Call { .. }
+        | MirExpr::IndirectCall { .. }
+        | MirExpr::Closure { .. }
+        | MirExpr::Await { .. }
+        | MirExpr::Yield { .. }
+        | MirExpr::Import { .. } => true,
+        MirExpr::Field { base, .. } | MirExpr::OptionalChain { base, .. } => expr_may_invoke(base),
+        MirExpr::Index { base, index, .. } => expr_may_invoke(base) || expr_may_invoke(index),
+        MirExpr::StructLiteral { fields, .. } => {
+            fields.iter().any(|(_, value)| expr_may_invoke(value))
+        }
+        MirExpr::ResultOk { value, .. } => expr_may_invoke(value),
+        MirExpr::ResultErr { error, .. } => expr_may_invoke(error),
+        MirExpr::Unary { expr, .. }
+        | MirExpr::Propagate { expr, .. }
+        | MirExpr::IsSome { expr, .. }
+        | MirExpr::UnwrapOptional { expr, .. }
+        | MirExpr::TypeOf { expr, .. }
+        | MirExpr::Cast { expr, .. } => expr_may_invoke(expr),
+        MirExpr::Binary { left, right, .. } => expr_may_invoke(left) || expr_may_invoke(right),
     }
 }
 
@@ -195,70 +484,6 @@ fn is_definitely_true(expr: &MirExpr, false_locals: &HashSet<LocalId>) -> bool {
             ..
         } => is_definitely_false(expr, false_locals),
         _ => is_provably_true(expr),
-    }
-}
-
-fn block_breaks_loop(block: &MirBlock, false_locals: &HashSet<LocalId>) -> bool {
-    let mut false_locals = false_locals.clone();
-    for stmt in &block.stmts {
-        if stmt_breaks_loop(stmt, &false_locals) {
-            return true;
-        }
-        if !stmt_flow(stmt, &false_locals).completes {
-            return false;
-        }
-        let mut written = HashSet::new();
-        collect_written_locals_stmt(stmt, &mut written);
-        false_locals.retain(|id| !written.contains(id));
-    }
-    false
-}
-
-fn stmt_breaks_loop(stmt: &MirStmt, false_locals: &HashSet<LocalId>) -> bool {
-    match stmt {
-        MirStmt::Break => true,
-        MirStmt::If {
-            cond,
-            then_block,
-            else_block,
-        } => {
-            if is_definitely_false(cond, false_locals) {
-                else_block
-                    .as_ref()
-                    .is_some_and(|block| block_breaks_loop(block, false_locals))
-            } else if is_definitely_true(cond, false_locals) {
-                block_breaks_loop(then_block, false_locals)
-            } else {
-                block_breaks_loop(then_block, false_locals)
-                    || else_block
-                        .as_ref()
-                        .is_some_and(|block| block_breaks_loop(block, false_locals))
-            }
-        }
-        MirStmt::Try {
-            body,
-            catch,
-            finally,
-            ..
-        } => {
-            let finally_breaks = finally
-                .as_ref()
-                .is_some_and(|block| block_breaks_loop(block, false_locals));
-            if finally
-                .as_ref()
-                .is_some_and(|block| !block_flow(&block.stmts).completes)
-            {
-                finally_breaks
-            } else {
-                block_breaks_loop(body, false_locals)
-                    || catch
-                        .as_ref()
-                        .filter(|_| catch_reachable(body))
-                        .is_some_and(|block| block_breaks_loop(block, false_locals))
-                    || finally_breaks
-            }
-        }
-        _ => false,
     }
 }
 
@@ -332,7 +557,15 @@ fn collect_written_locals_stmt(stmt: &MirStmt, out: &mut HashSet<LocalId>) {
 }
 
 fn block_may_throw(block: &MirBlock) -> bool {
-    block.stmts.iter().any(stmt_may_throw)
+    for stmt in &block.stmts {
+        if stmt_may_throw(stmt) {
+            return true;
+        }
+        if !stmt_flow(stmt, &HashSet::new()).completes() {
+            return false;
+        }
+    }
+    false
 }
 
 fn stmt_may_throw(stmt: &MirStmt) -> bool {
@@ -350,6 +583,7 @@ fn stmt_may_throw(stmt: &MirStmt) -> bool {
                 || block_may_throw(then_block)
                 || else_block.as_ref().is_some_and(block_may_throw)
         }
+        MirStmt::While { cond, body } => expr_may_throw(cond) || block_may_throw(body),
         MirStmt::Switch {
             disc,
             cases,
@@ -374,24 +608,51 @@ fn stmt_may_throw(stmt: &MirStmt) -> bool {
 }
 
 fn expr_may_throw(expr: &MirExpr) -> bool {
-    !matches!(
-        expr,
-        MirExpr::Unit
-            | MirExpr::Bool(_)
-            | MirExpr::Int { .. }
-            | MirExpr::Float { .. }
-            | MirExpr::String { .. }
-            | MirExpr::Null { .. }
-            | MirExpr::Local(_)
-    )
+    match expr {
+        MirExpr::Unary {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => expr_may_throw(expr),
+        _ => !matches!(
+            expr,
+            MirExpr::Unit
+                | MirExpr::Bool(_)
+                | MirExpr::Int { .. }
+                | MirExpr::Float { .. }
+                | MirExpr::String { .. }
+                | MirExpr::Null { .. }
+                | MirExpr::Local(_)
+        ),
+    }
 }
 
-fn switch_case_flow(body: &MirBlock) -> Flow {
-    let flow = block_flow(&body.stmts);
-    Flow {
-        completes: flow.completes || flow.breaks,
-        breaks: false,
-        continues: flow.continues,
+fn effective_facts(body: &MirBlock, false_locals: &HashSet<LocalId>) -> HashSet<LocalId> {
+    let mut written = HashSet::new();
+    collect_written_locals(body, &mut written);
+    false_locals
+        .iter()
+        .filter(|id| !written.contains(id))
+        .copied()
+        .collect()
+}
+
+fn block_flow_after(block: &MirBlock, invokes: bool, false_locals: &HashSet<LocalId>) -> Flow {
+    if invokes {
+        block_flow(&block.stmts, &HashSet::new())
+    } else {
+        block_flow(&block.stmts, false_locals)
+    }
+}
+
+fn switch_case_flow(body: &MirBlock, invokes: bool, false_locals: &HashSet<LocalId>) -> Flow {
+    let flow = block_flow_after(body, invokes, false_locals);
+    let breaks = flow.breaks();
+    let flow = Flow(flow.0 & !Flow::BREAKS.0);
+    if breaks {
+        flow.merge(Flow::COMPLETES)
+    } else {
+        flow
     }
 }
 
@@ -407,23 +668,39 @@ fn stmt_flow(stmt: &MirStmt, false_locals: &HashSet<LocalId>) -> Flow {
         MirStmt::Break => Flow::BREAKS,
         MirStmt::Continue => Flow::CONTINUES,
         MirStmt::If {
+            cond,
             then_block,
             else_block,
-            ..
         } => {
-            let then_flow = block_flow(&then_block.stmts);
-            match else_block {
-                Some(else_block) => then_flow.merge(block_flow(&else_block.stmts)),
-                None => then_flow.merge(Flow::COMPLETES),
+            let invokes = expr_may_invoke(cond);
+            if is_definitely_false(cond, false_locals) {
+                else_block.as_ref().map_or(Flow::COMPLETES, |block| {
+                    block_flow_after(block, invokes, false_locals)
+                })
+            } else if is_definitely_true(cond, false_locals) {
+                block_flow_after(then_block, invokes, false_locals)
+            } else {
+                let then_flow = block_flow_after(then_block, invokes, false_locals);
+                match else_block {
+                    Some(else_block) => {
+                        then_flow.merge(block_flow_after(else_block, invokes, false_locals))
+                    }
+                    None => then_flow.merge(Flow::COMPLETES),
+                }
             }
         }
-        MirStmt::Switch { cases, default, .. } => {
+        MirStmt::Switch {
+            disc,
+            cases,
+            default,
+        } => {
+            let invokes = expr_may_invoke(disc);
             let mut flow = match default {
-                Some(default) => switch_case_flow(default),
+                Some(default) => switch_case_flow(default, invokes, false_locals),
                 None => Flow::COMPLETES,
             };
             for case in cases {
-                flow = flow.merge(switch_case_flow(&case.body));
+                flow = flow.merge(switch_case_flow(&case.body, invokes, false_locals));
             }
             flow
         }
@@ -433,19 +710,19 @@ fn stmt_flow(stmt: &MirStmt, false_locals: &HashSet<LocalId>) -> Flow {
             finally,
             ..
         } => {
-            let body_flow = block_flow(&body.stmts);
+            let body_flow = block_flow(&body.stmts, false_locals);
             let mut flow = match catch {
-                Some(catch) if catch_reachable(body) => body_flow.merge(block_flow(&catch.stmts)),
+                Some(catch) if catch_reachable(body) => {
+                    body_flow.merge(block_flow(&catch.stmts, &HashSet::new()))
+                }
                 _ => body_flow,
             };
             if let Some(finally) = finally {
-                let finally_flow = block_flow(&finally.stmts);
-                flow = if finally_flow.completes {
-                    Flow {
-                        completes: flow.completes,
-                        breaks: flow.breaks || finally_flow.breaks,
-                        continues: flow.continues || finally_flow.continues,
-                    }
+                let finally_flow = block_flow(&finally.stmts, &HashSet::new());
+                flow = if !flow.enters_finally() {
+                    Flow::DIVERGES
+                } else if finally_flow.completes() {
+                    flow.merge(Flow(finally_flow.0 & !Flow::COMPLETES.0))
                 } else {
                     finally_flow
                 };
@@ -453,28 +730,30 @@ fn stmt_flow(stmt: &MirStmt, false_locals: &HashSet<LocalId>) -> Flow {
             flow
         }
         MirStmt::While { cond, body } if is_provably_true(cond) => {
-            let mut written = HashSet::new();
-            collect_written_locals(body, &mut written);
-            let effective: HashSet<LocalId> = false_locals
-                .iter()
-                .filter(|id| !written.contains(id))
-                .copied()
-                .collect();
-            Flow {
-                completes: block_breaks_loop(body, &effective),
-                breaks: false,
-                continues: false,
+            let effective = effective_facts(body, false_locals);
+            let body_flow = block_flow(&body.stmts, &effective);
+            let mut flow = Flow::DIVERGES;
+            if body_flow.breaks() {
+                flow = flow.merge(Flow::COMPLETES);
             }
+            if body_flow.returns() {
+                flow = flow.merge(Flow::RETURNS);
+            }
+            flow
         }
-        MirStmt::While { .. }
-        | MirStmt::DoWhile { .. }
-        | MirStmt::ForOf { .. }
-        | MirStmt::ForAwaitOf { .. }
-        | MirStmt::ForIn { .. } => Flow {
-            completes: true,
-            breaks: false,
-            continues: false,
-        },
+        MirStmt::DoWhile { cond, body } => {
+            let effective = effective_facts(body, false_locals);
+            let body_flow = block_flow(&body.stmts, &effective);
+            let reaches_condition = body_flow.completes() || body_flow.continues();
+            let mut flow = Flow::DIVERGES;
+            if body_flow.breaks() || (reaches_condition && !is_definitely_true(cond, &effective)) {
+                flow = flow.merge(Flow::COMPLETES);
+            }
+            if body_flow.returns() {
+                flow = flow.merge(Flow::RETURNS);
+            }
+            flow
+        }
         _ => Flow::COMPLETES,
     }
 }
@@ -554,7 +833,7 @@ pub(super) fn push_fallthrough_terminator(
         } else {
             stmts.push(quote!(return ::core::option::Option::None;));
         }
-    } else if let Some(nullish) = promise_absent.filter(|_| may_complete) {
+    } else if let Some(nullish) = promise_absent.filter(|_| may_complete && is_async) {
         if !nullish.undefined {
             return Err(BackendError::UnrepresentableAbsentValue {
                 code: ABSENT_OPTIONAL_CODE,
@@ -726,9 +1005,10 @@ pub(super) fn emit_return_stmt(
             .return_slot()
             .expect("emit_return_stmt inside try requires return_slot to be set by emit_try");
         let value_ts = if body_ctx.is_generator() {
-            if let Some(expr) = slot {
-                let expr = emit_value_expr(expr, ctx, emit_env, body_ctx)?;
-                quote!(Some(#expr))
+            if let Some(value_expr) = slot {
+                let tokens = emit_value_expr(value_expr, ctx, emit_env, body_ctx)?;
+                let tokens = generator_item_coerce(value_expr, tokens, ctx, emit_env, body_ctx)?;
+                quote!(Some(#tokens))
             } else {
                 quote!(None)
             }
@@ -743,13 +1023,14 @@ pub(super) fn emit_return_stmt(
     } else if body_ctx.is_generator() {
         let async_gen = body_ctx.is_async_generator();
         if let Some(expr) = slot {
-            let expr = emit_value_expr(expr, ctx, emit_env, body_ctx)?;
+            let value = emit_value_expr(expr, ctx, emit_env, body_ctx)?;
+            let value = generator_item_coerce(expr, value, ctx, emit_env, body_ctx)?;
             if async_gen {
                 Ok(quote!(
-                    return Some(ts_aot_runtime::AsyncGenYield::finished(Some(#expr)));
+                    return Some(ts_aot_runtime::AsyncGenYield::finished(Some(#value)));
                 ))
             } else {
-                Ok(quote!(return Some(#expr);))
+                Ok(quote!(return Some(#value);))
             }
         } else if async_gen {
             Ok(quote!(
@@ -788,7 +1069,15 @@ fn async_absent_return(
             | Type::Intersection { .. }
             | Type::Tuple { .. },
         ) => quote!(()),
-        Some(Type::Optional { .. }) => quote!(::core::option::Option::None),
+        Some(Type::Optional { nullish, .. }) if nullish.undefined => {
+            quote!(::core::option::Option::None)
+        }
+        Some(Type::Optional { .. }) => {
+            return Err(BackendError::UnrepresentableAbsentValue {
+                code: ABSENT_OPTIONAL_CODE,
+                message: NULL_ONLY_ASYNC_ABSENT_MESSAGE,
+            });
+        }
         _ => {
             return Err(BackendError::NotImplemented(
                 "a bare `return;` in an async function resolves `undefined`, but the declared \

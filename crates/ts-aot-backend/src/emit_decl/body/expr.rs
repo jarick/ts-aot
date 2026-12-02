@@ -2,14 +2,17 @@ use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv, shared_borrow_tokens};
 use super::super::literals::{emit_float_from_int, emit_whole_number_literal};
 use super::super::types::emit_type_id_with_ctx;
 use super::binary::{emit_binary_expr, emit_cast_expr, emit_unary_expr, optional_chain_map_arm};
-use super::call::{emit_call_expr, emit_indirect_call_expr};
+use super::call::{emit_array_slice_arg, emit_call_expr, emit_indirect_call_expr};
 use super::coerce::emit_float;
 use super::equality_optional::emit_typeof;
 use super::expr_ops::{
     emit_await_expr, emit_is_some_expr, emit_unwrap_optional_expr, emit_yield_expr,
 };
 use super::globals::{emit_global_access, is_owned_global};
-use super::helpers::{is_copy_type, optional_chain_inner_ty, struct_field_decl_ty, value_ty};
+use super::helpers::{
+    canonical_array_index, is_copy_type, optional_chain_inner_ty, read_array_index,
+    struct_field_decl_ty, value_ty,
+};
 use super::place::expr_base_ty;
 use super::self_env::emit_closure_expr;
 use super::struct_literal::emit_struct_literal_expr;
@@ -197,9 +200,20 @@ fn emit_field_expr(
     {
         let base = emit_expr(base, ctx, emit_env, body_ctx)?;
         if field.raw() == 0 {
-            return Ok(quote!(#base.value.clone()));
+            return Ok(quote!({
+                let __ts_aot_result = (#base).clone();
+                match __ts_aot_result {
+                    ts_aot_runtime::GeneratorResult::Yielded(__ts_aot_value) => {
+                        ::core::option::Option::Some(__ts_aot_value)
+                    }
+                    ts_aot_runtime::GeneratorResult::Done(__ts_aot_value) => __ts_aot_value,
+                }
+            }));
         }
-        return Ok(quote!(#base.done));
+        return Ok(quote!(matches!(
+            (#base).clone(),
+            ts_aot_runtime::GeneratorResult::Done(_)
+        )));
     }
     if let Some(base_ty) = expr_base_ty(base, body_ctx)
         && matches!(
@@ -244,6 +258,21 @@ fn emit_field_expr(
     Ok(quote!(#base.#field.borrow().clone()))
 }
 
+fn optional_array_element_ty(
+    base: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<ts_aot_core::TypeId> {
+    match value_ty(base, ctx, emit_env, body_ctx).and_then(|ty| emit_env.types.resolve(ty)) {
+        Some(Type::Optional { inner, .. }) => match emit_env.types.resolve(*inner) {
+            Some(Type::Array { element }) => Some(*element),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn emit_index_expr(
     expr: &MirExpr,
     ctx: &EmitCtx,
@@ -253,6 +282,7 @@ fn emit_index_expr(
     let MirExpr::Index { base, index, .. } = expr else {
         unreachable!()
     };
+    let index_expr = index.as_ref();
     let EmitEnv { types, .. } = emit_env;
     let simple_index = matches!(
         index.as_ref(),
@@ -263,15 +293,21 @@ fn emit_index_expr(
             | MirExpr::Global(_)
     );
     let index = emit_expr(index, ctx, emit_env, body_ctx)?;
+    let index_f64 = if let MirExpr::Int { value, .. } = index_expr {
+        emit_float_from_int(*value)
+    } else {
+        quote!((#index) as f64)
+    };
+    let array_index = read_array_index(base, index_expr, index.clone(), ctx, emit_env, body_ctx);
+    let strict_array_index =
+        canonical_array_index(base, index_expr, index.clone(), ctx, emit_env, body_ctx);
     if let Some(map) = optional_chain_map_arm(base, ctx, emit_env, body_ctx)? {
         if let Some(inner_ty) = optional_chain_inner_ty(emit_env, base)
             && matches!(types.resolve(inner_ty), Some(Type::String))
         {
-            return Ok(quote!(#map.map(|o| ts_aot_runtime::__ts_aot_string_char_at(
-                __ctx,
-                o,
-                #index as i64,
-            ))));
+            return Ok(quote!(#map.and_then(|o| {
+                ts_aot_runtime::__ts_aot_string_char_at_optional(__ctx, o, #index_f64)
+            })));
         }
         let element_ty =
             optional_chain_inner_ty(emit_env, base).and_then(|inner| match types.resolve(inner) {
@@ -279,9 +315,9 @@ fn emit_index_expr(
                 _ => None,
             });
         let access = if element_ty.is_some_and(|ty| !is_copy_type(types, ty)) {
-            quote!(o.get(#index as usize).cloned())
+            quote!(o.get(#array_index as usize).cloned())
         } else {
-            quote!(o.get(#index as usize).copied())
+            quote!(o.get(#array_index as usize).copied())
         };
         if let Some(element_ty) = element_ty
             && matches!(
@@ -298,6 +334,15 @@ fn emit_index_expr(
         Some(Type::String)
     ) {
         let base = emit_expr(base, ctx, emit_env, body_ctx)?;
+        if let Some(read_ty) = expr.ty()
+            && matches!(types.resolve(read_ty), Some(Type::Optional { .. }))
+        {
+            return Ok(quote!(ts_aot_runtime::__ts_aot_string_char_at_optional(
+                __ctx,
+                &#base,
+                #index_f64,
+            )));
+        }
         return Ok(quote!(ts_aot_runtime::__ts_aot_string_char_at(
             __ctx,
             &#base,
@@ -309,7 +354,39 @@ fn emit_index_expr(
         && let Some(acc) = body_ctx.shared_access_for_local(*id)
         && let Some(borrowed) = shared_borrow_tokens(&acc)
     {
-        return Ok(quote!(#borrowed[#index as usize].clone()));
+        if let Some(read_ty) = expr.ty()
+            && matches!(types.resolve(read_ty), Some(Type::Optional { .. }))
+        {
+            let element_ty = emit_type_id_with_ctx(read_ty, emit_env, ctx);
+            return Ok(quote!(__ts_aot_array_get_or_default::<#element_ty>(
+                #borrowed,
+                #array_index as i64
+            )));
+        }
+        return Ok(quote!(#borrowed[#strict_array_index as usize].clone()));
+    }
+    if let Some(read_ty) = expr.ty()
+        && matches!(types.resolve(read_ty), Some(Type::Optional { .. }))
+    {
+        if let Some(element) = optional_array_element_ty(base, ctx, emit_env, body_ctx) {
+            let element_ty = emit_type_id_with_ctx(element, emit_env, ctx);
+            let base = emit_expr(base, ctx, emit_env, body_ctx)?;
+            return Ok(quote!(match &#base {
+                Some(__ts_array) => __ts_aot_array_get::<#element_ty>(
+                    __ts_array,
+                    #array_index as i64
+                ),
+                None => ts_aot_runtime::__ts_aot_throw(
+                    "TypeError: cannot read an index of an undefined value".to_owned(),
+                ),
+            }));
+        }
+        let element_ty = emit_type_id_with_ctx(read_ty, emit_env, ctx);
+        let base = emit_array_slice_arg(base, ctx, emit_env, body_ctx)?;
+        return Ok(quote!(__ts_aot_array_get_or_default::<#element_ty>(
+            #base,
+            #array_index as i64
+        )));
     }
     if let MirExpr::Global(base_name) = base.as_ref()
         && is_owned_global(base_name, ctx, emit_env)
@@ -320,15 +397,15 @@ fn emit_index_expr(
             .is_some_and(|ty| !is_copy_type(emit_env.types, ty))
         {
             return Ok(quote!({
-                let __ts_index = #index as usize;
+                let __ts_index = #strict_array_index as usize;
                 (#base)[__ts_index].clone()
             }));
         }
         return Ok(quote!({
-            let __ts_index = #index as usize;
+            let __ts_index = #strict_array_index as usize;
             (#base)[__ts_index]
         }));
     }
     let base = emit_expr(base, ctx, emit_env, body_ctx)?;
-    Ok(quote!(#base[#index as usize]))
+    Ok(quote!(#base[#strict_array_index as usize]))
 }

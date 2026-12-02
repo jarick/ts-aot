@@ -488,6 +488,8 @@ impl SkeletonBuilder {
                 func.generator,
                 senv,
             )
+        } else if func.generator {
+            ret
         } else {
             crate::expr::widen_absent_optional_return(ret, &body, senv.types)
         };
@@ -1662,13 +1664,20 @@ impl SkeletonBuilder {
             }
 
             fn join(&mut self, other: &Self) {
-                for (id, roots) in &other.edges {
-                    let entry = self.edges.entry(*id).or_default();
-                    for root in roots {
-                        if !entry.contains(root) {
-                            entry.push(*root);
+                let ids: Vec<LocalId> = self
+                    .edges
+                    .keys()
+                    .chain(other.edges.keys())
+                    .copied()
+                    .collect();
+                for id in ids {
+                    let mut roots = self.roots(id);
+                    for root in other.roots(id) {
+                        if !roots.contains(&root) {
+                            roots.push(root);
                         }
                     }
+                    self.edges.insert(id, roots);
                 }
             }
 
@@ -1685,6 +1694,7 @@ impl SkeletonBuilder {
         #[derive(Clone, Default, PartialEq, Eq)]
         struct ClosureEffect {
             aliases: Vec<(LocalId, Vec<LocalId>)>,
+            deps: Vec<(LocalId, Vec<LocalId>)>,
             ints: Vec<(LocalId, Option<i64>)>,
         }
         fn alias_effect(
@@ -1802,6 +1812,30 @@ impl SkeletonBuilder {
                         _ => None,
                     };
                     target.ints.push((int_id, value));
+                }
+                let mut dep_targets: Vec<LocalId> = Vec::new();
+                for effect in [left.get(id), right.get(id)].into_iter().flatten() {
+                    for (dep_id, _) in &effect.deps {
+                        if !dep_targets.contains(dep_id) {
+                            dep_targets.push(*dep_id);
+                        }
+                    }
+                }
+                for dep_id in dep_targets {
+                    let mut sources: Vec<LocalId> = Vec::new();
+                    for effect in [left.get(id), right.get(id)].into_iter().flatten() {
+                        for (existing, list) in &effect.deps {
+                            if *existing != dep_id {
+                                continue;
+                            }
+                            for source in list {
+                                if !sources.contains(source) {
+                                    sources.push(*source);
+                                }
+                            }
+                        }
+                    }
+                    target.deps.push((dep_id, sources));
                 }
                 merged.insert(*id, target);
             }
@@ -1984,6 +2018,7 @@ impl SkeletonBuilder {
             closure_effects: HashMap<LocalId, ClosureEffect>,
             closure_depth: u32,
             closure_assigned: Vec<HashSet<LocalId>>,
+            closure_bound: Vec<HashMap<LocalId, Vec<LocalId>>>,
             loops: Vec<u32>,
             collect_throws: bool,
             throw_states: Vec<(AliasState, HashMap<LocalId, i64>)>,
@@ -2003,6 +2038,21 @@ impl SkeletonBuilder {
             fn note_alias_write(&mut self, id: LocalId) {
                 if let Some(frame) = self.closure_assigned.last_mut() {
                     frame.insert(id);
+                }
+            }
+
+            fn note_local_bind(&mut self, target: LocalId, source: LocalId) {
+                if let Some(frame) = self.closure_bound.last_mut() {
+                    let sources = frame.entry(target).or_default();
+                    if !sources.contains(&source) {
+                        sources.push(source);
+                    }
+                }
+            }
+
+            fn forget_local_bind(&mut self, target: LocalId) {
+                if let Some(frame) = self.closure_bound.last_mut() {
+                    frame.remove(&target);
                 }
             }
 
@@ -2045,13 +2095,28 @@ impl SkeletonBuilder {
             fn set_let(&mut self, id: LocalId, narrowed: bool, init: Option<&HirExpr>) {
                 self.note_alias_write(id);
                 match init {
-                    Some(HirExpr::Local { id: source, .. }) => self.aliases.bind(id, *source),
+                    Some(HirExpr::Local { id: source, .. }) => {
+                        self.aliases.bind(id, *source);
+                        self.note_local_bind(id, *source);
+                    }
                     Some(HirExpr::TypeAssertion { expr, .. }) if narrowed => match expr.as_ref() {
-                        HirExpr::Local { id: source, .. } => self.aliases.bind(id, *source),
-                        other => self.aliases.set_object(id, object_token(other)),
+                        HirExpr::Local { id: source, .. } => {
+                            self.aliases.bind(id, *source);
+                            self.note_local_bind(id, *source);
+                        }
+                        other => {
+                            self.aliases.set_object(id, object_token(other));
+                            self.forget_local_bind(id);
+                        }
                     },
-                    Some(init) => self.aliases.set_object(id, object_token(init)),
-                    None => self.aliases.forget(id),
+                    Some(init) => {
+                        self.aliases.set_object(id, object_token(init));
+                        self.forget_local_bind(id);
+                    }
+                    None => {
+                        self.aliases.forget(id);
+                        self.forget_local_bind(id);
+                    }
                 }
                 self.ints.remove(&id);
                 if let Some(HirExpr::Int(value, _)) = init {
@@ -2096,11 +2161,14 @@ impl SkeletonBuilder {
                 let entry_ints = self.ints.clone();
                 self.closure_depth = self.closure_depth.saturating_add(1);
                 self.closure_assigned.push(HashSet::new());
+                self.closure_bound.push(HashMap::new());
                 self.visit_stmts(body);
                 self.closure_depth = self.closure_depth.saturating_sub(1);
                 let assigned = self.closure_assigned.pop().unwrap_or_default();
+                let bound = self.closure_bound.pop().unwrap_or_default();
                 let effect = ClosureEffect {
                     aliases: alias_effect(&entry_aliases, &self.aliases, &assigned),
+                    deps: bound.into_iter().collect(),
                     ints: int_effect(&entry_ints, &self.ints),
                 };
                 self.aliases = entry_aliases;
@@ -2109,11 +2177,25 @@ impl SkeletonBuilder {
             }
 
             fn apply_effect(&mut self, effect: &ClosureEffect) {
+                let entry_aliases = self.aliases.clone();
                 for (id, roots) in &effect.aliases {
                     if roots.is_empty() {
                         self.aliases.forget(*id);
                     } else {
-                        self.aliases.edges.insert(*id, roots.clone());
+                        let mut merged = roots.clone();
+                        for (target, sources) in &effect.deps {
+                            if target != id {
+                                continue;
+                            }
+                            for source in sources {
+                                for root in entry_aliases.roots(*source) {
+                                    if !merged.contains(&root) {
+                                        merged.push(root);
+                                    }
+                                }
+                            }
+                        }
+                        self.aliases.edges.insert(*id, merged);
                     }
                 }
                 for (id, value) in &effect.ints {
@@ -2173,6 +2255,7 @@ impl SkeletonBuilder {
                 if let Some(binding) = binding {
                     self.aliases.forget(binding);
                     self.ints.remove(&binding);
+                    self.forget_local_bind(binding);
                 }
                 if let Some(cond) = cond_before {
                     self.visit_expr(cond);
@@ -2465,6 +2548,7 @@ impl SkeletonBuilder {
                             if let Some(binding) = &catch.binding {
                                 self.aliases.forget(binding.id);
                                 self.ints.remove(&binding.id);
+                                self.forget_local_bind(binding.id);
                             }
                             self.collect_throws = true;
                             self.visit_stmt(&catch.body);
@@ -2480,17 +2564,19 @@ impl SkeletonBuilder {
                             escaping.extend(body_throw_states);
                         }
                         if let Some(finally) = finally {
-                            self.aliases = after.clone();
-                            self.ints.clone_from(&after_ints);
+                            let mut normal_aliases = after.clone();
+                            let mut normal_ints = after_ints.clone();
                             if handled
                                 && abrupt
                                 && !transfers
                                 && !stmt_may_return(body)
                                 && let Some((catch_aliases, catch_ints)) = &caught
                             {
-                                self.aliases = catch_aliases.clone();
-                                self.ints.clone_from(catch_ints);
+                                normal_aliases = catch_aliases.clone();
+                                normal_ints.clone_from(catch_ints);
                             }
+                            self.aliases = normal_aliases.clone();
+                            self.ints.clone_from(&normal_ints);
                             for (aliases, ints) in &escaping {
                                 self.aliases.join(aliases);
                                 self.join_ints(ints);
@@ -2499,15 +2585,23 @@ impl SkeletonBuilder {
                             self.visit_stmt(finally);
                             let finally_throw_states = std::mem::take(&mut self.throw_states);
                             self.collect_throws = outer_collect;
+                            let escaping_aliases = self.aliases.clone();
+                            let escaping_ints = self.ints.clone();
                             if always_completes_abruptly(finally) {
                                 escaping.clear();
                             } else {
                                 for (aliases, ints) in &mut escaping {
-                                    aliases.clone_from(&self.aliases);
-                                    ints.clone_from(&self.ints);
+                                    aliases.clone_from(&escaping_aliases);
+                                    ints.clone_from(&escaping_ints);
                                 }
                             }
                             escaping.extend(finally_throw_states);
+                            self.aliases = normal_aliases;
+                            self.ints = normal_ints;
+                            self.collect_throws = true;
+                            self.visit_stmt(finally);
+                            let _ = std::mem::take(&mut self.throw_states);
+                            self.collect_throws = outer_collect;
                             after = self.aliases.clone();
                             after_ints.clone_from(&self.ints);
                         } else if abrupt && !transfers {
@@ -2549,6 +2643,7 @@ impl SkeletonBuilder {
                         HirExpr::Local { id, .. } => {
                             if let HirExpr::Closure { .. } = value.as_ref() {
                                 self.bind_closure(*id, value);
+                                self.forget_local_bind(*id);
                             } else {
                                 self.visit_expr(value);
                                 self.closure_effects.remove(id);
@@ -2556,9 +2651,13 @@ impl SkeletonBuilder {
                                 match value.as_ref() {
                                     HirExpr::Local { id: source, .. } => {
                                         self.aliases.bind(*id, *source);
+                                        self.note_local_bind(*id, *source);
                                         self.inherit_closure_effect(*id, value);
                                     }
-                                    other => self.aliases.set_object(*id, object_token(other)),
+                                    other => {
+                                        self.aliases.set_object(*id, object_token(other));
+                                        self.forget_local_bind(*id);
+                                    }
                                 }
                                 self.set_int(*id, None);
                                 if let HirExpr::Int(value, _) = value.as_ref() {
@@ -2673,6 +2772,7 @@ impl SkeletonBuilder {
             closure_effects: HashMap::new(),
             closure_depth: 0,
             closure_assigned: Vec::new(),
+            closure_bound: Vec::new(),
             loops: Vec::new(),
             collect_throws: false,
             throw_states: Vec::new(),
@@ -2860,7 +2960,19 @@ impl SkeletonBuilder {
             }
             let declaration_count = senv.program.decl_count();
             let diagnostic_count = senv.diagnostics.len();
-            let walked = self.walk_expr(senv, value, scope);
+            let declared_element_ty =
+                field_ty.and_then(|field_ty| match senv.types.resolve(field_ty) {
+                    Some(Type::Array { element }) => Some(*element),
+                    _ => None,
+                });
+            let walked = if let (Some(element_ty), Expression::ArrayExpression(array)) =
+                (declared_element_ty, value)
+                && matches!(senv.types.resolve(element_ty), Some(Type::Fn { .. }))
+            {
+                self.walk_array_expression_with_element(senv, array, scope, Some(element_ty))
+            } else {
+                self.walk_expr(senv, value, scope)
+            };
             let mut walked = walked;
             if let Some(field_ty) = field_ty {
                 if let Some(Type::Array { element }) = senv.types.resolve(field_ty) {
@@ -3530,6 +3642,8 @@ impl SkeletonBuilder {
                 value.generator,
                 senv,
             )
+        } else if value.generator {
+            ret
         } else {
             crate::expr::widen_absent_optional_return(ret, &body, senv.types)
         };
@@ -4364,25 +4478,9 @@ fn is_a_sparse_array_literal(expr: &HirExpr) -> bool {
 }
 
 fn field_init_calls_a_closure_without_a_return_type(expr: &HirExpr, types: &TypeTable) -> bool {
-    struct LocalInitScan {
-        inits: HashMap<LocalId, HirExpr>,
-    }
-    impl Visitor for LocalInitScan {
-        fn visit_stmt(&mut self, stmt: &HirStmt) {
-            if let HirStmt::Let {
-                id,
-                init: Some(init),
-                ..
-            } = stmt
-            {
-                self.inits.insert(*id, init.clone());
-            }
-            walk_stmt(self, stmt);
-        }
-    }
     struct UninferredCalleeScan<'a> {
         types: &'a TypeTable,
-        inits: &'a HashMap<LocalId, HirExpr>,
+        inits: &'a LocalInits<'a>,
         found: bool,
     }
     impl UninferredCalleeScan<'_> {
@@ -4434,10 +4532,8 @@ fn field_init_calls_a_closure_without_a_return_type(expr: &HirExpr, types: &Type
             walk_expr(self, expr);
         }
     }
-    let mut local_inits = LocalInitScan {
-        inits: HashMap::new(),
-    };
-    local_inits.visit_expr(expr);
+    let mut local_inits = LocalInitCollector::new();
+    local_inits.expr(expr);
     let mut scan = UninferredCalleeScan {
         types,
         inits: &local_inits.inits,
@@ -4680,7 +4776,7 @@ fn indirect_callee_defect(
     inner: &HirExpr,
     types: &TypeTable,
     program: &HirProgram,
-    inits: &HashMap<LocalId, HirExpr>,
+    inits: &LocalInits<'_>,
     reassigned: &HashSet<LocalId>,
     value_is_discarded: bool,
 ) -> Option<CalleeDefect> {
@@ -4763,7 +4859,7 @@ fn optional_chain_index_defect(
     inner: &HirExpr,
     types: &TypeTable,
     program: &HirProgram,
-    inits: &HashMap<LocalId, HirExpr>,
+    inits: &LocalInits<'_>,
     reassigned: &HashSet<LocalId>,
     value_is_discarded: bool,
 ) -> Option<CalleeDefect> {
@@ -4792,7 +4888,7 @@ fn optional_chain_index_defect(
 fn untyped_index_defect(
     owner: &HirExpr,
     types: &TypeTable,
-    inits: &HashMap<LocalId, HirExpr>,
+    inits: &LocalInits<'_>,
 ) -> Option<CalleeDefect> {
     if matches!(
         types.resolve(index_owner_static_ty(owner, types)),
@@ -4859,7 +4955,7 @@ fn owner_has_a_reassigned_local(owner: &HirExpr, reassigned: &HashSet<LocalId>) 
 
 struct ArrayLiteralContext<'a> {
     program: &'a HirProgram,
-    inits: &'a HashMap<LocalId, HirExpr>,
+    inits: &'a LocalInits<'a>,
 }
 
 enum ArrayElements<'a> {
@@ -5077,7 +5173,7 @@ fn local_callee_defect(
     id: LocalId,
     ty: TypeId,
     types: &TypeTable,
-    inits: &HashMap<LocalId, HirExpr>,
+    inits: &LocalInits<'_>,
 ) -> Option<CalleeDefect> {
     match types.resolve(ty) {
         None | Some(Type::Error) => {
@@ -5099,7 +5195,7 @@ fn local_callee_defect(
 fn local_holds_a_callable_value(
     id: LocalId,
     types: &TypeTable,
-    inits: &HashMap<LocalId, HirExpr>,
+    inits: &LocalInits<'_>,
     seen: &mut Vec<LocalId>,
 ) -> bool {
     if seen.contains(&id) {
@@ -5117,7 +5213,7 @@ fn local_holds_a_callable_value(
 fn init_holds_a_callable_value(
     init: &HirExpr,
     types: &TypeTable,
-    inits: &HashMap<LocalId, HirExpr>,
+    inits: &LocalInits<'_>,
     seen: &mut Vec<LocalId>,
 ) -> bool {
     match init {
@@ -5144,13 +5240,99 @@ fn init_holds_a_callable_value(
     }
 }
 
-struct LocalInitCollector {
-    inits: HashMap<LocalId, HirExpr>,
+type LocalInits<'a> = HashMap<LocalId, &'a HirExpr>;
+
+struct LocalInitCollector<'a> {
+    inits: LocalInits<'a>,
     reassigned: HashSet<LocalId>,
 }
 
-impl Visitor for LocalInitCollector {
-    fn visit_expr(&mut self, expr: &HirExpr) {
+impl<'a> LocalInitCollector<'a> {
+    fn new() -> Self {
+        Self {
+            inits: HashMap::new(),
+            reassigned: HashSet::new(),
+        }
+    }
+
+    fn block(&mut self, stmts: &'a [HirStmt]) {
+        for stmt in stmts {
+            self.stmt(stmt);
+        }
+    }
+
+    fn switch_case(&mut self, case: &'a HirSwitchCase) {
+        if let Some(test) = &case.test {
+            self.expr(test);
+        }
+        self.block(&case.body);
+    }
+
+    fn stmt(&mut self, stmt: &'a HirStmt) {
+        match stmt {
+            HirStmt::Block(stmts) => self.block(stmts),
+            HirStmt::Let { id, init, .. } => {
+                if let Some(init) = init {
+                    self.inits.insert(*id, init);
+                    self.expr(init);
+                }
+            }
+            HirStmt::Expr { expr } => self.expr(expr),
+            HirStmt::If {
+                cond,
+                then,
+                otherwise,
+            } => {
+                self.expr(cond);
+                self.stmt(then);
+                if let Some(otherwise) = otherwise {
+                    self.stmt(otherwise);
+                }
+            }
+            HirStmt::While { cond, body } => {
+                self.expr(cond);
+                self.stmt(body);
+            }
+            HirStmt::DoWhile { body, cond } => {
+                self.stmt(body);
+                self.expr(cond);
+            }
+            HirStmt::ForOf { iter, body, .. }
+            | HirStmt::ForAwaitOf { iter, body, .. }
+            | HirStmt::ForIn { iter, body, .. } => {
+                self.expr(iter);
+                self.stmt(body);
+            }
+            HirStmt::Switch { disc, cases } => {
+                self.expr(disc);
+                for case in cases {
+                    self.switch_case(case);
+                }
+            }
+            HirStmt::Return { value } => {
+                if let Some(value) = value {
+                    self.expr(value);
+                }
+            }
+            HirStmt::Break { .. } | HirStmt::Continue { .. } | HirStmt::Decl(_) => {}
+            HirStmt::Throw { expr } => self.expr(expr),
+            HirStmt::Try {
+                body,
+                catch,
+                finally,
+            } => {
+                self.stmt(body);
+                if let Some(catch) = catch {
+                    self.stmt(&catch.body);
+                }
+                if let Some(finally) = finally {
+                    self.stmt(finally);
+                }
+            }
+        }
+    }
+
+    fn expr(&mut self, expr: &'a HirExpr) {
         match expr {
             HirExpr::Assignment { target, .. } | HirExpr::CompoundUpdate { target, .. } => {
                 if let HirExpr::Local { id, .. } = strip_assertions(target) {
@@ -5159,19 +5341,107 @@ impl Visitor for LocalInitCollector {
             }
             _ => {}
         }
-        walk_expr(self, expr);
-    }
-
-    fn visit_stmt(&mut self, stmt: &HirStmt) {
-        if let HirStmt::Let {
-            id,
-            init: Some(init),
-            ..
-        } = stmt
-        {
-            self.inits.insert(*id, init.clone());
+        match expr {
+            HirExpr::Unit(_)
+            | HirExpr::Bool(_, _)
+            | HirExpr::Int(_, _)
+            | HirExpr::Float(_, _)
+            | HirExpr::String(_, _)
+            | HirExpr::Null(_)
+            | HirExpr::Undefined(_)
+            | HirExpr::RegExp { .. }
+            | HirExpr::BigInt { .. }
+            | HirExpr::Local { .. }
+            | HirExpr::Global { .. }
+            | HirExpr::DefaultConstruct { .. } => {}
+            HirExpr::Field { owner, .. } => self.expr(owner),
+            HirExpr::Index { owner, index, .. } => {
+                self.expr(owner);
+                self.expr(index);
+            }
+            HirExpr::Call { callee, args, .. } => {
+                for arg in args {
+                    self.expr(arg);
+                }
+                if let HirCallee::Indirect(inner) = callee {
+                    self.expr(inner);
+                }
+            }
+            HirExpr::Binary { lhs, rhs, .. } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            HirExpr::Unary { expr, .. } => self.expr(expr),
+            HirExpr::StructLiteral { fields, .. } => {
+                for (_, value) in fields {
+                    self.expr(value);
+                }
+            }
+            HirExpr::ObjectLiteral { fields, .. } => {
+                for field in fields {
+                    self.expr(field.value());
+                }
+            }
+            HirExpr::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.expr(cond);
+                self.expr(then_branch);
+                self.expr(else_branch);
+            }
+            HirExpr::ArrayLiteral { elements, .. } => {
+                for element in elements {
+                    self.expr(element);
+                }
+            }
+            HirExpr::Closure { captures, body, .. } => {
+                for capture in captures {
+                    self.expr(capture);
+                }
+                self.block(body);
+            }
+            HirExpr::Await { expr, .. } => self.expr(expr),
+            HirExpr::Yield { expr, .. } => {
+                if let Some(expr) = expr {
+                    self.expr(expr);
+                }
+            }
+            HirExpr::Template {
+                tag, expressions, ..
+            } => {
+                if let Some(tag) = tag {
+                    self.expr(tag);
+                }
+                for expression in expressions {
+                    self.expr(expression);
+                }
+            }
+            HirExpr::New { callee, args, .. } => {
+                self.expr(callee);
+                for arg in args {
+                    self.expr(arg);
+                }
+            }
+            HirExpr::OptionalChain { base, .. } => self.expr(base),
+            HirExpr::TypeAssertion { expr, .. } => self.expr(expr),
+            HirExpr::Assignment { target, value, .. } => {
+                self.expr(target);
+                self.expr(value);
+            }
+            HirExpr::CompoundUpdate { target, rhs, .. } => {
+                self.expr(target);
+                self.expr(rhs);
+            }
+            HirExpr::Sequence { exprs, .. } => {
+                for expr in exprs {
+                    self.expr(expr);
+                }
+            }
+            HirExpr::Import { source, .. } => self.expr(source),
         }
-        walk_stmt(self, stmt);
     }
 }
 
@@ -5211,7 +5481,7 @@ fn new_callee_defect(
     new_ty: TypeId,
     callee: &HirExpr,
     types: &TypeTable,
-    inits: &HashMap<LocalId, HirExpr>,
+    inits: &LocalInits<'_>,
 ) -> Option<CalleeDefect> {
     if constructs_a_call_result(callee) {
         return Some(CalleeDefect::ConstructsACallResult);
@@ -5228,10 +5498,10 @@ fn new_callee_defect(
 fn new_callee_holds_a_plain_value(
     callee: &HirExpr,
     types: &TypeTable,
-    inits: &HashMap<LocalId, HirExpr>,
+    inits: &LocalInits<'_>,
 ) -> bool {
     match callee {
-        HirExpr::Local { id, .. } => inits.get(id).is_some_and(holds_a_plain_value),
+        HirExpr::Local { id, .. } => inits.get(id).is_some_and(|init| holds_a_plain_value(init)),
         HirExpr::TypeAssertion { expr, .. } | HirExpr::OptionalChain { base: expr, .. } => {
             new_callee_holds_a_plain_value(expr, types, inits)
         }
@@ -5348,7 +5618,7 @@ fn field_init_calls_a_value_that_is_not_callable(
     struct CallableScan<'a> {
         types: &'a TypeTable,
         program: &'a HirProgram,
-        inits: &'a HashMap<LocalId, HirExpr>,
+        inits: &'a LocalInits<'a>,
         reassigned: &'a HashSet<LocalId>,
         enclosing_arrow_unannotated: bool,
         value_is_discarded: bool,
@@ -5422,11 +5692,8 @@ fn field_init_calls_a_value_that_is_not_callable(
             self.value_is_discarded = outer;
         }
     }
-    let mut collector = LocalInitCollector {
-        inits: HashMap::new(),
-        reassigned: HashSet::new(),
-    };
-    collector.visit_expr(expr);
+    let mut collector = LocalInitCollector::new();
+    collector.expr(expr);
     let mut scan = CallableScan {
         types,
         program,
@@ -5471,11 +5738,8 @@ fn first_optional_index_call_over_a_known_empty_array(
         let HirDecl::Function(function) = decl else {
             continue;
         };
-        let mut collector = LocalInitCollector {
-            inits: HashMap::new(),
-            reassigned: HashSet::new(),
-        };
-        collector.visit_block(&function.body);
+        let mut collector = LocalInitCollector::new();
+        collector.block(&function.body);
         let mut scan = EmptyArrayCallScan {
             program,
             types,
@@ -5493,7 +5757,7 @@ fn first_optional_index_call_over_a_known_empty_array(
 struct EmptyArrayCallScan<'a> {
     program: &'a HirProgram,
     types: &'a TypeTable,
-    inits: &'a HashMap<LocalId, HirExpr>,
+    inits: &'a LocalInits<'a>,
     found: Option<(CoreSpan, CalleeDefect)>,
 }
 
@@ -5554,6 +5818,7 @@ fn call_reads_an_absent_element<'a>(
         let mut scan = ParamOptionalIndexScan {
             param: param.id,
             elements,
+            context,
             found: false,
         };
         scan.visit_block(&function.body);
@@ -5564,20 +5829,21 @@ fn call_reads_an_absent_element<'a>(
     false
 }
 
-struct ParamOptionalIndexScan<'a> {
+struct ParamOptionalIndexScan<'a, 'b> {
     param: LocalId,
     elements: &'a [HirExpr],
+    context: &'b ArrayLiteralContext<'a>,
     found: bool,
 }
 
-impl Visitor for ParamOptionalIndexScan<'_> {
+impl Visitor for ParamOptionalIndexScan<'_, '_> {
     fn visit_expr(&mut self, expr: &HirExpr) {
         if self.found {
             return;
         }
         if let HirExpr::OptionalChain { base, .. } = strip_assertions(expr)
             && let Some(path) = optional_index_path(base, self.param)
-            && path_is_out_of_bounds(self.elements, &path)
+            && path_is_out_of_bounds(self.elements, &path, self.context)
         {
             self.found = true;
             return;
@@ -5599,7 +5865,11 @@ fn optional_index_path(expr: &HirExpr, param: LocalId) -> Option<Vec<Option<i64>
     }
 }
 
-fn path_is_out_of_bounds(elements: &[HirExpr], path: &[Option<i64>]) -> bool {
+fn path_is_out_of_bounds<'a>(
+    elements: &'a [HirExpr],
+    path: &[Option<i64>],
+    context: &ArrayLiteralContext<'a>,
+) -> bool {
     let mut current = elements;
     let last = path.len().saturating_sub(1);
     for (position, index) in path.iter().enumerate() {
@@ -5612,10 +5882,11 @@ fn path_is_out_of_bounds(elements: &[HirExpr], path: &[Option<i64>]) -> bool {
         if position == last {
             return false;
         }
-        let HirExpr::ArrayLiteral { elements, .. } = strip_assertions(element) else {
-            return true;
-        };
-        current = elements;
+        match array_elements(element, context, &mut Vec::new(), &mut Vec::new()) {
+            Some(ArrayElements::Known(elements)) => current = elements,
+            Some(ArrayElements::Absent) => return true,
+            None => return false,
+        }
     }
     false
 }
@@ -5896,7 +6167,7 @@ fn first_call_of_a_value_that_is_not_callable(
     struct CallableScan<'a> {
         types: &'a TypeTable,
         program: &'a HirProgram,
-        inits: &'a HashMap<LocalId, HirExpr>,
+        inits: &'a LocalInits<'a>,
         reassigned: &'a HashSet<LocalId>,
         value_is_discarded: bool,
         found: Option<(oxc_span::Span, CalleeDefect)>,
@@ -5970,11 +6241,8 @@ fn first_call_of_a_value_that_is_not_callable(
             self.value_is_discarded = outer;
         }
     }
-    let mut collector = LocalInitCollector {
-        inits: HashMap::new(),
-        reassigned: HashSet::new(),
-    };
-    collector.visit_block(body);
+    let mut collector = LocalInitCollector::new();
+    collector.block(body);
     let mut scan = CallableScan {
         types,
         program,
@@ -6106,7 +6374,7 @@ impl Visitor for NullishLiteralScan {
 
 fn resolve_init_chain<'a>(
     expr: &'a HirExpr,
-    inits: &'a HashMap<LocalId, HirExpr>,
+    inits: &'a LocalInits<'a>,
     seen: &mut Vec<LocalId>,
 ) -> Option<&'a HirExpr> {
     match expr {
@@ -6127,7 +6395,7 @@ fn resolve_init_chain<'a>(
 fn object_literal_field<'a>(
     owner: &'a HirExpr,
     field_name: &Atom,
-    inits: &'a HashMap<LocalId, HirExpr>,
+    inits: &'a LocalInits<'a>,
 ) -> Option<&'a HirExpr> {
     let HirExpr::ObjectLiteral { fields, .. } = resolve_init_chain(owner, inits, &mut Vec::new())?
     else {
@@ -6143,7 +6411,7 @@ fn object_literal_field<'a>(
 
 fn resolve_closure_body<'a>(
     expr: &'a HirExpr,
-    inits: &'a HashMap<LocalId, HirExpr>,
+    inits: &'a LocalInits<'a>,
     program: &'a HirProgram,
 ) -> Option<&'a [HirStmt]> {
     match strip_assertions(expr) {
@@ -6167,7 +6435,7 @@ struct NullishValueScan<'a> {
     kinds: NullishKinds,
     types: &'a TypeTable,
     program: &'a HirProgram,
-    inits: &'a HashMap<LocalId, HirExpr>,
+    inits: &'a LocalInits<'a>,
     bindings: &'a HashSet<LocalId>,
     map_writes: &'a MapWrites,
     in_loops: bool,
@@ -6593,7 +6861,7 @@ struct NullishReturnScan<'a> {
     kinds: NullishKinds,
     types: &'a TypeTable,
     program: &'a HirProgram,
-    inits: HashMap<LocalId, HirExpr>,
+    inits: LocalInits<'a>,
     bindings: HashSet<LocalId>,
     map_writes: MapWrites,
     in_loops: bool,
@@ -6757,7 +7025,7 @@ struct ThrowValueScan<'a> {
     kinds: NullishKinds,
     types: &'a TypeTable,
     program: &'a HirProgram,
-    inits: &'a HashMap<LocalId, HirExpr>,
+    inits: &'a LocalInits<'a>,
     bindings: &'a HashSet<LocalId>,
     map_writes: &'a MapWrites,
     in_loops: bool,
@@ -6800,11 +7068,8 @@ fn closure_body_can_produce(
     types: &TypeTable,
     program: &HirProgram,
 ) -> bool {
-    let mut collector = LocalInitCollector {
-        inits: HashMap::new(),
-        reassigned: HashSet::new(),
-    };
-    collector.visit_block(body);
+    let mut collector = LocalInitCollector::new();
+    collector.block(body);
     let mut scan = NullishReturnScan {
         kinds,
         types,
@@ -7844,9 +8109,7 @@ impl ThrowEscapeScan<'_> {
         if self.expr_throws(disc) {
             return true;
         }
-        let Some(live) = literal_int(disc, &|_| None)
-            .map(|disc| live_switch_cases(&ConstantValue::Int(disc), cases))
-        else {
+        let Some(disc) = literal_int(disc, &|_| None) else {
             return cases.iter().any(|case| {
                 case.test
                     .as_ref()
@@ -7854,13 +8117,19 @@ impl ThrowEscapeScan<'_> {
                     || self.stmts_escape(&case.body)
             });
         };
+        let disc = ConstantValue::Int(disc);
+        let live = live_switch_cases(&disc, cases);
+        let definite_match = cases
+            .iter()
+            .position(|case| case.test.as_ref().and_then(constant_value).as_ref() == Some(&disc));
         cases.iter().enumerate().any(|(index, case)| {
-            live[index]
-                && (case
+            let selector_runs = definite_match.is_none_or(|match_index| index <= match_index);
+            let selector_escapes = selector_runs
+                && case
                     .test
                     .as_ref()
-                    .is_some_and(|test| self.expr_throws(test))
-                    || self.stmts_escape(&case.body))
+                    .is_some_and(|test| self.expr_throws(test));
+            selector_escapes || (live[index] && self.stmts_escape(&case.body))
         })
     }
 
@@ -8721,6 +8990,200 @@ mod tests {
             public_names.contains(&emitted_getter),
             "the chosen lowering must reserve its emitted accessor names"
         );
+    }
+
+    struct VisitorLocalInitCollector {
+        inits: std::collections::HashMap<ts_aot_core::LocalId, ts_aot_ir_hir::HirExpr>,
+        reassigned: HashSet<ts_aot_core::LocalId>,
+        addresses: HashSet<usize>,
+    }
+
+    impl ts_aot_ir_hir::Visitor for VisitorLocalInitCollector {
+        fn visit_expr(&mut self, expr: &ts_aot_ir_hir::HirExpr) {
+            match expr {
+                ts_aot_ir_hir::HirExpr::Assignment { target, .. }
+                | ts_aot_ir_hir::HirExpr::CompoundUpdate { target, .. } => {
+                    if let ts_aot_ir_hir::HirExpr::Local { id, .. } =
+                        super::strip_assertions(target)
+                    {
+                        self.reassigned.insert(*id);
+                    }
+                }
+                _ => {}
+            }
+            ts_aot_ir_hir::walk_expr(self, expr);
+        }
+
+        fn visit_stmt(&mut self, stmt: &ts_aot_ir_hir::HirStmt) {
+            if let ts_aot_ir_hir::HirStmt::Let {
+                id,
+                init: Some(init),
+                ..
+            } = stmt
+            {
+                self.inits.insert(*id, init.clone());
+                self.addresses.insert(std::ptr::from_ref(init) as usize);
+            }
+            ts_aot_ir_hir::walk_stmt(self, stmt);
+        }
+    }
+
+    fn outer_function<'a>(
+        output: &'a crate::FrontendOutput,
+        name: &str,
+    ) -> &'a ts_aot_ir_hir::HirFunction {
+        output
+            .program
+            .declarations
+            .iter()
+            .find_map(|decl| match decl {
+                ts_aot_ir_hir::HirDecl::Function(function) if function.name.as_str() == name => {
+                    Some(function)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("`{name}` must lower to a function declaration"))
+    }
+
+    fn assert_collector_matches_reference(
+        collector: &super::LocalInitCollector<'_>,
+        reference: &VisitorLocalInitCollector,
+    ) {
+        assert!(
+            !reference.inits.is_empty(),
+            "the fixture must declare locals"
+        );
+        assert_eq!(collector.inits.len(), reference.inits.len());
+        for (id, expected) in &reference.inits {
+            let stored = collector
+                .inits
+                .get(id)
+                .copied()
+                .unwrap_or_else(|| panic!("local {id:?} must be collected"));
+            assert_eq!(stored, expected, "the collected initializer must match");
+            assert!(
+                reference
+                    .addresses
+                    .contains(&(std::ptr::from_ref(stored) as usize)),
+                "the collected initializer must be the original HIR node, not a copy"
+            );
+        }
+    }
+
+    #[test]
+    fn local_init_collector_keeps_references_into_the_original_hir() {
+        let source = "function outer(): i32 {
+  let nested = (() => { let inner = 1; return inner; })();
+  let arrow = () => nested;
+  let expression = function () { return arrow; };
+  let object = { run: () => expression };
+  let array = [nested, object.run];
+  let choice = true ? array : [arrow];
+  let sequenced = (nested, arrow);
+  let unary = -nested;
+  let binary = nested + 1;
+  let indexed = array[0];
+  let templated = `value ${nested}`;
+  for (const item of array) { let iterated = item; }
+  for (const key in object) { let keyed = key; }
+  while (nested > 0) { let looped = 1; break; }
+  do { let repeated = 1; } while (false);
+  switch (nested) { case 1: { let cased = 1; break; } default: { let defaulted = 2; } }
+  try { let tried = 1; } catch (error) { let caught = 2; } finally { let finalized = 3; }
+  if (nested > 0) { throw nested; }
+  nested = 2;
+  nested += 1;
+  return choice[0] + sequenced[0] + unary + binary + indexed + templated.length + array.length;
+}
+";
+        let output = crate::FrontendPass::new().run("test.ts", source);
+        let function = outer_function(&output, "outer");
+
+        let mut reference = VisitorLocalInitCollector {
+            inits: std::collections::HashMap::new(),
+            reassigned: HashSet::new(),
+            addresses: HashSet::new(),
+        };
+        for stmt in &function.body {
+            ts_aot_ir_hir::Visitor::visit_stmt(&mut reference, stmt);
+        }
+
+        let mut collector = super::LocalInitCollector::new();
+        collector.block(&function.body);
+
+        assert_collector_matches_reference(&collector, &reference);
+        assert!(
+            reference.inits.len() >= 20,
+            "the fixture must cover the walker's statement and expression arms"
+        );
+        assert_eq!(collector.reassigned, reference.reassigned);
+        assert!(
+            !collector.reassigned.is_empty(),
+            "the fixture must reassign a local"
+        );
+    }
+
+    #[test]
+    fn local_init_collector_keeps_references_from_an_initializer_expression() {
+        let source = "function outer(): i32 {
+  let field = (() => { let held = 2; let nested = (() => { let deep = 3; return deep; })(); return held + nested; })();
+  return field;
+}
+";
+        let output = crate::FrontendPass::new().run("test.ts", source);
+        let function = outer_function(&output, "outer");
+        let init = function
+            .body
+            .iter()
+            .find_map(|stmt| match stmt {
+                ts_aot_ir_hir::HirStmt::Let {
+                    init: Some(init), ..
+                } => Some(init),
+                _ => None,
+            })
+            .expect("the fixture must declare a local with an initializer");
+
+        let mut reference = VisitorLocalInitCollector {
+            inits: std::collections::HashMap::new(),
+            reassigned: HashSet::new(),
+            addresses: HashSet::new(),
+        };
+        ts_aot_ir_hir::Visitor::visit_expr(&mut reference, init);
+
+        let mut collector = super::LocalInitCollector::new();
+        collector.expr(init);
+
+        assert_collector_matches_reference(&collector, &reference);
+        assert_eq!(collector.inits.len(), 3);
+    }
+
+    #[test]
+    fn local_init_collector_keeps_references_from_a_class_field_initializer() {
+        let source = "class Holder {
+  field: number = (() => { let held = 1; let nested = (() => { let deep = 2; return deep; })(); return held + nested; })();
+}
+";
+        let output = crate::FrontendPass::new().run("test.ts", source);
+        let init = output
+            .program
+            .class_field_inits
+            .values()
+            .flatten()
+            .find_map(|(name, value)| (name.as_str() == "field").then_some(value))
+            .expect("the class field initializer must be lowered");
+
+        let mut reference = VisitorLocalInitCollector {
+            inits: std::collections::HashMap::new(),
+            reassigned: HashSet::new(),
+            addresses: HashSet::new(),
+        };
+        ts_aot_ir_hir::Visitor::visit_expr(&mut reference, init);
+
+        let mut collector = super::LocalInitCollector::new();
+        collector.expr(init);
+
+        assert_collector_matches_reference(&collector, &reference);
+        assert_eq!(collector.inits.len(), 3);
     }
 
     #[test]

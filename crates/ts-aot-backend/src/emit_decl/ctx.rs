@@ -1763,6 +1763,7 @@ pub(super) fn mutably_borrowed_arg_index(op: RuntimeOp) -> Option<usize> {
         RuntimeOp::GeneratorNext
         | RuntimeOp::ArrayPush
         | RuntimeOp::ArraySet
+        | RuntimeOp::ArraySetLen
         | RuntimeOp::MapSet => Some(0),
         _ => None,
     }

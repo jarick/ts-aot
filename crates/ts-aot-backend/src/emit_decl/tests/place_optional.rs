@@ -266,7 +266,8 @@ fn optional_chain_index_with_optional_element_emits_and_then() {
     let s = tokens.to_string();
     assert!(
         s.contains(
-            "arr . as_ref () . and_then (| o | o . get (i as usize) . copied () . flatten ())"
+            "arr . as_ref () . and_then (| o | o . get (ts_aot_runtime :: \
+             __ts_aot_array_index_or_absent ((i) as f64) as usize) . copied () . flatten ())"
         ),
         "an optional array element must be read through the checked `get` accessor (an \
          out-of-range index yields `undefined`) and must flatten to one `Option` via `and_then` \
@@ -324,7 +325,10 @@ fn optional_chain_index_with_optional_base_emits_as_ref_and_then() {
     let tokens = emit_decls(&prog, &types).expect("OptionalChain index must emit");
     let s = tokens.to_string();
     assert!(
-        s.contains("arr . as_ref () . and_then (| o | o . get (i as usize) . copied ())"),
+        s.contains(
+            "arr . as_ref () . and_then (| o | o . get (ts_aot_runtime :: \
+             __ts_aot_array_index_or_absent ((i) as f64) as usize) . copied ())"
+        ),
         "Optional base + Index must emit `arr.as_ref().and_then(|o| o.get(i as usize).copied())` \
          — the index must be inside the closure, not on Option<&T> directly (which doesn't \
          compile), and the checked `get` accessor must turn an out-of-range index into `undefined` \
@@ -385,7 +389,8 @@ fn optional_chain_index_with_non_copy_element_clones_through_the_checked_accesso
     let s = tokens.to_string();
     assert!(
         s.contains(
-            "arr . as_ref () . and_then (| o | o . get (i as usize) . cloned () . flatten ())"
+            "arr . as_ref () . and_then (| o | o . get (ts_aot_runtime :: \
+             __ts_aot_array_index_or_absent ((i) as f64) as usize) . cloned () . flatten ())"
         ),
         "a non-Copy optional element must be read through the checked `get` accessor, cloned and \
          flattened; got: {s}"
@@ -434,7 +439,8 @@ fn optional_chain_index_with_non_optional_base_falls_back_to_mvp() {
     let tokens = emit_decls(&prog, &types).expect("MVP fallback must emit");
     let s = tokens.to_string();
     assert!(
-        s.contains("arr [i as usize]") && !s.contains("as_ref"),
+        s.contains("arr [ts_aot_runtime :: __ts_aot_array_index ((i) as f64) as usize]")
+            && !s.contains("as_ref"),
         "Non-Optional base + Index must fall back to MVP rr[i] (no Option machinery). Got: {s}"
     );
 }

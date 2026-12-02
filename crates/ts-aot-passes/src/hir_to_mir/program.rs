@@ -10,12 +10,15 @@ use ts_aot_ir_hir::{
     ObjectLiteralField, Visitor, walk_expr, walk_stmt,
 };
 use ts_aot_ir_mir::{
-    FunctionEffects, FunctionKind, MirBody, MirDecl, MirExpr, MirFieldDecl, MirFunctionDecl,
-    MirGlobalDecl, MirImport, MirParam, MirProgram, MirStructDecl,
+    FunctionEffects, FunctionKind, MirBlock, MirBody, MirDecl, MirExpr, MirFieldDecl,
+    MirFunctionDecl, MirGlobalDecl, MirImport, MirParam, MirProgram, MirStmt, MirStructDecl,
 };
 
 use crate::PassContext;
-use crate::hir_to_mir::converter::ExprConverter;
+use crate::hir_to_mir::convert_expr::rebind::{
+    GlobalWriteSummary, RebindContext, global_write_summaries,
+};
+use crate::hir_to_mir::converter::{ClassAllocTarget, ExprConverter};
 
 const NAMESPACE_PATH_COLLISION_DIAG: &str = "E0503";
 const RUST_IDENT_SUFFIX_OVERFLOW_DIAG: &str = "E0504";
@@ -85,6 +88,12 @@ pub(crate) fn convert_function(
 ) -> MirFunctionDecl {
     let param_ids: Vec<LocalId> = f.params.iter().map(|p| p.id).collect();
     converter.reset_for_function(function_remap, &param_ids, namespace_path);
+    converter.self_param = f
+        .params
+        .iter()
+        .find(|p| p.name.as_str() == "this")
+        .map(|p| p.id);
+    converter.rebuild_rebind_facts(&f.body, types);
     converter.set_return_ty(f.ret);
     for p in &f.params {
         converter.register_local_name(p.id, p.name.clone());
@@ -269,7 +278,7 @@ pub fn convert_program(
         &mut field_id_lookup,
     );
     let PreAssignState {
-        pre_id: _,
+        pre_id: class_alloc_helper_base,
         name_to_function,
         function_params,
         struct_id_map,
@@ -285,7 +294,19 @@ pub fn convert_program(
     } = pre_state;
     let name_to_function = Arc::new(name_to_function);
     let mut converter = ExprConverter::with_function_remap_and_offset(HashMap::new(), 0);
+    converter.next_class_alloc_helper_id = class_alloc_helper_base;
     converter.name_to_function = Arc::clone(&name_to_function);
+    converter.function_globals = Arc::new({
+        let empty_globals: HashMap<FunctionId, GlobalWriteSummary> = HashMap::new();
+        let rebind_ctx = RebindContext {
+            program: hir,
+            name_to_function: &name_to_function,
+            function_globals: &empty_globals,
+            types,
+            self_param: None,
+        };
+        global_write_summaries(&rebind_ctx)
+    });
     converter.function_params = Arc::new(function_params);
     converter.set_program(Arc::new(HirProgram::clone(hir)));
     converter.set_program_tables(
@@ -309,8 +330,92 @@ pub fn convert_program(
         mutated_globals: collect_mutated_globals(&hir.declarations),
     };
     convert_decls_recursive(&hir.declarations, &mut mir, &mut convert_state, &[]);
+    build_class_alloc_helpers(&mut mir, &mut convert_state);
     debug_check_name_to_function(&mir, &convert_state.name_to_function);
     mir
+}
+
+fn build_class_alloc_helpers(mir: &mut MirProgram, state: &mut ConvertState) {
+    let mut cursor = 0usize;
+    loop {
+        let Some((ty, struct_id, namespace_path)) = state
+            .converter
+            .class_alloc_helper_requests
+            .get(cursor)
+            .cloned()
+        else {
+            return;
+        };
+        cursor += 1;
+        let Some(id) = state.converter.class_alloc_helpers.get(&ty).copied() else {
+            continue;
+        };
+        let (name, sanitized) = disambiguate_rust_ident(
+            &Atom::from(format!("__ts_aot_class_field_init_{}", id.raw())),
+            &state.converted_names,
+            &state.seen_sanitized_names,
+            state.ctx,
+        )
+        .unwrap_or_else(|()| {
+            (
+                Atom::from(format!("__ts_aot_class_field_init_{}", id.raw())),
+                format!("__ts_aot_class_field_init_{}", id.raw()),
+            )
+        });
+        state.converted_names.insert(name.clone());
+        state.seen_sanitized_names.insert(sanitized);
+        let decl = build_class_alloc_helper(ty, struct_id, id, name, &namespace_path, state);
+        mir.push_decl(MirDecl::Function(decl));
+    }
+}
+
+fn build_class_alloc_helper(
+    ty: TypeId,
+    struct_id: StructId,
+    id: FunctionId,
+    name: Atom,
+    namespace_path: &[String],
+    state: &mut ConvertState,
+) -> MirFunctionDecl {
+    state
+        .converter
+        .reset_for_function(HashMap::new(), &[], namespace_path);
+    state.converter.set_return_ty(ty);
+    let throws = state.converter.class_field_init_throws(ty, state.types);
+    state.converter.set_current_throws(throws);
+    let mut stmts: Vec<MirStmt> = Vec::new();
+    state.converter.class_alloc_in_progress.push(ty);
+    let alloc_id = state.converter.class_literal_local(
+        ty,
+        ClassAllocTarget {
+            struct_id,
+            out: &mut stmts,
+            shared_struct_ids: &mut state.struct_id_map,
+            shared_next_struct: &mut state.next_struct_id,
+        },
+        state.types,
+        state.ctx,
+    );
+    state.converter.class_alloc_in_progress.pop();
+    stmts.push(MirStmt::Return(Some(MirExpr::Local(alloc_id))));
+    let locals = state.converter.take_temp_locals();
+    MirFunctionDecl {
+        id,
+        name,
+        export_name: None,
+        params: Vec::new(),
+        ret: ty,
+        throws,
+        body: MirBody {
+            locals,
+            block: MirBlock { stmts },
+        },
+        kind: FunctionKind::Plain,
+        effects: FunctionEffects {
+            can_throw: throws.is_some(),
+            is_async: false,
+        },
+    }
 }
 
 struct MutatedGlobalCollector<'a> {

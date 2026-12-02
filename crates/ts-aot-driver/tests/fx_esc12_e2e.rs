@@ -138,7 +138,7 @@ fn function_body(body: &str) -> String {
 }
 
 const PRELUDE: &str = "function g(): number { return 5; }\n";
-const THROWS: &str = "const f = (): number => { throw 1; };";
+const THROWS: &str = "const f = (): number => { throw 7; };";
 const NULLISH_STORE: &str = "cannot hold `undefined`";
 const UNREPRESENTABLE: &str = "cannot be represented in Rust";
 const NOT_CALLABLE: &str = "calls a value that is not a function";
@@ -180,7 +180,7 @@ fn aliased_wrapper(alias: &str) -> String {
 fn throwing_class(body: &str) -> String {
     format!(
         "class A {{ x: number = (() => {{ {THROWS} {body} }})(); }}\n\
-         export function got(): number {{ try {{ return new A().x; }} catch {{ return 42; }} }}\n"
+         export function got(): number {{ try {{ return new A().x; }} catch (e) {{ return e === 7 ? 42 : 0; }} }}\n"
     )
 }
 
@@ -207,7 +207,7 @@ fn single_closure_wrapper(return_type: &str, tail: &str) -> String {
 fn annotated_throwing_class(body: &str) -> String {
     format!(
         "class A {{ x: number = ((): number => {{ {THROWS} {body} }})(); }}\n\
-         export function got(): number {{ try {{ return new A().x; }} catch {{ return 42; }} }}\n"
+         export function got(): number {{ try {{ return new A().x; }} catch (e) {{ return e === 7 ? 42 : 0; }} }}\n"
     )
 }
 
@@ -1088,12 +1088,24 @@ fn a_call_through_an_unknown_callee_is_refused() {
         assert_node_value_and_refusal(label, &function_body(body), expected, message);
     }
     let out = compile(NESTED);
-    assert!(
-        out.diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code.as_str() == "E0416"),
-        "a call through a local that only aliases a function declaration must be refused; got {:?}",
-        out.diagnostics
+    let diagnostic = out
+        .diagnostics
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.code.as_str() == "E0416" && diagnostic.message.contains(UNTYPED_CALLEE)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "a call through a local that only aliases a function declaration must be refused \
+                 with {UNTYPED_CALLEE:?}; got {:?}",
+                out.diagnostics
+            )
+        });
+    let site = &NESTED[diagnostic.span.start as usize..diagnostic.span.end as usize];
+    assert_eq!(
+        site, "g()",
+        "the {UNTYPED_CALLEE:?} refusal must point at the untyped call `g()` inside the nested \
+         closure, not at `mk()`; got {site:?}"
     );
     assert!(
         out.rust_source.is_none(),

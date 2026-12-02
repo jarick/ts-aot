@@ -1,5 +1,9 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ts_aot_driver::{CompileOptions, Driver, EmitStage};
 use ts_aot_test_support::run_generated_crate;
+
+static NODE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn compile(source: &str) -> ts_aot_driver::DriverOutput {
     Driver::new().compile_source(
@@ -10,6 +14,37 @@ fn compile(source: &str) -> ts_aot_driver::DriverOutput {
             module: true,
         },
     )
+}
+
+fn node_stdout(label: &str, source: &str) -> std::process::Output {
+    let counter = NODE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "ts_aot_rv5_arrays_{}_{}_{}",
+        std::process::id(),
+        label,
+        counter
+    ));
+    std::fs::create_dir_all(&dir).expect("create the node fixture directory");
+    let file = dir.join("fixture.ts");
+    std::fs::write(&file, format!("{source}\nconsole.log(String(got()));\n"))
+        .expect("write the node fixture");
+    let output = std::process::Command::new("node")
+        .arg("--experimental-strip-types")
+        .arg(&file)
+        .output()
+        .expect("run node --experimental-strip-types");
+    let _ = std::fs::remove_dir_all(&dir);
+    output
+}
+
+fn node_text(label: &str, source: &str) -> String {
+    let output = node_stdout(label, source);
+    assert!(
+        output.status.success(),
+        "{label}: node --experimental-strip-types must run the fixture;\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 fn rust_of(source: &str) -> String {
@@ -42,6 +77,12 @@ fn main_that_prints(package: &str) -> String {
 }
 
 fn run_and_normalize(package: &str, source: &str, expected: &str) -> String {
+    assert_eq!(
+        node_text(package, source),
+        expected,
+        "{package}: `node --experimental-strip-types` must print {expected} for this source, so \
+         the generated crate must print {expected}"
+    );
     let rust = rust_of(source);
     let stdout = run_generated_crate(package, &rust, &main_that_prints(package));
     let printed = stdout.lines().last().unwrap_or_default().trim().to_owned();
@@ -71,6 +112,9 @@ const GLOBAL_SEQUENCE_INDEX: &str = "const g = [1, 2, 3]; \
      export function got(): number { let i = 0; return g[(i = 2, i)]; }";
 
 const GLOBAL_INDEX_PUSHES: &str = "const g = [1, 2, 3]; \
+     export function got(): number { return g[(g.push(9), 3)]; }";
+
+const GLOBAL_INDEX_PUSHES_FIRST_SLOT: &str = "const g = [1, 2, 3]; \
      export function got(): number { return g[(g.push(9), 0)]; }";
 
 const GLOBAL_INDEX_WRITES_THE_ELEMENT: &str = "const g = [1, 2, 3]; \
@@ -84,7 +128,7 @@ const GLOBAL_INDEX_REBINDS_THE_GLOBAL: &str = "class C { x: number; constructor(
          const one: (C | undefined)[] = [new C(1)]; \
          const nine: (C | undefined)[] = [new C(9)]; \
          a = one; b = nine; \
-         const v = a[swap()]; const w = v?.x; return w === 9 ? 2 : 1; }";
+         const v = a[swap()]; const w = v?.x; return w ?? -1; }";
 
 const GLOBAL_INDEX_REBINDS_THE_GLOBAL_THROUGH_A_CALL: &str = "class C { x: number; constructor(x: number) { this.x = x; } } \
      let a: (C | undefined)[] = []; \
@@ -95,7 +139,7 @@ const GLOBAL_INDEX_REBINDS_THE_GLOBAL_THROUGH_A_CALL: &str = "class C { x: numbe
          const one: (C | undefined)[] = [new C(1)]; \
          const nine: (C | undefined)[] = [new C(9)]; \
          a = one; b = nine; \
-         const v = a[outer()]; const w = v?.x; return w === 9 ? 2 : 1; }";
+         const v = a[outer()]; const w = v?.x; return w ?? -1; }";
 
 const GLOBAL_INDEX_REBINDS_THE_GLOBAL_FROM_AN_ASSIGNMENT_TARGET: &str = "class C { x: number; constructor(x: number) { this.x = x; } } \
      let a: (C | undefined)[] = []; \
@@ -107,7 +151,7 @@ const GLOBAL_INDEX_REBINDS_THE_GLOBAL_FROM_AN_ASSIGNMENT_TARGET: &str = "class C
          const one: (C | undefined)[] = [new C(1)]; \
          const nine: (C | undefined)[] = [new C(9)]; \
          a = one; b = nine; \
-         const v = a[f()]; const w = v?.x; return w === 9 ? 2 : 1; }";
+         const v = a[f()]; const w = v?.x; return w ?? -1; }";
 
 const GLOBAL_INDEX_REBINDS_THE_GLOBAL_FROM_EVERY_ASSIGNMENT_TARGET_SHAPE: &str = "class C { x: number; constructor(x: number) { this.x = x; } } \
      class P { n: number; constructor(n: number) { this.n = n; } } \
@@ -124,27 +168,27 @@ const GLOBAL_INDEX_REBINDS_THE_GLOBAL_FROM_EVERY_ASSIGNMENT_TARGET_SHAPE: &str =
          const one: (C | undefined)[] = [new C(1)]; \
          const nine: (C | undefined)[] = [new C(9)]; \
          a = one; b = nine; \
-         const v = a[viaGlobal()]; const w = v?.x; return w === 9 ? 2 : 1; } \
+         const v = a[viaGlobal()]; const w = v?.x; return w ?? -1; } \
      function readThroughLocal(): number { \
          const one: (C | undefined)[] = [new C(1)]; \
          const nine: (C | undefined)[] = [new C(9)]; \
          a = one; b = nine; \
-         const v = a[viaLocal()]; const w = v?.x; return w === 9 ? 2 : 1; } \
+         const v = a[viaLocal()]; const w = v?.x; return w ?? -1; } \
      function readThroughNested(): number { \
          const one: (C | undefined)[] = [new C(1)]; \
          const nine: (C | undefined)[] = [new C(9)]; \
          a = one; b = nine; \
-         const v = a[viaNested()]; const w = v?.x; return w === 9 ? 2 : 1; } \
+         const v = a[viaNested()]; const w = v?.x; return w ?? -1; } \
      function readThroughField(): number { \
          const one: (C | undefined)[] = [new C(1)]; \
          const nine: (C | undefined)[] = [new C(9)]; \
          a = one; b = nine; \
-         const v = a[viaField()]; const w = v?.x; return w === 9 ? 2 : 1; } \
+         const v = a[viaField()]; const w = v?.x; return w ?? -1; } \
      function readThroughClosure(): number { \
          const one: (C | undefined)[] = [new C(1)]; \
          const nine: (C | undefined)[] = [new C(9)]; \
          a = one; b = nine; \
-         const v = a[viaClosure()]; const w = v?.x; return w === 9 ? 2 : 1; } \
+         const v = a[viaClosure()]; const w = v?.x; return w ?? -1; } \
      export function got(): number { \
          return readThroughGlobal() * 10000 + readThroughLocal() * 1000 + \
              readThroughNested() * 100 + readThroughField() * 10 + readThroughClosure(); }";
@@ -167,7 +211,7 @@ fn an_owned_global_array_getter_borrows_the_global_instead_of_copying_it_into_th
 fn an_owned_global_array_getter_binds_the_index_before_it_binds_the_array() {
     let norm = run_and_normalize("rv5_global_grow", GLOBAL_INDEX_GROWS_THE_ARRAY, "5");
     let index_at = norm
-        .find("let__ts_index=grow(__ctx)asi64;")
+        .find("let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((grow(__ctx))asf64)asi64;")
         .expect("the index expression must be bound before the array");
     let array_at = norm
         .find("let__ts_array=unsafe{&*::core::ptr::addr_of!(g)};")
@@ -195,7 +239,7 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_may_re
         .find("from_iter_in((*::core::ptr::addr_of!(a)).iter().cloned(),__ctx.arena)")
         .expect("a rebinding index forces the global to be copied before the index runs");
     let index_at = norm
-        .find("let__ts_index=swap(__ctx)asi64;")
+        .find("let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((swap(__ctx))asf64)asi64;")
         .expect("the rebinding index must still be evaluated");
     assert!(
         array_at < index_at,
@@ -216,7 +260,7 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_rebind
         .find("from_iter_in((*::core::ptr::addr_of!(a)).iter().cloned(),__ctx.arena)")
         .expect("a rebinding reached through a call chain still forces the earlier copy");
     let index_at = norm
-        .find("let__ts_index=outer(__ctx)asi64;")
+        .find("let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((outer(__ctx))asf64)asi64;")
         .expect("the rebinding index must still be evaluated");
     assert!(
         array_at < index_at,
@@ -239,7 +283,7 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_rebind
                  global and must force the earlier copy",
         );
     let index_at = norm
-        .find("let__ts_index=f(__ctx)asi64;")
+        .find("let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((f(__ctx))asf64)asi64;")
         .expect("the rebinding index must still be evaluated");
     assert!(
         array_at < index_at,
@@ -257,11 +301,11 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_rebind
         "11111",
     );
     for index_call in [
-        "let__ts_index=viaGlobal(__ctx)asi64;",
-        "let__ts_index=viaLocal(__ctx)asi64;",
-        "let__ts_index=viaNested(__ctx)asi64;",
-        "let__ts_index=viaField(__ctx)asi64;",
-        "let__ts_index=viaClosure(__ctx)asi64;",
+        "let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((viaGlobal(__ctx))asf64)asi64;",
+        "let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((viaLocal(__ctx))asf64)asi64;",
+        "let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((viaNested(__ctx))asf64)asi64;",
+        "let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((viaField(__ctx))asf64)asi64;",
+        "let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((viaClosure(__ctx))asf64)asi64;",
     ] {
         assert!(
             norm.contains(index_call),
@@ -281,7 +325,7 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_rebind
 fn a_plain_index_read_of_an_owned_global_keeps_evaluating_the_index_before_the_array() {
     let norm = run_and_normalize("rv5_global_sequence", GLOBAL_SEQUENCE_INDEX, "3");
     let index_at = norm
-        .find("__ts_index=iasusize")
+        .find("__ts_index=ts_aot_runtime::__ts_aot_array_index((i)asf64)asusize")
         .expect("the sequence index must be evaluated");
     let array_at = norm
         .find("addr_of!(g)")
@@ -295,7 +339,16 @@ fn a_plain_index_read_of_an_owned_global_keeps_evaluating_the_index_before_the_a
 
 #[test]
 fn a_plain_index_read_of_an_owned_global_sees_a_push_done_by_the_index_expression() {
-    let norm = run_and_normalize("rv5_global_push", GLOBAL_INDEX_PUSHES, "1");
+    let norm = run_and_normalize("rv5_global_push", GLOBAL_INDEX_PUSHES, "9");
+    assert!(
+        norm.contains("addr_of!(g)"),
+        "the read must go through the global; got:\n{norm}"
+    );
+}
+
+#[test]
+fn a_plain_index_read_of_an_owned_global_sees_a_push_before_the_pushed_slot() {
+    let norm = run_and_normalize("rv5_global_push_first", GLOBAL_INDEX_PUSHES_FIRST_SLOT, "1");
     assert!(
         norm.contains("addr_of!(g)"),
         "the read must go through the global; got:\n{norm}"
