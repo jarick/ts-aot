@@ -134,6 +134,7 @@ pub struct SwitchCase {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConstValue {
     Int(i128),
+    Float(f64),
     String(Atom),
 }
 
@@ -403,6 +404,7 @@ pub enum RuntimeOp {
     ArrayGet,
     ArraySet,
     ArrayLen,
+    ArraySetLen,
     ArrayPush,
     ArrayFrom,
     ArrayFromString,

@@ -124,7 +124,7 @@ impl ExprConverter {
             }
             MirPlace::Index { base, index, ty } => {
                 let new_base = self.ensure_mir_expr_pure_components(*base, out);
-                let new_index = self.ensure_mir_expr_pure_components(*index, out);
+                let new_index = self.ensure_index_pure_components(*index, out);
                 MirPlace::Index {
                     base: Box::new(new_base),
                     index: Box::new(new_index),
@@ -152,7 +152,7 @@ impl ExprConverter {
             }
             MirPlaceBase::Index { base, index, ty } => {
                 let new_base = self.ensure_mir_expr_pure_components(*base, out);
-                let new_index = self.ensure_mir_expr_pure_components(*index, out);
+                let new_index = self.ensure_index_pure_components(*index, out);
                 MirPlaceBase::Index {
                     base: Box::new(new_base),
                     index: Box::new(new_index),
@@ -169,6 +169,22 @@ impl ExprConverter {
         }
     }
 
+    fn ensure_index_pure_components(&mut self, expr: MirExpr, out: &mut Vec<MirStmt>) -> MirExpr {
+        if matches!(expr, MirExpr::Global(_)) {
+            let local = self.fresh_local();
+            let local_ty = mir_expr_ty(&expr);
+            self.push_temp_local(local, local_ty);
+            out.push(MirStmt::Let {
+                local,
+                ty: local_ty,
+                init: Some(expr),
+                mutable: false,
+            });
+            return MirExpr::Local(local);
+        }
+        self.ensure_mir_expr_pure_components(expr, out)
+    }
+
     fn ensure_mir_expr_pure_components(
         &mut self,
         expr: MirExpr,
@@ -176,6 +192,7 @@ impl ExprConverter {
     ) -> MirExpr {
         match expr {
             MirExpr::Local(id) => MirExpr::Local(id),
+            MirExpr::Global(name) => MirExpr::Global(name),
             MirExpr::Field { base, field, ty } => {
                 let new_base = self.ensure_mir_expr_pure_components(*base, out);
                 MirExpr::Field {

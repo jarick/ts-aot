@@ -55,6 +55,13 @@ fn emit_js_string_expr(
             .is_some_and(|t| matches!(t, Type::String));
     if !is_string {
         let value = emit_expr(arg, ctx, emit_env, body_ctx)?;
+        let value = match super::super::coerce::existing_f64_id(emit_env.types) {
+            Some(f64_ty) => super::super::coerce::integer_arithmetic_in_float(
+                arg, f64_ty, ctx, emit_env, body_ctx,
+            )
+            .unwrap_or(value),
+            None => value,
+        };
         let coerced = quote!(ts_aot_runtime::JsString::from((#value).to_string().as_str()));
         return Ok(match ownership {
             StringOwnership::Borrowed => quote!(&#coerced),

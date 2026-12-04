@@ -222,6 +222,7 @@ mod tests {
             fields: vec![HirField {
                 name: Atom::new_inline("n"),
                 ty: TypeId::from_raw(3),
+                declare: false,
             }],
             methods: vec![method],
             extends: Some(Atom::new_inline("Base")),
@@ -438,6 +439,7 @@ mod tests {
         let f = HirField {
             name: Atom::new_inline("f"),
             ty: TypeId::from_raw(5),
+            declare: false,
         };
         assert_eq!(dump_field(&f), "f: 5");
     }

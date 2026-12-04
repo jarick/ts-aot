@@ -22,7 +22,7 @@ fn plain_number_into_optional_f32_narrows_the_payload_end_to_end() {
         .expect("emit-rust must populate rust_source for the optional-f32 check");
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("Some((n)asf32)"),
+        norm.contains("Some(((n)asf32))"),
         "a plain `f64` value reaching an optional `f32` target must cast the payload to `f32`; \
          got:\n{rust}"
     );

@@ -554,7 +554,7 @@ fn an_instance_field_initializer_that_reads_the_instance_is_refused() {
 
 #[test]
 fn a_throwing_instance_field_initializer_is_refused() {
-    assert_refusal(FIELD_INIT_THROWS, "E0416", "cannot propagate it");
+    assert_refusal(FIELD_INIT_THROWS, "E0416", "propagates no error type");
 }
 
 #[test]

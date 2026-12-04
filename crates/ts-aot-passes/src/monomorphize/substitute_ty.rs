@@ -27,6 +27,7 @@ pub fn substitute_field(
     HirField {
         name: field.name.clone(),
         ty: substitute_type(field.ty, mapping, types, result),
+        declare: field.declare,
     }
 }
 

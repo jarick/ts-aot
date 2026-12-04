@@ -1,13 +1,90 @@
 use std::collections::HashMap;
 
-use ts_aot_core::{Atom, StructId, TypeId, TypeTable};
+use ts_aot_core::{Atom, FunctionId, StructId, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::HirExpr;
 use ts_aot_ir_mir::{MirExpr, MirStmt, RuntimeOp};
 
 use crate::PassContext;
+use crate::hir_to_mir::convert_expr::util::has_potential_side_effects;
 use crate::hir_to_mir::converter::ExprConverter;
 
+enum TaggedTemplateCallee {
+    Named(Atom),
+    Direct(FunctionId),
+}
+
+struct TaggedTemplateSignature {
+    callee: TaggedTemplateCallee,
+    params: Vec<(TypeId, bool)>,
+    ret: Option<TypeId>,
+}
+
 impl ExprConverter {
+    fn tagged_template_function(
+        &self,
+        tag: &HirExpr,
+        types: &TypeTable,
+    ) -> Option<TaggedTemplateSignature> {
+        let (callee, params) = match tag {
+            HirExpr::Global { name, .. } => {
+                if let Some(named) = self.tagged_template_named_function(name) {
+                    return Some(named);
+                }
+                let fid = self.tagged_template_static_method_id(name)?;
+                let params = self.function_params.get(&fid)?.clone();
+                (TaggedTemplateCallee::Direct(fid), params)
+            }
+            HirExpr::Field {
+                owner, field_name, ..
+            } => {
+                let HirExpr::Global { name, .. } = owner.as_ref() else {
+                    return None;
+                };
+                let sid = self.lookup_class_struct_by_name(name)?;
+                let fid = *self.method_map.get(&(sid, field_name.clone(), true))?;
+                let params = self.function_params.get(&fid)?.clone();
+                (TaggedTemplateCallee::Direct(fid), params)
+            }
+            _ => return None,
+        };
+        Some(TaggedTemplateSignature {
+            callee,
+            params,
+            ret: self.indirect_callee_result_ty(tag, types),
+        })
+    }
+
+    fn tagged_template_named_function(&self, name: &Atom) -> Option<TaggedTemplateSignature> {
+        for depth in (0..=self.namespace_path.len()).rev() {
+            let probe =
+                crate::hir_to_mir::qualified_name(&self.namespace_path[..depth], name.as_str());
+            if let Some(function) = self.program.find_function_by_qualified_name(&probe) {
+                let params = function
+                    .params
+                    .iter()
+                    .map(|param| (param.ty, param.optional))
+                    .collect();
+                return Some(TaggedTemplateSignature {
+                    callee: TaggedTemplateCallee::Named(probe),
+                    params,
+                    ret: Some(function.ret),
+                });
+            }
+        }
+        None
+    }
+
+    fn tagged_template_static_method_id(&self, name: &Atom) -> Option<FunctionId> {
+        for depth in (0..=self.namespace_path.len()).rev() {
+            let probe =
+                crate::hir_to_mir::qualified_name(&self.namespace_path[..depth], name.as_str());
+            if let Some(&fid) = self.name_to_function.get(&probe) {
+                return Some(fid);
+            }
+        }
+        None
+    }
+
     pub(super) fn convert_template(
         &mut self,
         tag: Option<&HirExpr>,
@@ -21,14 +98,25 @@ impl ExprConverter {
         ctx: &mut PassContext,
     ) -> MirExpr {
         if let Some(tag_expr) = tag {
-            let tag_mir = self.convert_expr(
-                tag_expr,
-                out,
-                shared_struct_ids,
-                shared_next_struct,
-                types,
-                ctx,
-            );
+            let signature = self.tagged_template_function(tag_expr, types);
+            let mut tag_mir = match &signature {
+                Some(TaggedTemplateSignature {
+                    callee: TaggedTemplateCallee::Named(name),
+                    ..
+                }) => Some(MirExpr::Global(name.clone())),
+                Some(TaggedTemplateSignature {
+                    callee: TaggedTemplateCallee::Direct(_),
+                    ..
+                }) => None,
+                None => Some(self.convert_expr(
+                    tag_expr,
+                    out,
+                    shared_struct_ids,
+                    shared_next_struct,
+                    types,
+                    ctx,
+                )),
+            };
             let mut cooked_atoms: Vec<Atom> = Vec::with_capacity(cooked_parts.len());
             for cooked_opt in cooked_parts.iter() {
                 let cooked_text = cooked_opt.as_ref().map_or("", ts_aot_core::Atom::as_str);
@@ -50,16 +138,87 @@ impl ExprConverter {
                     ctx,
                 ));
             }
+            if let Some(signature) = &signature {
+                if let Some((first_ty, _)) = signature.params.first()
+                    && !matches!(
+                        types.resolve(*first_ty),
+                        None | Some(
+                            Type::Array { .. }
+                                | Type::Error
+                                | Type::GenericParam { .. }
+                                | Type::Union { .. }
+                        )
+                    )
+                {
+                    ctx.error(
+                        "E0406",
+                        "a tagged template passes its template strings array as the first \
+                         argument, but this tag's first parameter is not a string array, so the \
+                         generated crate would not compile. Declare the first parameter as \
+                         `string[]`",
+                        tag_expr.span(),
+                    );
+                    return MirExpr::Unit;
+                }
+                if call_args.len() > signature.params.len() {
+                    let extras = call_args.split_off(signature.params.len());
+                    for extra in extras {
+                        if !matches!(extra, MirExpr::TemplateStringsArray { .. })
+                            && has_potential_side_effects(&extra)
+                        {
+                            out.push(MirStmt::Expr(extra));
+                        }
+                    }
+                }
+                let mut index = call_args.len();
+                while index < signature.params.len() {
+                    if !signature.params[index].1 {
+                        ctx.error(
+                            "E0406",
+                            "a tagged template supplies the template strings array plus one \
+                             argument per substitution, but this tag declares more required \
+                             parameters; the generated crate would not compile",
+                            tag_expr.span(),
+                        );
+                        return MirExpr::Unit;
+                    }
+                    call_args.push(MirExpr::Unit);
+                    index += 1;
+                }
+            }
+            let result_ty = match &signature {
+                Some(TaggedTemplateSignature { ret: Some(ret), .. })
+                    if matches!(types.resolve(ty), None | Some(Type::Error))
+                        && !matches!(
+                            types.resolve(*ret),
+                            None | Some(Type::Error | Type::Void)
+                        ) =>
+                {
+                    *ret
+                }
+                _ => ty,
+            };
+            let init = match &signature {
+                Some(TaggedTemplateSignature {
+                    callee: TaggedTemplateCallee::Direct(fid),
+                    ..
+                }) => MirExpr::Call {
+                    callee: *fid,
+                    args: call_args,
+                    ty: result_ty,
+                },
+                _ => MirExpr::IndirectCall {
+                    callee: Box::new(tag_mir.take().expect("a named or computed tag")),
+                    args: call_args,
+                    ty: result_ty,
+                },
+            };
             let dest = self.fresh_local();
-            self.push_temp_local(dest, ty);
+            self.push_temp_local(dest, result_ty);
             out.push(MirStmt::Let {
                 local: dest,
-                ty,
-                init: Some(MirExpr::IndirectCall {
-                    callee: Box::new(tag_mir),
-                    args: call_args,
-                    ty,
-                }),
+                ty: result_ty,
+                init: Some(init),
                 mutable: false,
             });
             MirExpr::Local(dest)

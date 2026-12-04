@@ -1,18 +1,19 @@
 use std::collections::HashMap;
 
 use ts_aot_core::{Atom, StructId, Type, TypeId, TypeTable};
-use ts_aot_ir_hir::HirExpr;
-use ts_aot_ir_mir::{MirExpr, MirStmt};
+use ts_aot_ir_hir::{HirExpr, HirUnaryOp};
+use ts_aot_ir_mir::{MirExpr, MirStmt, UnaryOp};
 
 use crate::PassContext;
 use crate::hir_to_mir::converter::{ExprConverter, build_class_index, class_at_path};
+use globals::builtin_number_global_constant;
 
 mod array_buffer_dispatch;
 mod array_instance_dispatch;
 mod bigint_dispatch;
 mod binary;
 mod call;
-mod control;
+pub(crate) mod control;
 mod date_dispatch;
 mod extras;
 mod fallback_dispatch;
@@ -21,6 +22,8 @@ pub(crate) mod globals;
 mod json_dispatch;
 mod literals;
 mod place;
+pub(crate) mod rebind;
+mod receiver;
 mod runtime_dispatch;
 mod string_dispatch;
 mod symbol_dispatch;
@@ -29,7 +32,158 @@ mod typed_array_dispatch;
 pub(super) mod util;
 pub(crate) mod weakmap_dispatch;
 
+pub(super) const ARRAY_INDEX_DIAG: &str = "E0424";
+pub(super) const ARRAY_LENGTH_DIAG: &str = "E0425";
+
+const MAX_ARRAY_INDEX_EXCLUSIVE: f64 = 4_294_967_295.0;
+
+pub(super) fn owner_is_array(owner_ty: TypeId, types: &TypeTable) -> bool {
+    match types.resolve(owner_ty) {
+        Some(Type::Array { .. }) => true,
+        Some(Type::Optional { inner, .. }) => {
+            matches!(types.resolve(*inner), Some(Type::Array { .. }))
+        }
+        _ => false,
+    }
+}
+
+fn array_index_literal_value(value: &MirExpr) -> Option<f64> {
+    match value {
+        MirExpr::Int { value, .. } => Some(*value as f64),
+        MirExpr::Float { value, .. } => Some(*value),
+        MirExpr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => array_index_literal_value(expr).map(|value| -value),
+        _ => None,
+    }
+}
+
+fn is_array_index_number(value: f64) -> bool {
+    value.is_finite() && value.fract() == 0.0 && (0.0..MAX_ARRAY_INDEX_EXCLUSIVE).contains(&value)
+}
+
+fn array_index_key_text(index: &HirExpr) -> String {
+    match index {
+        HirExpr::String(text, _) => format!("\"{text}\""),
+        HirExpr::Bool(value, _) => value.to_string(),
+        HirExpr::Undefined(_) => "undefined".to_owned(),
+        HirExpr::Null(_) => "null".to_owned(),
+        HirExpr::Global { name, .. } => name.as_str().to_owned(),
+        HirExpr::Int(value, _) => value.to_string(),
+        HirExpr::Float(bits, _) => f64::from_bits(*bits).to_string(),
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => format!("-{}", array_index_key_text(expr)),
+        HirExpr::Sequence { exprs, .. } => exprs
+            .last()
+            .map_or_else(|| "this value".to_owned(), array_index_key_text),
+        _ => "this value".to_owned(),
+    }
+}
+
+fn array_index_error(index: &HirExpr, ctx: &mut PassContext) {
+    let key = array_index_key_text(index);
+    ctx.error(
+        ARRAY_INDEX_DIAG,
+        format!(
+            "`{key}` is not an AOT array index: JavaScript spells an array index as an integer in \
+             0..4294967295, so `{key}` addresses a non-index property, and the AOT array is a \
+             dense vector that owns only its indices and `length`; use an integer index, or hold \
+             the keyed data in a record or class whose fields the target can name"
+        ),
+        index.span(),
+    );
+}
+
 impl ExprConverter {
+    pub(super) fn convert_array_index(
+        &mut self,
+        index: &HirExpr,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> MirExpr {
+        let value = self.convert_expr(
+            index,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        if let Some(literal) = array_index_literal_value(&value) {
+            if !is_array_index_number(literal) {
+                array_index_error(index, ctx);
+                return MirExpr::Unit;
+            }
+            return MirExpr::Int {
+                value: literal as i128,
+                ty: types.intern(&Type::I64),
+            };
+        }
+        match &value {
+            MirExpr::Bool(_) | MirExpr::Unit | MirExpr::Null { .. } => {
+                array_index_error(index, ctx);
+                return MirExpr::Unit;
+            }
+            MirExpr::Global(name) if name.as_str() == "NaN" || name.as_str() == "Infinity" => {
+                array_index_error(index, ctx);
+                return MirExpr::Unit;
+            }
+            MirExpr::String { id, .. } => {
+                return match ts_aot_core::canonical_integer_index(id.as_str()) {
+                    Some(value) => MirExpr::Int {
+                        value: i128::from(value),
+                        ty: types.intern(&Type::I64),
+                    },
+                    None => {
+                        array_index_error(index, ctx);
+                        MirExpr::Unit
+                    }
+                };
+            }
+            _ => {}
+        }
+        match self
+            .effective_index_ty(index, types)
+            .and_then(|ty| types.resolve(ty))
+            .cloned()
+        {
+            Some(Type::F32 | Type::F64) => value,
+            Some(Type::Error) | None => value,
+            Some(
+                Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64,
+            ) => value,
+            _ => {
+                array_index_error(index, ctx);
+                MirExpr::Unit
+            }
+        }
+    }
+
+    fn effective_index_ty(&self, index: &HirExpr, types: &mut TypeTable) -> Option<TypeId> {
+        match index {
+            HirExpr::Sequence { exprs, .. } => {
+                let last = exprs.last()?;
+                self.effective_index_ty(last, types)
+            }
+            other => self.operand_static_ty(other, types),
+        }
+    }
+
     pub(super) fn convert_expr(
         &mut self,
         e: &HirExpr,
@@ -43,7 +197,7 @@ impl ExprConverter {
             HirExpr::Unit(_) => MirExpr::Unit,
             HirExpr::Bool(b, _) => MirExpr::Bool(*b),
             HirExpr::Int(v, _) => MirExpr::Int {
-                value: i128::from(*v),
+                value: *v,
                 ty: types.intern(&Type::I64),
             },
             HirExpr::Float(bits, _) => MirExpr::Float {
@@ -67,7 +221,16 @@ impl ExprConverter {
                 shared_next_struct,
                 ctx,
             ),
-            HirExpr::Global { name, .. } => MirExpr::Global(name.clone()),
+            HirExpr::Global { name, ty, .. } => {
+                if self.global_decl_type(name).is_none()
+                    && matches!(types.resolve(*ty), None | Some(Type::Error))
+                    && let Some(value) = builtin_number_global_constant(name.as_str())
+                {
+                    let f64_ty = types.intern(&Type::F64);
+                    return MirExpr::Float { value, ty: f64_ty };
+                }
+                MirExpr::Global(name.clone())
+            }
             HirExpr::Field {
                 owner,
                 field,
@@ -76,6 +239,15 @@ impl ExprConverter {
                 ..
             } => {
                 if let Some(mir) = self.try_math_constant_dispatch(
+                    owner,
+                    field_name.as_str(),
+                    e.span(),
+                    types,
+                    ctx,
+                ) {
+                    return mir;
+                }
+                if let Some(mir) = self.try_number_constant_dispatch(
                     owner,
                     field_name.as_str(),
                     e.span(),
@@ -168,30 +340,60 @@ impl ExprConverter {
                     );
                     return MirExpr::Unit;
                 }
+                let owner_mir = self.convert_expr(
+                    owner,
+                    out,
+                    shared_struct_ids,
+                    shared_next_struct,
+                    types,
+                    ctx,
+                );
                 let resolved_index_ty = types
                     .resolve(owner.ty())
                     .and_then(|t| match t {
                         Type::Array { element } => Some(*element),
                         _ => None,
                     })
+                    .or_else(|| {
+                        owner_mir.ty().and_then(|owner_ty| {
+                            types.resolve(owner_ty).and_then(|t| match t {
+                                Type::Array { element } => Some(*element),
+                                _ => None,
+                            })
+                        })
+                    })
                     .unwrap_or(*ty);
-                MirExpr::Index {
-                    base: Box::new(self.convert_expr(
-                        owner,
-                        out,
-                        shared_struct_ids,
-                        shared_next_struct,
-                        types,
-                        ctx,
-                    )),
-                    index: Box::new(self.convert_expr(
+                let checkpoint = out.len();
+                let index_mir = if owner_is_array(owner.ty(), types) {
+                    self.convert_array_index(
                         index,
                         out,
                         shared_struct_ids,
                         shared_next_struct,
                         types,
                         ctx,
-                    )),
+                    )
+                } else {
+                    self.convert_expr(
+                        index,
+                        out,
+                        shared_struct_ids,
+                        shared_next_struct,
+                        types,
+                        ctx,
+                    )
+                };
+                let (owner_mir, materialize_index) = self.snapshot_receiver_before_index(
+                    owner_mir, owner, index, checkpoint, out, types, ctx,
+                );
+                let index_mir = if materialize_index && !matches!(owner_mir, MirExpr::Global(_)) {
+                    self.materialize_index_if_needed(index_mir, out, types)
+                } else {
+                    index_mir
+                };
+                MirExpr::Index {
+                    base: Box::new(owner_mir),
+                    index: Box::new(index_mir),
                     ty: resolved_index_ty,
                 }
             }
@@ -312,9 +514,10 @@ impl ExprConverter {
                 types,
                 ctx,
             ),
-            HirExpr::Yield { expr, ty, .. } => self.convert_yield(
+            HirExpr::Yield { expr, ty, span } => self.convert_yield(
                 expr.as_deref(),
                 *ty,
+                *span,
                 out,
                 shared_struct_ids,
                 shared_next_struct,

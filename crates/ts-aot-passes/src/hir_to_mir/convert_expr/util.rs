@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use ts_aot_core::{Span, StructId, Type, TypeId, TypeTable};
-use ts_aot_ir_hir::HirExpr;
+use ts_aot_ir_hir::{HirExpr, HirUnaryOp};
 use ts_aot_ir_mir::{MirExpr, MirStmt};
 
 use crate::PassContext;
@@ -79,6 +79,19 @@ pub(super) fn mir_expr_ty(e: &MirExpr) -> TypeId {
             TypeId::from_raw(0)
         }
         MirExpr::Closure { fn_ty, .. } => *fn_ty,
+    }
+}
+
+pub(super) fn is_zero_array_len_literal(arg: &HirExpr) -> bool {
+    match arg {
+        HirExpr::Int(0, _) => true,
+        HirExpr::Float(bits, _) => *bits == 0 || *bits == (-0.0_f64).to_bits(),
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => is_zero_array_len_literal(expr),
+        _ => false,
     }
 }
 

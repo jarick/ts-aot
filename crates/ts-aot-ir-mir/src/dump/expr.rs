@@ -225,6 +225,7 @@ pub(crate) fn dump_stmt(stmt: &MirStmt, d: &mut Dumper) {
                 d.write("case ");
                 match &case.value {
                     ConstValue::Int(v) => d.write(&format!("{}:", v)),
+                    ConstValue::Float(v) => d.write(&format!("{v:?}:")),
                     ConstValue::String(s) => d.write(&format!("{:?}:", s.as_str())),
                 }
                 d.write("\n");
@@ -666,6 +667,7 @@ fn fmt_op(op: RuntimeOp) -> &'static str {
         RuntimeOp::NumberToPrecision => "number_to_precision",
         RuntimeOp::ArraySlice => "array_slice",
         RuntimeOp::ArrayIndexOf => "array_index_of",
+        RuntimeOp::ArraySetLen => "array_set_len",
     }
 }
 

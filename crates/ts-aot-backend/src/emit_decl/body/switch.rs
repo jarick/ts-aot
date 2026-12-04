@@ -1,13 +1,14 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
+use super::super::literals::integer_literal_fits;
 use super::super::types::emit_type_id_with_ctx;
 use super::expr::emit_expr;
-use super::helpers::{is_dynamic_expr, is_float_type, loop_label, value_ty};
+use super::helpers::{is_dynamic_expr, is_float_type, is_integer_type, loop_label, value_ty};
 use super::stmt::{emit_stmt, let_init_tokens};
 use crate::error::BackendError;
 use proc_macro2::{Ident, Literal, TokenStream};
 use quote::{format_ident, quote};
 use std::collections::HashSet;
-use ts_aot_core::{LocalId, Type, TypeId};
+use ts_aot_core::{LocalId, Type, TypeId, integer_literal_needs_f64};
 use ts_aot_ir_mir::{ConstValue, MirBlock, MirExpr, MirStmt};
 
 pub(super) fn emit_switch(
@@ -77,14 +78,52 @@ pub(super) fn emit_switch(
         ));
     }
     let mut arms: Vec<TokenStream> = Vec::with_capacity(cases.len() + 1);
+    let disc_integer_ty = value_ty(disc, ctx, emit_env, body_ctx)
+        .and_then(|ty| emit_env.types.resolve(ty))
+        .filter(|ty| is_integer_type(ty));
+    let float_guard_cases = case_bodies.iter().any(|(value, _)| {
+        integer_case_value(disc_integer_ty, value).is_some_and(integer_literal_needs_f64)
+    });
+    let disc_ident = if float_guard_cases || !decls.is_empty() {
+        Some(body_ctx.alloc_hoist_ident(&format!("__switch_disc_{}", body_ctx.alloc_block_id())))
+    } else {
+        None
+    };
     for (value, body_stmts) in &case_bodies {
+        if let Some(value) = integer_case_value(disc_integer_ty, value)
+            && integer_literal_needs_f64(value)
+        {
+            let disc_ident = disc_ident
+                .as_ref()
+                .expect("a float guard arm binds the discriminant");
+            let lit = super::emit_float(value as f64);
+            arms.push(quote!(_ if (#disc_ident as f64) == #lit => { #(#body_stmts)* }));
+            continue;
+        }
         let pat = match value {
             ConstValue::Int(v) => {
+                if disc_integer_ty.is_some_and(|target| !integer_literal_fits(*v, target)) {
+                    continue;
+                }
                 let lit = Literal::i128_unsuffixed(*v);
                 quote!(#lit)
             }
+            ConstValue::String(_) if disc_integer_ty.is_some() => continue,
             ConstValue::String(s) => {
                 let lit = Literal::string(s.as_str());
+                quote!(#lit)
+            }
+            ConstValue::Float(value) => {
+                let Some(target) = disc_integer_ty else {
+                    continue;
+                };
+                let Some(value) = integral_case_literal(*value) else {
+                    continue;
+                };
+                if !integer_literal_fits(value, target) {
+                    continue;
+                }
+                let lit = Literal::i128_unsuffixed(value);
                 quote!(#lit)
             }
         };
@@ -94,19 +133,33 @@ pub(super) fn emit_switch(
         Some(body_stmts) => arms.push(quote!(_ => { #(#body_stmts)* })),
         None => arms.push(quote!(_ => {})),
     }
-    if decls.is_empty() {
-        Ok(quote!(#lt: { match #disc_expr { #(#arms),* } }))
-    } else {
-        let disc_ident =
-            body_ctx.alloc_hoist_ident(&format!("__switch_disc_{}", body_ctx.alloc_block_id()));
-        Ok(quote!(
+    match &disc_ident {
+        Some(disc_ident) => Ok(quote!(
             #lt: {
                 let #disc_ident = #disc_expr;
                 #(#decls)*
                 match #disc_ident { #(#arms),* }
             }
-        ))
+        )),
+        None => Ok(quote!(#lt: { match #disc_expr { #(#arms),* } })),
     }
+}
+
+fn integer_case_value(disc_integer_ty: Option<&Type>, value: &ConstValue) -> Option<i128> {
+    let target = disc_integer_ty?;
+    let value = match value {
+        ConstValue::Int(value) => *value,
+        ConstValue::Float(value) => integral_case_literal(*value)?,
+        ConstValue::String(_) => return None,
+    };
+    integer_literal_fits(value, target).then_some(value)
+}
+
+fn integral_case_literal(value: f64) -> Option<i128> {
+    if !value.is_finite() || value.fract() != 0.0 {
+        return None;
+    }
+    format!("{value:.0}").parse::<i128>().ok()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,12 +190,17 @@ fn switch_case_equality(kind: SwitchChainKind, disc: &Ident, value: &ConstValue)
             let lit = Literal::f64_unsuffixed(*v as f64);
             quote!(#disc == #lit)
         }
+        (SwitchChainKind::Float, ConstValue::Float(v)) if v.is_nan() => quote!(false),
+        (SwitchChainKind::Float, ConstValue::Float(v)) => {
+            let lit = super::emit_float(*v);
+            quote!(#disc == #lit)
+        }
         (SwitchChainKind::String, ConstValue::String(s)) => {
             let lit = Literal::string(s.as_str());
             quote!(#disc == ts_aot_runtime::JsString::from(#lit))
         }
         (SwitchChainKind::Float, ConstValue::String(_))
-        | (SwitchChainKind::String, ConstValue::Int(_)) => quote!(false),
+        | (SwitchChainKind::String, ConstValue::Int(_) | ConstValue::Float(_)) => quote!(false),
     }
 }
 

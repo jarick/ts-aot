@@ -1,7 +1,7 @@
 mod convert_expr;
 mod convert_stmt;
 mod converter;
-mod nullish;
+pub(crate) mod nullish;
 mod ops;
 mod program;
 

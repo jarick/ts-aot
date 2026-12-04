@@ -16,7 +16,10 @@ pub use oxc_span::Span;
 pub use rust_ident::{
     NARROWED_LOCAL_PREFIX, escape_rust_ident, is_rust_keyword, sanitize_rust_ident,
 };
-pub use ty::{MemoryKind, NullishKinds, Type};
+pub use ty::{
+    MemoryKind, NullishKinds, Type, integer_literal_needs_f64,
+    numeric_array_element_coercion_allowed,
+};
 pub use type_table::TypeTable;
 pub use visibility::Visibility;
 

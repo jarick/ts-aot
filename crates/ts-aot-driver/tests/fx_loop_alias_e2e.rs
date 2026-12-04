@@ -227,7 +227,11 @@ fn a_never_called_throwing_closure_in_a_field_initializer_matches_node() {
 
 #[test]
 fn a_direct_throwing_call_in_a_field_initializer_is_still_refused() {
-    assert_refusal(FIELD_INIT_THROWING_CALL, "E0416", "cannot propagate it");
+    assert_refusal(
+        FIELD_INIT_THROWING_CALL,
+        "E0416",
+        "propagates no error type",
+    );
 }
 
 #[test]

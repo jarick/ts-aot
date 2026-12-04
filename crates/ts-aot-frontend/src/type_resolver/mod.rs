@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use oxc_ast::ast::TSType;
+use oxc_ast::ast::{TSType, TSTypeOperatorOperator};
 use ts_aot_core::{Diagnostic, DiagnosticBag, Type, TypeId, TypeTable};
 
 use crate::util::core_span_from_oxc;
@@ -143,6 +143,13 @@ pub(crate) fn resolve_simple_type(
             lookup,
             &mut diagnostics,
         )),
+        TSType::TSTypeOperatorType(op) => {
+            if matches!(op.operator, TSTypeOperatorOperator::Readonly) {
+                resolve_simple_type(Some(&op.type_annotation), types, lookup, diagnostics)
+            } else {
+                Some(types.intern(&Type::Error))
+            }
+        }
         TSType::TSTupleType(t) => Some(aggregate::resolve_tuple(
             &t.element_types,
             types,

@@ -105,6 +105,7 @@ fn features_for(op: RuntimeOp) -> &'static [RuntimeFeature] {
         | RuntimeOp::ArrayGet
         | RuntimeOp::ArraySet
         | RuntimeOp::ArrayLen
+        | RuntimeOp::ArraySetLen
         | RuntimeOp::ArrayPush
         | RuntimeOp::ArrayFrom
         | RuntimeOp::ArrayFromString

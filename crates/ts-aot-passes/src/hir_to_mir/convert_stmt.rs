@@ -3,11 +3,116 @@ use std::collections::{HashMap, HashSet};
 use ts_aot_core::{Atom, LocalId, NullishKinds, Span, StructId, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{HirBinaryOp, HirCallee, HirExpr, HirStmt, Visitor, walk_expr, walk_stmt};
 use ts_aot_ir_mir::{
-    ConstValue, MirBlock, MirExpr, MirLocalDecl, MirPlace, MirStmt, SwitchCase, UnaryOp,
+    BinaryOp, ConstValue, MirBlock, MirExpr, MirLocalDecl, MirPlace, MirStmt, SwitchCase, UnaryOp,
 };
 
 use crate::PassContext;
 use crate::hir_to_mir::converter::ExprConverter;
+
+fn switch_case_const_value(expr: &MirExpr) -> Option<ConstValue> {
+    match expr {
+        MirExpr::Int { value, .. } => Some(ConstValue::Int(*value)),
+        MirExpr::Float { value, .. } if *value == 0.0 => Some(ConstValue::Int(0)),
+        MirExpr::Float { value, .. } => Some(ConstValue::Float(*value)),
+        MirExpr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => match switch_case_const_value(expr)? {
+            ConstValue::Int(value) => value.checked_neg().map(ConstValue::Int),
+            ConstValue::Float(value) => Some(ConstValue::Float(-value)),
+            ConstValue::String(_) => None,
+        },
+        MirExpr::Binary {
+            op, left, right, ..
+        } => {
+            let left = switch_case_const_value(left)?;
+            let right = switch_case_const_value(right)?;
+            fold_const_binary(*op, left, right)
+        }
+        _ => None,
+    }
+}
+
+fn switch_case_const_string(expr: &HirExpr) -> Option<Atom> {
+    match expr {
+        HirExpr::String(text, _) => Some(text.clone()),
+        HirExpr::Template {
+            tag: None,
+            expressions,
+            cooked_parts,
+            ..
+        } if expressions.is_empty() => {
+            let mut text = String::new();
+            for part in cooked_parts {
+                text.push_str(part.as_ref()?.as_str());
+            }
+            Some(Atom::from(text))
+        }
+        _ => None,
+    }
+}
+
+fn is_integer_case_target(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64
+    )
+}
+
+fn integer_case_value_fits(value: i128, target: &Type) -> bool {
+    match target {
+        Type::I8 => i8::try_from(value).is_ok(),
+        Type::I16 => i16::try_from(value).is_ok(),
+        Type::I32 => i32::try_from(value).is_ok(),
+        Type::I64 => i64::try_from(value).is_ok(),
+        Type::U8 => u8::try_from(value).is_ok(),
+        Type::U16 => u16::try_from(value).is_ok(),
+        Type::U32 => u32::try_from(value).is_ok(),
+        Type::U64 => u64::try_from(value).is_ok(),
+        _ => true,
+    }
+}
+
+fn integral_case_value(value: f64) -> Option<i128> {
+    if !value.is_finite() || value.fract() != 0.0 {
+        return None;
+    }
+    format!("{value:.0}").parse::<i128>().ok()
+}
+
+fn const_number(value: &ConstValue) -> Option<f64> {
+    match value {
+        ConstValue::Int(value) => Some(*value as f64),
+        ConstValue::Float(value) => Some(*value),
+        ConstValue::String(_) => None,
+    }
+}
+
+fn fold_const_binary(op: BinaryOp, left: ConstValue, right: ConstValue) -> Option<ConstValue> {
+    if let (ConstValue::Int(left), ConstValue::Int(right)) = (&left, &right) {
+        let (left, right) = (*left, *right);
+        return match op {
+            BinaryOp::Add => left.checked_add(right).map(ConstValue::Int),
+            BinaryOp::Sub => left.checked_sub(right).map(ConstValue::Int),
+            BinaryOp::Mul => left.checked_mul(right).map(ConstValue::Int),
+            BinaryOp::Div if right != 0 && left % right == 0 => Some(ConstValue::Int(left / right)),
+            BinaryOp::Mod if right != 0 => Some(ConstValue::Int(left % right)),
+            BinaryOp::Div => Some(ConstValue::Float((left as f64) / (right as f64))),
+            _ => None,
+        };
+    }
+    let (left, right) = (const_number(&left)?, const_number(&right)?);
+    let folded = match op {
+        BinaryOp::Add => left + right,
+        BinaryOp::Sub => left - right,
+        BinaryOp::Mul => left * right,
+        BinaryOp::Div => left / right,
+        BinaryOp::Mod => left % right,
+        _ => return None,
+    };
+    Some(ConstValue::Float(folded))
+}
 
 impl ExprConverter {
     fn mir_value_static_ty(
@@ -83,7 +188,7 @@ impl ExprConverter {
         declared
     }
 
-    fn check_declared_nullish_write(
+    pub(super) fn check_declared_nullish_write(
         &self,
         value: &HirExpr,
         target_ty: TypeId,
@@ -259,7 +364,7 @@ impl ExprConverter {
                 self.register_local_name(new_id, name.clone());
                 let mutable = mutable_locals.contains(id);
                 let declared_known = !matches!(types.resolve(*ty), None | Some(Type::Error));
-                let init_compatible = match init.as_ref() {
+                let mut init_compatible = match init.as_ref() {
                     Some(init_expr) if declared_known => self.check_declared_nullish_write(
                         init_expr,
                         *ty,
@@ -270,6 +375,21 @@ impl ExprConverter {
                     ),
                     _ => true,
                 };
+                if let Some(init_expr) = init.as_ref()
+                    && init_compatible
+                    && super::convert_expr::control::array_element_category_mismatch(
+                        crate::hir_to_mir::convert_expr::util::hir_expr_type_id(init_expr)
+                            .unwrap_or(*ty),
+                        *ty,
+                        types,
+                    )
+                {
+                    super::convert_expr::control::report_array_element_mismatch(
+                        ctx,
+                        init_expr.span(),
+                    );
+                    init_compatible = false;
+                }
                 let init_expected_ty = declared_known.then_some(*ty);
                 let init_mir = if init_compatible {
                     init.as_ref().map(|e| {
@@ -397,20 +517,53 @@ impl ExprConverter {
                     mutable: true,
                     narrowed: false,
                 });
-
-                let mut inner_stmts = vec![MirStmt::Let {
-                    local: continue_flag,
+                let pending_continue = self.fresh_local();
+                final_locals.push(MirLocalDecl {
+                    id: pending_continue,
+                    name: Atom::from(""),
                     ty: bool_ty,
-                    init: Some(MirExpr::Bool(false)),
                     mutable: true,
-                }];
+                    narrowed: false,
+                });
+                let saved_break = self.fresh_local();
+                final_locals.push(MirLocalDecl {
+                    id: saved_break,
+                    name: Atom::from(""),
+                    ty: bool_ty,
+                    mutable: true,
+                    narrowed: false,
+                });
+
+                let mut inner_stmts = vec![
+                    MirStmt::Let {
+                        local: continue_flag,
+                        ty: bool_ty,
+                        init: Some(MirExpr::Bool(false)),
+                        mutable: true,
+                    },
+                    MirStmt::Let {
+                        local: pending_continue,
+                        ty: bool_ty,
+                        init: Some(MirExpr::Bool(false)),
+                        mutable: true,
+                    },
+                    MirStmt::Let {
+                        local: saved_break,
+                        ty: bool_ty,
+                        init: Some(MirExpr::Bool(false)),
+                        mutable: true,
+                    },
+                ];
                 let continue_count = std::cell::Cell::new(0u32);
                 inner_stmts.extend(rewrite_break_continue_for_loop(
                     body_mir.stmts,
                     is_break,
                     continue_flag,
+                    pending_continue,
+                    saved_break,
                     0,
                     &continue_count,
+                    false,
                 ));
                 inner_stmts.push(MirStmt::Break);
 
@@ -479,20 +632,53 @@ impl ExprConverter {
                     mutable: true,
                     narrowed: false,
                 });
-
-                let mut inner_stmts = vec![MirStmt::Let {
-                    local: continue_flag,
+                let pending_continue = self.fresh_local();
+                final_locals.push(MirLocalDecl {
+                    id: pending_continue,
+                    name: Atom::from(""),
                     ty: bool_ty,
-                    init: Some(MirExpr::Bool(false)),
                     mutable: true,
-                }];
+                    narrowed: false,
+                });
+                let saved_break = self.fresh_local();
+                final_locals.push(MirLocalDecl {
+                    id: saved_break,
+                    name: Atom::from(""),
+                    ty: bool_ty,
+                    mutable: true,
+                    narrowed: false,
+                });
+
+                let mut inner_stmts = vec![
+                    MirStmt::Let {
+                        local: continue_flag,
+                        ty: bool_ty,
+                        init: Some(MirExpr::Bool(false)),
+                        mutable: true,
+                    },
+                    MirStmt::Let {
+                        local: pending_continue,
+                        ty: bool_ty,
+                        init: Some(MirExpr::Bool(false)),
+                        mutable: true,
+                    },
+                    MirStmt::Let {
+                        local: saved_break,
+                        ty: bool_ty,
+                        init: Some(MirExpr::Bool(false)),
+                        mutable: true,
+                    },
+                ];
                 let continue_count = std::cell::Cell::new(0u32);
                 inner_stmts.extend(rewrite_break_continue_for_loop(
                     body_mir.stmts,
                     is_break,
                     continue_flag,
+                    pending_continue,
+                    saved_break,
                     0,
                     &continue_count,
+                    false,
                 ));
                 inner_stmts.push(MirStmt::Break);
 
@@ -707,6 +893,10 @@ impl ExprConverter {
                 });
             }
             HirStmt::Switch { disc, cases } => {
+                let disc_integer_ty = types
+                    .resolve(disc.ty())
+                    .filter(|ty| is_integer_case_target(ty))
+                    .cloned();
                 let disc =
                     self.convert_expr(disc, out, shared_struct_ids, shared_next_struct, types, ctx);
                 let mut mir_cases: Vec<SwitchCase> = Vec::new();
@@ -734,29 +924,98 @@ impl ExprConverter {
                         default_block = Some(case_body);
                         continue;
                     };
-                    let test_mir = self.convert_expr(
-                        test,
-                        out,
-                        shared_struct_ids,
-                        shared_next_struct,
-                        types,
-                        ctx,
-                    );
-                    let const_value = match test_mir {
-                        MirExpr::Int { value, .. } => ConstValue::Int(value),
-                        MirExpr::String { id, .. } => ConstValue::String(id),
-                        other => {
-                            ctx.warning(
-                                "P0006",
-                                "switch case value must be a const int or string literal; \
-                                 non-const expressions (Local, Field, Binary, Call, etc.) are not \
-                                 yet supported in HIR→MIR - case body will not be reachable at runtime",
-                                Span::new(0, 0),
+                    let const_value = if let Some(text) = switch_case_const_string(test) {
+                        ConstValue::String(text)
+                    } else {
+                        if matches!(
+                            test,
+                            HirExpr::Template {
+                                tag: None,
+                                expressions,
+                                ..
+                            } if !expressions.is_empty()
+                        ) {
+                            ctx.error(
+                                "E0406",
+                                "a switch case template literal with substitutions cannot be \
+                                 lowered: this AOT target lowers a switch case to a constant, and \
+                                 the generated crate would otherwise fall through to the default \
+                                 branch at runtime. Compare the substituted text explicitly \
+                                 instead",
+                                test.span(),
                             );
-                            let _ = other;
-                            continue;
+                        }
+                        let test_mir = self.convert_expr(
+                            test,
+                            out,
+                            shared_struct_ids,
+                            shared_next_struct,
+                            types,
+                            ctx,
+                        );
+                        match switch_case_const_value(&test_mir) {
+                            Some(value) => value,
+                            None => match test_mir {
+                                MirExpr::String { id, .. } => ConstValue::String(id),
+                                other => {
+                                    ctx.warning(
+                                        "P0006",
+                                        "switch case value must be a const int or string literal; \
+                                         non-const expressions (Local, Field, Binary, Call, etc.) are not \
+                                         yet supported in HIR→MIR - case body will not be reachable at runtime",
+                                        Span::new(0, 0),
+                                    );
+                                    let _ = other;
+                                    continue;
+                                }
+                            },
                         }
                     };
+                    let const_value = match (disc_integer_ty.as_ref(), const_value) {
+                        (Some(_), ConstValue::Float(value)) => match integral_case_value(value) {
+                            Some(value) => ConstValue::Int(value),
+                            None => {
+                                ctx.warning(
+                                    "P0006",
+                                    format!(
+                                        "switch case value {value} is not an integer, so no value \
+                                         of the discriminant's integer type can ever equal it - the \
+                                         case body will not be reachable at runtime"
+                                    ),
+                                    test.span(),
+                                );
+                                continue;
+                            }
+                        },
+                        (Some(_), ConstValue::String(value)) => {
+                            ctx.warning(
+                                "P0006",
+                                format!(
+                                    "switch case value \"{value}\" is a string, so no value of the \
+                                     discriminant's integer type can ever equal it - the case body \
+                                     will not be reachable at runtime"
+                                ),
+                                test.span(),
+                            );
+                            continue;
+                        }
+                        (_, value) => value,
+                    };
+                    if let (Some(target), ConstValue::Int(value)) =
+                        (disc_integer_ty.as_ref(), &const_value)
+                        && !integer_case_value_fits(*value, target)
+                    {
+                        ctx.warning(
+                            "P0006",
+                            format!(
+                                "switch case value {value} is outside the integer type of the \
+                                 discriminant, so no value of that type can ever equal it - the \
+                                 case body will not be reachable at runtime"
+                            ),
+                            test.span(),
+                        );
+                        continue;
+                    }
                     mir_cases.push(SwitchCase {
                         value: const_value,
                         body: case_body,
@@ -769,7 +1028,7 @@ impl ExprConverter {
                 });
             }
             HirStmt::Return { value } => {
-                let return_compatible = match (value.as_ref(), self.current_return_ty) {
+                let mut return_compatible = match (value.as_ref(), self.current_return_ty) {
                     (Some(expr), Some(return_ty)) => self.check_declared_nullish_write(
                         expr,
                         return_ty,
@@ -780,6 +1039,18 @@ impl ExprConverter {
                     ),
                     _ => true,
                 };
+                if let (Some(expr), Some(return_ty)) = (value.as_ref(), self.current_return_ty)
+                    && return_compatible
+                    && super::convert_expr::control::array_element_category_mismatch(
+                        crate::hir_to_mir::convert_expr::util::hir_expr_type_id(expr)
+                            .unwrap_or(return_ty),
+                        return_ty,
+                        types,
+                    )
+                {
+                    super::convert_expr::control::report_array_element_mismatch(ctx, expr.span());
+                    return_compatible = false;
+                }
                 let value_mir = if return_compatible {
                     value.as_ref().map(|e| {
                         let saved_expected_ty = self.expected_ty;
@@ -1065,6 +1336,26 @@ fn assign_bool(local: LocalId, value: bool) -> MirStmt {
     }
 }
 
+fn restore_pending_break(
+    is_break_local: LocalId,
+    saved_break_local: LocalId,
+    pending_continue_local: LocalId,
+) -> MirStmt {
+    MirStmt::If {
+        cond: MirExpr::Local(pending_continue_local),
+        then_block: MirBlock {
+            stmts: vec![
+                MirStmt::Assign {
+                    target: MirPlace::Local { id: is_break_local },
+                    value: MirExpr::Local(saved_break_local),
+                },
+                assign_bool(pending_continue_local, false),
+            ],
+        },
+        else_block: None,
+    }
+}
+
 fn negated_condition(cond: MirExpr, bool_ty: TypeId) -> MirExpr {
     match cond {
         MirExpr::Unary {
@@ -1084,13 +1375,26 @@ fn rewrite_break_continue_for_loop(
     stmts: Vec<MirStmt>,
     is_break_local: LocalId,
     continue_flag_local: LocalId,
+    pending_continue_local: LocalId,
+    saved_break_local: LocalId,
     switch_depth: usize,
     continue_count: &std::cell::Cell<u32>,
+    in_finally: bool,
 ) -> Vec<MirStmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
         match s {
             MirStmt::Continue => {
+                if in_finally {
+                    out.push(MirStmt::Assign {
+                        target: MirPlace::Local {
+                            id: saved_break_local,
+                        },
+                        value: MirExpr::Local(is_break_local),
+                    });
+                    out.push(assign_bool(is_break_local, false));
+                    out.push(assign_bool(pending_continue_local, true));
+                }
                 if switch_depth > 0 {
                     continue_count.set(continue_count.get() + 1);
                     out.push(assign_bool(continue_flag_local, true));
@@ -1101,6 +1405,16 @@ fn rewrite_break_continue_for_loop(
                 out.push(assign_bool(is_break_local, true));
                 out.push(MirStmt::Break);
             }
+            MirStmt::Throw { .. } | MirStmt::Return(_) | MirStmt::ReturnResultErr { .. }
+                if in_finally =>
+            {
+                out.push(restore_pending_break(
+                    is_break_local,
+                    saved_break_local,
+                    pending_continue_local,
+                ));
+                out.push(s);
+            }
             MirStmt::If {
                 cond,
                 then_block,
@@ -1110,16 +1424,22 @@ fn rewrite_break_continue_for_loop(
                     then_block.stmts,
                     is_break_local,
                     continue_flag_local,
+                    pending_continue_local,
+                    saved_break_local,
                     switch_depth,
                     continue_count,
+                    in_finally,
                 );
                 let new_else = else_block.map(|b| MirBlock {
                     stmts: rewrite_break_continue_for_loop(
                         b.stmts,
                         is_break_local,
                         continue_flag_local,
+                        pending_continue_local,
+                        saved_break_local,
                         switch_depth,
                         continue_count,
+                        in_finally,
                     ),
                 });
                 out.push(MirStmt::If {
@@ -1145,8 +1465,11 @@ fn rewrite_break_continue_for_loop(
                                     body.stmts,
                                     is_break_local,
                                     continue_flag_local,
+                                    pending_continue_local,
+                                    saved_break_local,
                                     switch_depth + 1,
                                     continue_count,
+                                    in_finally,
                                 ),
                             },
                         }
@@ -1157,8 +1480,11 @@ fn rewrite_break_continue_for_loop(
                         b.stmts,
                         is_break_local,
                         continue_flag_local,
+                        pending_continue_local,
+                        saved_break_local,
                         switch_depth + 1,
                         continue_count,
+                        in_finally,
                     ),
                 });
                 let has_continue = continue_count.get() > before;
@@ -1186,8 +1512,11 @@ fn rewrite_break_continue_for_loop(
                         body.stmts,
                         is_break_local,
                         continue_flag_local,
+                        pending_continue_local,
+                        saved_break_local,
                         switch_depth,
                         continue_count,
+                        in_finally,
                     ),
                 };
                 let new_catch = catch.map(|c| MirBlock {
@@ -1195,8 +1524,11 @@ fn rewrite_break_continue_for_loop(
                         c.stmts,
                         is_break_local,
                         continue_flag_local,
+                        pending_continue_local,
+                        saved_break_local,
                         switch_depth,
                         continue_count,
+                        in_finally,
                     ),
                 });
                 let new_finally = finally.map(|f| MirBlock {
@@ -1204,8 +1536,11 @@ fn rewrite_break_continue_for_loop(
                         f.stmts,
                         is_break_local,
                         continue_flag_local,
+                        pending_continue_local,
+                        saved_break_local,
                         switch_depth,
                         continue_count,
+                        true,
                     ),
                 });
                 out.push(MirStmt::Try {

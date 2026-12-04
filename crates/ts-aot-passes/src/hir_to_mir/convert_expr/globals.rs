@@ -23,6 +23,37 @@ pub(super) fn is_global_reflect_reference(owner: &HirExpr) -> bool {
     matches!(owner, HirExpr::Global { name, .. } if name.as_str() == "Reflect")
 }
 
+pub(super) fn builtin_number_global_constant(name: &str) -> Option<f64> {
+    Some(match name {
+        "NaN" => f64::NAN,
+        "Infinity" => f64::INFINITY,
+        _ => return None,
+    })
+}
+
+pub(super) fn number_namespace_constant(field: &str) -> Option<f64> {
+    Some(match field {
+        "NaN" => f64::NAN,
+        "POSITIVE_INFINITY" => f64::INFINITY,
+        "NEGATIVE_INFINITY" => f64::NEG_INFINITY,
+        _ => return None,
+    })
+}
+
+pub(super) fn is_global_number_reference(owner: &HirExpr, types: &TypeTable) -> bool {
+    let HirExpr::Global { name, ty, .. } = owner else {
+        return false;
+    };
+    name.as_str() == "Number" && matches!(types.resolve(*ty), None | Some(Type::Error))
+}
+
+pub(super) fn is_global_is_nan_reference(owner: &HirExpr, types: &TypeTable) -> bool {
+    let HirExpr::Global { name, ty, .. } = owner else {
+        return false;
+    };
+    name.as_str() == "isNaN" && matches!(types.resolve(*ty), None | Some(Type::Error))
+}
+
 pub(super) fn is_global_date_reference(owner: &HirExpr) -> bool {
     matches!(owner, HirExpr::Global { name, .. } if name.as_str() == "Date")
 }
@@ -151,7 +182,7 @@ pub(super) fn array_from_object_literal(
             let HirExpr::Int(value, _) = value else {
                 return None;
             };
-            length = Some(i128::from(*value));
+            length = Some(*value);
         } else {
             let idx = canonical_integer_index(name.as_str())?;
             indexed.push((idx, value.clone()));

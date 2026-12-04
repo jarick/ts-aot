@@ -6,10 +6,13 @@ use ts_aot_ir_mir::{MirExpr, MirLocalDecl, MirParam, MirStmt, RuntimeOp};
 
 use crate::PassContext;
 use crate::hir_to_mir::convert_expr::globals::is_string_typed_source;
+use crate::hir_to_mir::convert_expr::rebind::declares_name;
 use crate::hir_to_mir::convert_expr::util::{
-    has_potential_side_effects, is_numeric_type_for_array_len, mir_expr_ty,
+    has_potential_side_effects, is_numeric_type_for_array_len, is_zero_array_len_literal,
+    mir_expr_ty,
 };
-use crate::hir_to_mir::converter::ExprConverter;
+use crate::hir_to_mir::convert_expr::{ARRAY_LENGTH_DIAG, owner_is_array};
+use crate::hir_to_mir::converter::{ClassAllocTarget, ExprConverter};
 
 fn optional_chain_index_element_ty(
     base: &HirExpr,
@@ -32,6 +35,33 @@ fn optional_chain_index_element_ty(
         nullish: ts_aot_core::NullishKinds::UNDEFINED_ONLY,
     });
     Some((element, opt_ty))
+}
+
+pub(super) fn optional_index_read<'a>(
+    lhs: &'a HirExpr,
+    types: &mut TypeTable,
+) -> Option<(&'a HirExpr, &'a HirExpr, TypeId, RuntimeOp)> {
+    let HirExpr::Index { owner, index, .. } = lhs else {
+        return None;
+    };
+    let element = match types.resolve(owner.ty()) {
+        Some(Type::Array { element }) => *element,
+        _ => return None,
+    };
+    if matches!(types.resolve(element), None | Some(Type::Error)) {
+        return None;
+    }
+    let (read_ty, op) = match types.resolve(element) {
+        Some(Type::Optional { .. }) => (element, RuntimeOp::ArrayGetOrDefault),
+        _ => (
+            types.intern(&Type::Optional {
+                inner: element,
+                nullish: ts_aot_core::NullishKinds::UNDEFINED_ONLY,
+            }),
+            RuntimeOp::ArrayGetOptional,
+        ),
+    };
+    Some((owner.as_ref(), index.as_ref(), read_ty, op))
 }
 
 fn optional_index_init_position(
@@ -100,34 +130,83 @@ impl ExprConverter {
         call
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn alloc_class_instance(
+    pub(crate) fn class_literal_local(
         &mut self,
         ty: TypeId,
-        struct_id: StructId,
-        out: &mut Vec<MirStmt>,
-        shared_struct_ids: &mut HashMap<TypeId, StructId>,
-        shared_next_struct: &mut u32,
+        target: ClassAllocTarget<'_>,
         types: &mut TypeTable,
         ctx: &mut PassContext,
     ) -> ts_aot_core::LocalId {
+        let ClassAllocTarget {
+            struct_id,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+        } = target;
         let mut lit_fields: Vec<(ts_aot_core::FieldId, MirExpr)> = Vec::new();
-        let init_names: Vec<(ts_aot_core::Atom, ts_aot_ir_hir::HirExpr)> = self
-            .program
-            .class_field_inits
-            .get(&ty)
-            .cloned()
-            .unwrap_or_default();
-        for (fname, init) in init_names {
-            if let Some(&fid) = self.field_id_lookup.get(&(struct_id, fname)) {
-                let value = self.convert_expr(
-                    &init,
-                    out,
-                    shared_struct_ids,
-                    shared_next_struct,
-                    types,
-                    ctx,
-                );
+        let init_names: Vec<(ts_aot_core::Atom, ts_aot_ir_hir::HirExpr)> = {
+            let found = crate::hir_to_mir::convert_expr::rebind::find_class_by_type(
+                &self.program.declarations,
+                &mut Vec::new(),
+                types,
+                ty,
+            );
+            found.map_or_else(Vec::new, |(class, _)| {
+                crate::hir_to_mir::converter::class_field_init_chain(
+                    &self.program.declarations,
+                    &self.program.class_field_inits,
+                    class,
+                )
+            })
+        };
+        let hoist_through = init_names
+            .iter()
+            .enumerate()
+            .filter(|(index, (fname, _))| {
+                init_names[index + 1..]
+                    .iter()
+                    .any(|(later, _)| later == fname)
+            })
+            .map(|(index, _)| index)
+            .max();
+        for (index, (fname, init)) in init_names.iter().enumerate() {
+            let Some(&fid) = self.field_id_lookup.get(&(struct_id, fname.clone())) else {
+                continue;
+            };
+            let value =
+                self.convert_expr(init, out, shared_struct_ids, shared_next_struct, types, ctx);
+            let overridden_later = init_names[index + 1..]
+                .iter()
+                .any(|(later, _)| later == fname);
+            if overridden_later {
+                if has_potential_side_effects(&value) {
+                    out.push(MirStmt::Expr(value));
+                }
+            } else if hoist_through.is_some_and(|cutoff| index <= cutoff) {
+                let temp = self.fresh_local();
+                let declared = crate::hir_to_mir::convert_expr::util::hir_expr_type_id(init)
+                    .filter(|ty| !matches!(types.resolve(*ty), None | Some(Type::Error)));
+                match declared {
+                    Some(ty) => {
+                        self.push_temp_local(temp, ty);
+                        out.push(MirStmt::Let {
+                            local: temp,
+                            ty,
+                            init: Some(value),
+                            mutable: false,
+                        });
+                    }
+                    None => {
+                        let unknown = types.intern(&Type::Error);
+                        self.push_temp_local(temp, unknown);
+                        out.push(MirStmt::LetInfer {
+                            local: temp,
+                            init: value,
+                        });
+                    }
+                }
+                lit_fields.push((fid, MirExpr::Local(temp)));
+            } else {
                 lit_fields.push((fid, value));
             }
         }
@@ -144,6 +223,119 @@ impl ExprConverter {
             mutable: true,
         });
         alloc_id
+    }
+
+    pub(super) fn alloc_class_instance(
+        &mut self,
+        ty: TypeId,
+        target: ClassAllocTarget<'_>,
+        span: Span,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> ts_aot_core::LocalId {
+        if self.class_alloc_in_progress.contains(&ty) {
+            let alloc_id = self.fresh_local();
+            self.push_temp_local(alloc_id, ty);
+            let callee = self.class_alloc_helper(ty, target.struct_id);
+            let throws = self.class_field_init_throws(ty, types);
+            let call = MirExpr::Call {
+                callee,
+                args: Vec::new(),
+                ty,
+            };
+            let init = match throws {
+                Some(callee_throws) => {
+                    if self.class_field_init_throws_conflict(ty, callee_throws, span, ctx, types) {
+                        call
+                    } else {
+                        MirExpr::Propagate {
+                            expr: Box::new(call),
+                            ty,
+                        }
+                    }
+                }
+                None => call,
+            };
+            target.out.push(MirStmt::Let {
+                local: alloc_id,
+                ty,
+                init: Some(init),
+                mutable: true,
+            });
+            return alloc_id;
+        }
+        let conflict = match self.class_field_init_throws(ty, types) {
+            Some(throws) => self.class_field_init_throws_conflict(ty, throws, span, ctx, types),
+            None => false,
+        };
+        if conflict {
+            let alloc_id = self.fresh_local();
+            self.push_temp_local(alloc_id, ty);
+            target.out.push(MirStmt::Let {
+                local: alloc_id,
+                ty,
+                init: Some(MirExpr::StructLiteral {
+                    struct_id: target.struct_id,
+                    fields: Vec::new(),
+                    ty,
+                }),
+                mutable: true,
+            });
+            return alloc_id;
+        }
+        self.class_alloc_in_progress.push(ty);
+        let alloc_id = self.class_literal_local(ty, target, types, ctx);
+        self.class_alloc_in_progress.pop();
+        alloc_id
+    }
+
+    fn class_field_init_throws_conflict(
+        &mut self,
+        ty: TypeId,
+        callee_throws: TypeId,
+        span: Span,
+        ctx: &mut PassContext,
+        types: &TypeTable,
+    ) -> bool {
+        let class_name = self
+            .class_key_for_ty(ty)
+            .map_or_else(String::new, |key| key.as_str().to_owned());
+        let callee_name = crate::hir_to_mir::program::throw_type_name(types, callee_throws);
+        let message = if self.try_depth > 0 {
+            format!(
+                "the field initializer of `{class_name}` may throw `{callee_name}`, and this AOT \
+                 target cannot catch an error raised inside a callee: a `try`/`catch` only handles \
+                 the enclosing function's own `throw`s. Construct it outside the `try`, or handle \
+                 the error in the field initializer"
+            )
+        } else {
+            match self.current_throws {
+                Some(current) if types.resolve(current) == types.resolve(callee_throws) => {
+                    return false;
+                }
+                Some(current) => {
+                    let current_name = crate::hir_to_mir::program::throw_type_name(types, current);
+                    format!(
+                        "the field initializer of `{class_name}` throws `{callee_name}`, but the \
+                         enclosing function propagates `{current_name}`: this AOT target keeps one \
+                         error type per function. Make both throw the same type, or handle the \
+                         error in the field initializer"
+                    )
+                }
+                None => format!(
+                    "the field initializer of `{class_name}` may throw `{callee_name}`, so \
+                     constructing it needs a context that propagates `{callee_name}`, and this one \
+                     propagates no error type. Construct it from a function whose own body throws \
+                     `{callee_name}`, or handle the error in the field initializer"
+                ),
+            }
+        };
+        ctx.error(
+            crate::hir_to_mir::convert_expr::call::THROW_PROPAGATION_DIAG,
+            message,
+            span,
+        );
+        true
     }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn convert_default_construct(
@@ -202,7 +394,14 @@ impl ExprConverter {
         types: &mut TypeTable,
         ctx: &mut PassContext,
     ) -> MirExpr {
-        if matches!(callee, HirExpr::Global { name, .. } if name.as_str() == "Array") {
+        if let HirExpr::Global { name, .. } = callee
+            && name.as_str() == "Array"
+            && !declares_name(&self.program.declarations, name)
+            && matches!(
+                types.resolve(ty),
+                None | Some(Type::Error | Type::Array { .. })
+            )
+        {
             return self.convert_new_array(
                 callee,
                 args,
@@ -399,10 +598,13 @@ impl ExprConverter {
         };
         let alloc_id = self.alloc_class_instance(
             ty,
-            struct_id,
-            out,
-            shared_struct_ids,
-            shared_next_struct,
+            ClassAllocTarget {
+                struct_id,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+            },
+            callee.span(),
             types,
             ctx,
         );
@@ -489,6 +691,26 @@ impl ExprConverter {
             return MirExpr::Local(alloc_id);
         }
         if args.len() == 1 && is_numeric_type_for_array_len(&args[0], types) {
+            if is_zero_array_len_literal(&args[0]) {
+                out.push(MirStmt::Runtime {
+                    op: RuntimeOp::ArrayCreate,
+                    args: Vec::new(),
+                    dest: Some(alloc_id),
+                    ty,
+                    target_ty: None,
+                });
+                return MirExpr::Local(alloc_id);
+            }
+            ctx.error(
+                ARRAY_LENGTH_DIAG,
+                "`new Array(n)` creates n holes, and the AOT array is a dense vector that must \
+                 hold one Rust value per index, so the holes would be emitted as present elements \
+                 and `Object.keys`, `for...in` and `in` would report n own keys instead of none; \
+                 build the array from a literal or a loop, and note that `Array.from({length: n})` \
+                 is also refused because its element type is `unknown`"
+                    .to_owned(),
+                args[0].span(),
+            );
             let len_mir = self.convert_expr(
                 &args[0],
                 out,
@@ -506,24 +728,42 @@ impl ExprConverter {
             });
             return MirExpr::Local(alloc_id);
         }
+        let element_ty = match types.resolve(ty) {
+            Some(ts_aot_core::Type::Array { element }) => Some(*element),
+            _ => None,
+        };
+        if let Some(element_ty) = element_ty {
+            for arg in args {
+                if super::control::array_element_argument_mismatch(arg, element_ty, types) {
+                    super::control::report_array_element_mismatch(ctx, arg.span());
+                }
+                let arg_ty = self.expr_type(arg, types).unwrap_or(TypeId::from_raw(0));
+                if !super::control::integer_element_sink_allowed(arg, arg_ty, element_ty, types) {
+                    super::control::report_integer_element_mismatch(ctx, arg.span());
+                }
+            }
+        }
+        let elements: Vec<MirExpr> = args
+            .iter()
+            .map(|a| {
+                self.convert_call_arg(
+                    a,
+                    element_ty,
+                    out,
+                    shared_struct_ids,
+                    shared_next_struct,
+                    types,
+                    ctx,
+                )
+            })
+            .collect();
         out.push(MirStmt::Runtime {
             op: RuntimeOp::ArrayCreate,
-            args: Vec::new(),
+            args: elements,
             dest: Some(alloc_id),
             ty,
             target_ty: None,
         });
-        for a in args {
-            let item_mir =
-                self.convert_expr(a, out, shared_struct_ids, shared_next_struct, types, ctx);
-            out.push(MirStmt::Runtime {
-                op: RuntimeOp::ArrayPush,
-                args: vec![MirExpr::Local(alloc_id), item_mir],
-                dest: None,
-                ty: TypeId::from_raw(0),
-                target_ty: None,
-            });
-        }
         MirExpr::Local(alloc_id)
     }
 
@@ -539,7 +779,7 @@ impl ExprConverter {
         if let HirExpr::Index { owner, index, .. } = base
             && let Some((element_ty, opt_ty)) = optional_chain_index_element_ty(base, types)
         {
-            let owner = self.convert_expr(
+            let owner_mir = self.convert_expr(
                 owner,
                 out,
                 shared_struct_ids,
@@ -547,19 +787,34 @@ impl ExprConverter {
                 types,
                 ctx,
             );
-            let index = self.convert_expr(
-                index,
-                out,
-                shared_struct_ids,
-                shared_next_struct,
-                types,
-                ctx,
+            let checkpoint = out.len();
+            let index_mir = if owner_is_array(owner.ty(), types) {
+                self.convert_array_index(
+                    index,
+                    out,
+                    shared_struct_ids,
+                    shared_next_struct,
+                    types,
+                    ctx,
+                )
+            } else {
+                self.convert_expr(
+                    index,
+                    out,
+                    shared_struct_ids,
+                    shared_next_struct,
+                    types,
+                    ctx,
+                )
+            };
+            let (owner_mir, _) = self.snapshot_receiver_before_index(
+                owner_mir, owner, index, checkpoint, out, types, ctx,
             );
             let dest = self.fresh_local();
             self.push_temp_local(dest, opt_ty);
             out.push(MirStmt::Runtime {
                 op: RuntimeOp::ArrayGetOrDefault,
-                args: vec![owner, index],
+                args: vec![owner_mir, index_mir],
                 dest: Some(dest),
                 ty: element_ty,
                 target_ty: None,
@@ -731,6 +986,12 @@ impl ExprConverter {
         let value = self.convert_expr(expr, out, shared_struct_ids, shared_next_struct, types, ctx);
         let value_ty = crate::hir_to_mir::convert_expr::util::hir_expr_type_id(expr)
             .or_else(|| self.mir_expr_static_ty(&value, types));
+        if let Some(value_ty) = value_ty
+            && super::control::array_element_category_mismatch(value_ty, target, types)
+        {
+            super::control::report_array_element_mismatch(ctx, expr.span());
+            return MirExpr::Unit;
+        }
         let value_is_optional = matches!(
             value_ty.and_then(|t| types.resolve(t)),
             Some(Type::Optional { .. })
@@ -910,6 +1171,7 @@ impl ExprConverter {
         &mut self,
         expr: Option<&HirExpr>,
         ty: TypeId,
+        span: Span,
         out: &mut Vec<MirStmt>,
         shared_struct_ids: &mut HashMap<TypeId, StructId>,
         shared_next_struct: &mut u32,
@@ -920,8 +1182,30 @@ impl ExprConverter {
             Some(Type::Generator { inner, .. }) => *inner,
             _ => ty,
         });
-        let inner = expr
-            .map(|e| {
+        let compatible = match (expr, yield_ty) {
+            (Some(value), Some(target)) => self.check_declared_nullish_write(
+                value,
+                target,
+                types,
+                value.span(),
+                ctx,
+                "the declared item type of this generator",
+            ),
+            (None, Some(target)) => {
+                let absent = HirExpr::Undefined(span);
+                self.check_declared_nullish_write(
+                    &absent,
+                    target,
+                    types,
+                    span,
+                    ctx,
+                    "the declared item type of this generator",
+                )
+            }
+            _ => true,
+        };
+        let inner = if compatible {
+            expr.map(|e| {
                 let saved = self.expected_ty;
                 self.expected_ty = yield_ty;
                 let value =
@@ -935,7 +1219,10 @@ impl ExprConverter {
                     None => value,
                 }
             })
-            .map(Box::new);
+            .map(Box::new)
+        } else {
+            None
+        };
         MirExpr::Yield { expr: inner, ty }
     }
 }

@@ -294,6 +294,7 @@ impl ObjectLitRewriter<'_> {
             hir_fields.push(HirField {
                 name: name.clone(),
                 ty,
+                declare: false,
             });
             shaped.push((name.clone(), ty));
         }
@@ -398,6 +399,13 @@ impl ObjectLitRewriter<'_> {
             }
             let saved = std::mem::take(&mut self.local_ty);
             let saved_ret = self.current_ret_ty.take();
+            for capture in captures.iter() {
+                if let HirExpr::Local { id, ty, .. } = capture
+                    && !matches!(self.types.resolve(*ty), None | Some(Type::Error))
+                {
+                    self.local_ty.insert(*id, *ty);
+                }
+            }
             for s in body.iter_mut() {
                 self.visit_stmt_mut(s);
             }

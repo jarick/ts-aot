@@ -162,6 +162,48 @@ impl Type {
     }
 }
 
+#[must_use]
+pub fn integer_literal_needs_f64(value: i128) -> bool {
+    value.unsigned_abs() >= (1u128 << 53)
+}
+
+#[must_use]
+pub fn numeric_array_element_coercion_allowed(source: &Type, target: &Type) -> bool {
+    if source == target {
+        return true;
+    }
+    match (integer_shape(source), integer_shape(target)) {
+        (Some((source_bits, source_signed)), Some((target_bits, target_signed))) => {
+            if source_signed == target_signed {
+                target_bits >= source_bits
+            } else {
+                !source_signed && target_signed && target_bits > source_bits
+            }
+        }
+        (Some((source_bits, _)), None) => match target {
+            Type::F32 => source_bits <= 16,
+            Type::F64 => true,
+            _ => false,
+        },
+        (None, Some(_)) => matches!(source, Type::F32 | Type::F64),
+        (None, None) => matches!((source, target), (Type::F32, Type::F64)),
+    }
+}
+
+fn integer_shape(ty: &Type) -> Option<(u32, bool)> {
+    Some(match ty {
+        Type::I8 => (8, true),
+        Type::I16 => (16, true),
+        Type::I32 => (32, true),
+        Type::I64 => (64, true),
+        Type::U8 => (8, false),
+        Type::U16 => (16, false),
+        Type::U32 => (32, false),
+        Type::U64 => (64, false),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -703,5 +745,74 @@ mod tests {
         };
         let _ = FunctionId::from_raw(0);
         let _ = LocalId::from_raw(0);
+    }
+
+    #[test]
+    fn numeric_array_element_coercion_covers_the_whole_matrix() {
+        let sources = [
+            (Type::I8, [true, false, true, true]),
+            (Type::I16, [true, false, true, true]),
+            (Type::I32, [true, false, true, false]),
+            (Type::I64, [true, false, true, false]),
+            (Type::U8, [true, true, true, true]),
+            (Type::U16, [true, true, true, true]),
+            (Type::U32, [true, true, true, false]),
+            (Type::U64, [false, true, true, false]),
+            (Type::F32, [true, true, true, true]),
+            (Type::F64, [true, true, true, false]),
+        ];
+        let targets = [Type::I64, Type::U64, Type::F64, Type::F32];
+        for (source, expected) in &sources {
+            for (target, allowed) in targets.iter().zip(expected) {
+                assert_eq!(
+                    numeric_array_element_coercion_allowed(source, target),
+                    *allowed,
+                    "{source:?} -> {target:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_array_element_coercion_treats_the_js_number_domain_consistently() {
+        for source in [
+            Type::I8,
+            Type::I16,
+            Type::I32,
+            Type::I64,
+            Type::U8,
+            Type::U16,
+            Type::U32,
+            Type::U64,
+        ] {
+            assert!(
+                numeric_array_element_coercion_allowed(&source, &Type::F64),
+                "{source:?} widens into the JS number domain"
+            );
+        }
+        assert_eq!(
+            numeric_array_element_coercion_allowed(&Type::U64, &Type::F64),
+            numeric_array_element_coercion_allowed(&Type::I64, &Type::F64)
+        );
+        assert_eq!(
+            numeric_array_element_coercion_allowed(&Type::F32, &Type::I64),
+            numeric_array_element_coercion_allowed(&Type::F64, &Type::I64)
+        );
+        assert!(numeric_array_element_coercion_allowed(
+            &Type::F32,
+            &Type::F64
+        ));
+        assert!(!numeric_array_element_coercion_allowed(
+            &Type::F64,
+            &Type::F32
+        ));
+        assert!(!numeric_array_element_coercion_allowed(
+            &Type::F64,
+            &Type::String
+        ));
+        assert!(!numeric_array_element_coercion_allowed(
+            &Type::String,
+            &Type::F64
+        ));
     }
 }

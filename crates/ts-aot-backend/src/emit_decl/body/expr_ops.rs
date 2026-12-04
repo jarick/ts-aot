@@ -1,5 +1,6 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use super::super::types::emit_type_id_with_ctx;
+use super::coerce::generator_item_coerce;
 use super::expr::emit_expr;
 use super::helpers::value_ty;
 use super::place::{PlaceBorrow, emit_place_expr, expr_base_ty};
@@ -113,11 +114,13 @@ pub(super) fn emit_yield_expr(
                 .to_string(),
         )
     })?;
-    let value = if let Some(inner) = expr {
-        emit_expr(inner, ctx, emit_env, body_ctx)?
+    let unit_expr = MirExpr::Unit;
+    let (value_expr, value) = if let Some(inner) = expr {
+        (inner.as_ref(), emit_expr(inner, ctx, emit_env, body_ctx)?)
     } else {
-        quote!(())
+        (&unit_expr, quote!(()))
     };
+    let value = generator_item_coerce(value_expr, value, ctx, emit_env, body_ctx)?;
     if body_ctx.is_async_generator() {
         Ok(quote!(
             #co.yield_(ts_aot_runtime::AsyncGenYield::yielded(#value)).await

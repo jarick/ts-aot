@@ -28,7 +28,7 @@ pub fn ctx() -> PassContext {
     PassContext::new()
 }
 
-pub fn int_lit(v: i64) -> HirExpr {
+pub fn int_lit(v: i128) -> HirExpr {
     HirExpr::Int(v, Span::default())
 }
 
@@ -356,7 +356,7 @@ pub fn int_array_literal(elements: Vec<i64>) -> HirExpr {
     HirExpr::ArrayLiteral {
         elements: elements
             .into_iter()
-            .map(|v| HirExpr::Int(v, Span::default()))
+            .map(|v| HirExpr::Int(i128::from(v), Span::default()))
             .collect(),
         ty: unit_ty(),
         span: Span::default(),

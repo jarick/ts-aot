@@ -218,8 +218,11 @@ fn main() {
     let rust = rust_of(SOURCE);
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains(".get(iasusize).cloned()"),
-        "`?.[i]` must clone a non-Copy element through the checked `get` accessor; got:\n{rust}"
+        norm.contains("__ts_aot_array_index_or_absent((i)asf64)")
+            && norm.contains("asusize).cloned()"),
+        "`?.[i]` must map a non-canonical `number` index to the absent index through \
+         `__ts_aot_array_index_or_absent` and then clone a non-Copy element through the checked \
+         `get` accessor; got:\n{rust}"
     );
     check_generated_crate("optional_chain_index", &rust);
     let stdout = run_generated_crate("optional_chain_index", &rust, MAIN);

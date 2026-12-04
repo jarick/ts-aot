@@ -274,7 +274,13 @@ pub fn hir_expr_ty(expr: &HirExpr, types: &mut TypeTable) -> Option<TypeId> {
         | HirExpr::BigInt { ty, .. }
         | HirExpr::Import { ty, .. } => Some(*ty),
         HirExpr::TypeAssertion { target, .. } => Some(*target),
-        HirExpr::Int(_, _) => Some(types.intern(&Type::I64)),
+        HirExpr::Int(value, _) => Some(types.intern(&if ts_aot_core::integer_literal_needs_f64(
+            *value,
+        ) {
+            Type::F64
+        } else {
+            Type::I64
+        })),
         HirExpr::Float(_, _) => Some(types.intern(&Type::F64)),
         HirExpr::String(_, _) => Some(types.intern(&Type::String)),
         HirExpr::Bool(_, _) => Some(types.intern(&Type::Bool)),

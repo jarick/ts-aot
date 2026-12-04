@@ -4,9 +4,12 @@ use super::super::ctx::{
 };
 use super::super::{DurableGlobal, global_durable_kind};
 use super::binary::emit_optional_chain_assign;
-use super::coerce::{dynamic_string_coerce, emit_owned_value, numeric_coerce, optional_coerce};
+use super::coerce::{
+    array_element_coerce, dynamic_string_coerce, emit_owned_value, numeric_coerce, optional_coerce,
+};
 use super::globals::{is_durable_global, is_owned_global};
-use super::place::emit_place;
+use super::helpers::value_ty;
+use super::place::{emit_array_index_write, emit_place};
 use super::runtime_call::collections::emit_weakmap_liveness_reset;
 use crate::error::BackendError;
 use proc_macro2::{Ident, TokenStream};
@@ -213,8 +216,6 @@ pub(super) fn emit_assign_stmt(
     {
         return Ok(chain_assign);
     }
-    let mut target_prologue: Vec<TokenStream> = Vec::new();
-    let target_tokens = emit_place(target, ctx, emit_env, body_ctx, &mut target_prologue)?;
     let value_tokens = emit_owned_value(value, ctx, emit_env, body_ctx)?;
     let value_tokens = match target {
         MirPlace::Local { id } => match body_ctx.local_ty(*id) {
@@ -267,12 +268,32 @@ pub(super) fn emit_assign_stmt(
                 coerced
             }
         }
-        MirPlace::Field { ty, .. } | MirPlace::Index { ty, .. } => {
+        MirPlace::Index { base, ty, .. } => {
+            let coerced = dynamic_string_coerce(value, value_tokens, *ty, emit_env, body_ctx);
+            let coerced = optional_coerce(value, coerced, *ty, ctx, emit_env, body_ctx, false)?;
+            let base_is_array = value_ty(base, ctx, emit_env, body_ctx)
+                .and_then(|base_ty| emit_env.types.resolve(base_ty))
+                .is_some_and(|base_ty| matches!(base_ty, Type::Array { .. }));
+            if base_is_array {
+                array_element_coerce(value, coerced, *ty, ctx, emit_env, body_ctx)
+            } else {
+                numeric_coerce(value, coerced, *ty, ctx, emit_env, body_ctx)
+            }
+        }
+        MirPlace::Field { ty, .. } => {
             let coerced = dynamic_string_coerce(value, value_tokens, *ty, emit_env, body_ctx);
             let coerced = optional_coerce(value, coerced, *ty, ctx, emit_env, body_ctx, false)?;
             numeric_coerce(value, coerced, *ty, ctx, emit_env, body_ctx)
         }
     };
+    if let MirPlace::Index { base, index, .. } = target
+        && let Some(write) =
+            emit_array_index_write(base, index, &value_tokens, ctx, emit_env, body_ctx)?
+    {
+        return Ok(write);
+    }
+    let mut target_prologue: Vec<TokenStream> = Vec::new();
+    let target_tokens = emit_place(target, ctx, emit_env, body_ctx, &mut target_prologue)?;
     let assignment = emit_weakmap_key_assignment(
         target,
         &target_tokens,

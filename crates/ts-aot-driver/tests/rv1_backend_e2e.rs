@@ -24,7 +24,7 @@ fn node_stdout(label: &str, source: &str, tail: &str) -> String {
         label,
         counter
     ));
-    std::fs::create_dir_all(&dir).expect("create the node fixture directory");
+    std::fs::create_dir(&dir).expect("create the node fixture directory exclusively");
     let file = dir.join("fixture.ts");
     std::fs::write(&file, format!("{source}\n{tail}\n")).expect("write the node fixture");
     let output = std::process::Command::new("node")

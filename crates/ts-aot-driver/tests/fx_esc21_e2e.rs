@@ -209,12 +209,8 @@ const REASSIGNED_LOCAL_SOURCE: &str = "function f(): number { return 5; }\n\
 fn an_optional_index_refusal_names_the_real_blocker_instead_of_nullishness() {
     let readonly = compile(READONLY_SOURCE);
     assert!(
-        readonly
-            .diagnostics
-            .iter()
-            .any(|diagnostic| diagnostic.code.as_str() == "E0414"),
-        "a readonly array has no representable type, so the untyped-local diagnostic must fire; \
-         got {:?}",
+        !readonly.has_errors(),
+        "a `readonly T[]` now resolves to the inner array type, so the source must compile; got {:?}",
         readonly.diagnostics
     );
     assert!(
@@ -224,6 +220,13 @@ fn an_optional_index_refusal_names_the_real_blocker_instead_of_nullishness() {
         "the readonly array is not nullish, so no message may claim an optional nullish index; \
          got {:?}",
         readonly.diagnostics
+    );
+    assert_builds_and_prints_node_value("readonly_local", "fx21d", READONLY_SOURCE, 5.0);
+    assert_builds_and_prints_node_value(
+        "readonly_parameter",
+        "fx21e",
+        READONLY_PARAMETER_SOURCE,
+        5.0,
     );
     let tuple = compile(TUPLE_SOURCE);
     assert!(
@@ -241,22 +244,17 @@ fn an_optional_index_refusal_names_the_real_blocker_instead_of_nullishness() {
         "a tuple is not nullish; got {:?}",
         tuple.diagnostics
     );
-    for (label, source) in [
-        ("object_field", OBJECT_FIELD_SOURCE),
-        ("readonly_parameter", READONLY_PARAMETER_SOURCE),
-    ] {
-        let out = compile(source);
-        let message = e0416_message(&out);
-        assert!(
-            message.contains("whose type the AOT frontend cannot determine"),
-            "{label}: the blocker is type inference, so the message must say so; got: {message}"
-        );
-        assert!(
-            !message.contains("calls through an optional index"),
-            "{label}: the value is not nullish, so the message must not claim an optional nullish \
-             index; got: {message}"
-        );
-    }
+    let out = compile(OBJECT_FIELD_SOURCE);
+    let message = e0416_message(&out);
+    assert!(
+        message.contains("whose type the AOT frontend cannot determine"),
+        "object_field: the blocker is type inference, so the message must say so; got: {message}"
+    );
+    assert!(
+        !message.contains("calls through an optional index"),
+        "object_field: the value is not nullish, so the message must not claim an optional nullish \
+         index; got: {message}"
+    );
     let reassigned = compile(REASSIGNED_LOCAL_SOURCE);
     assert!(
         reassigned.diagnostics.iter().all(|diagnostic| !diagnostic

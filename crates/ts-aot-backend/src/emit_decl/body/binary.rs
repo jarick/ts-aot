@@ -1,8 +1,13 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
+use super::super::literals::{
+    emit_checked_integer_literal, emit_float_from_int, emit_integer_literal_in,
+    integer_literal_fits, integer_literal_value,
+};
 use super::super::types::emit_type_id_with_ctx;
 use super::coerce::{
-    bitwise_operand_ty, common_numeric_target, division_value_ty, is_js_bitwise_expr,
-    numeric_coerce_exact, numeric_expr_ty,
+    bitwise_operand_ty, common_numeric_target, division_value_ty, existing_f64_id,
+    integer_arithmetic_in_float, is_js_bitwise_expr, numeric_coerce_exact, numeric_expr_ty,
+    unsigned_negation_in_wide_integer, unsigned_operand_negation_in_wide_integer,
 };
 use super::equality::emit_nullish_literal_equality;
 use super::equality_optional::{
@@ -11,7 +16,8 @@ use super::equality_optional::{
 };
 use super::expr::emit_expr;
 use super::helpers::{
-    is_function_value, is_integer_type, is_numeric_primitive_target, is_numeric_type, value_ty,
+    is_float_type, is_function_value, is_integer_type, is_numeric_primitive_target,
+    is_numeric_type, value_ty,
 };
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
@@ -129,6 +135,13 @@ fn js_int32_from_float(value: &TokenStream) -> TokenStream {
     })
 }
 
+fn is_arithmetic_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+    )
+}
+
 fn js_int32_operand(
     expr: &MirExpr,
     tokens: TokenStream,
@@ -164,6 +177,11 @@ fn js_int32_operand(
         _ => {
             let resolved = numeric_expr_ty(expr, ctx, emit_env, body_ctx)
                 .and_then(|ty| emit_env.types.resolve(ty).map(|resolved| (ty, resolved)));
+            let arithmetic = matches!(expr, MirExpr::Binary { op, .. } if is_arithmetic_op(*op));
+            if arithmetic && let Some(f64_ty) = existing_f64_id(emit_env.types) {
+                let converted = numeric_coerce_exact(expr, tokens, f64_ty, ctx, emit_env, body_ctx);
+                return Ok(js_int32_from_float(&converted));
+            }
             match resolved {
                 Some((_, Type::I32)) => tokens,
                 Some((ty, ty_kind)) if is_integer_type(ty_kind) => {
@@ -181,10 +199,57 @@ fn js_int32_operand(
     })
 }
 
+const OPTIONAL_ARITHMETIC_CODE: &str = "P0018";
+
+fn arithmetic_operator(op: BinaryOp) -> Option<&'static str> {
+    match op {
+        BinaryOp::Add => Some("+"),
+        BinaryOp::Sub => Some("-"),
+        BinaryOp::Mul => Some("*"),
+        BinaryOp::Div => Some("/"),
+        BinaryOp::Mod => Some("%"),
+        _ => None,
+    }
+}
+
+fn check_optional_arithmetic_operand(
+    operator: &'static str,
+    operand: &'static str,
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<(), BackendError> {
+    let is_optional = matches!(
+        value_ty(expr, ctx, emit_env, body_ctx).and_then(|ty| emit_env.types.resolve(ty)),
+        Some(Type::Optional { .. })
+    );
+    if is_optional {
+        return Err(BackendError::UnrepresentableOptionalArithmetic {
+            code: OPTIONAL_ARITHMETIC_CODE,
+            operator,
+            operand,
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn emit_binary_expr(
     op: BinaryOp,
     left: &MirExpr,
     right: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<TokenStream, BackendError> {
+    emit_binary_expr_in(op, left, right, None, ctx, emit_env, body_ctx)
+}
+
+pub(super) fn emit_binary_expr_in(
+    op: BinaryOp,
+    left: &MirExpr,
+    right: &MirExpr,
+    forced_target: Option<TypeId>,
     ctx: &EmitCtx,
     emit_env: &EmitEnv,
     body_ctx: &BodyCtx,
@@ -214,6 +279,17 @@ pub(super) fn emit_binary_expr(
     }
     check_optional_strict_equality_kinds(op, left, right, ctx, emit_env, body_ctx)?;
     check_optional_strict_equality_inner_types(op, left, right, ctx, emit_env, body_ctx)?;
+    if let Some(operator) = arithmetic_operator(op) {
+        check_optional_arithmetic_operand(operator, "left operand", left, ctx, emit_env, body_ctx)?;
+        check_optional_arithmetic_operand(
+            operator,
+            "right operand",
+            right,
+            ctx,
+            emit_env,
+            body_ctx,
+        )?;
+    }
     if matches!(
         op,
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::StrictEq | BinaryOp::StrictNe
@@ -254,6 +330,10 @@ pub(super) fn emit_binary_expr(
         }
     } else {
         None
+    };
+    let target = match forced_target {
+        Some(forced) if is_arithmetic_op(op) => Some(forced),
+        _ => target,
     };
     let mut left_tokens = emit_expr(left, ctx, emit_env, body_ctx)?;
     let mut right_tokens = emit_expr(right, ctx, emit_env, body_ctx)?;
@@ -301,10 +381,19 @@ pub(super) fn emit_binary_expr(
 pub(super) fn emit_unary_expr(
     op: UnaryOp,
     expr: &MirExpr,
+    ty: TypeId,
     ctx: &EmitCtx,
     emit_env: &EmitEnv,
     body_ctx: &BodyCtx,
 ) -> Result<TokenStream, BackendError> {
+    if matches!(op, UnaryOp::Neg) {
+        check_optional_arithmetic_operand("-", "operand", expr, ctx, emit_env, body_ctx)?;
+        if let Some(tokens) =
+            unsigned_operand_negation_in_wide_integer(expr, ty, ctx, emit_env, body_ctx)
+        {
+            return Ok(tokens);
+        }
+    }
     let tokens = emit_expr(expr, ctx, emit_env, body_ctx)?;
     Ok(match op {
         UnaryOp::Neg => quote!(-(#tokens)),
@@ -324,6 +413,12 @@ pub(super) fn emit_cast_expr(
     body_ctx: &BodyCtx,
 ) -> Result<TokenStream, BackendError> {
     let EmitEnv { types, .. } = emit_env;
+    if let Some(tokens) = integer_arithmetic_in_float(expr, ty, ctx, emit_env, body_ctx) {
+        return Ok(tokens);
+    }
+    if let Some(tokens) = unsigned_negation_in_wide_integer(expr, ty, ctx, emit_env, body_ctx) {
+        return Ok(tokens);
+    }
     let inner = emit_expr(expr, ctx, emit_env, body_ctx)?;
     if !is_numeric_primitive_target(types.resolve(ty)) {
         return Err(BackendError::Internal(format!(
@@ -334,5 +429,22 @@ pub(super) fn emit_cast_expr(
         )));
     }
     let cast_ty = emit_type_id_with_ctx(ty, emit_env, ctx);
+    if let Some(value) = integer_literal_value(expr) {
+        let dst = types.resolve(ty);
+        let inference_unconstrained = i32::try_from(value).is_err()
+            || dst.is_some_and(|t| is_integer_type(t) && !integer_literal_fits(value, t));
+        if inference_unconstrained {
+            match dst {
+                Some(t) if is_float_type(t) => return Ok(emit_float_from_int(value)),
+                Some(t) if is_integer_type(t) && integer_literal_fits(value, t) => {
+                    return Ok(emit_integer_literal_in(value, t));
+                }
+                Some(t) if is_integer_type(t) => {
+                    return Ok(emit_checked_integer_literal(value, ty, ctx, emit_env));
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(quote!(#inner as #cast_ty))
 }

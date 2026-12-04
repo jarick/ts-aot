@@ -417,7 +417,7 @@ fn plain_float_into_optional_float_narrows_the_payload() {
     let s = tokens.to_string();
     let norm: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("Option::Some((n)asf32)"),
+        norm.contains("Option::Some(((n)asf32))"),
         "a plain `f64` stored into an optional `f32` must cast the payload to `f32`; got: {s}"
     );
 }
@@ -559,9 +559,9 @@ fn numeric_add_emission(left: &Type, right: &Type, result: &Type) -> String {
 fn integer_operands_of_different_widths_share_the_wider_type() {
     let s = numeric_add_emission(&Type::I32, &Type::I64, &Type::I64);
     assert!(
-        s.contains("((a)asi64)+b"),
-        "an `i32` operand combined with an `i64` operand must be widened to `i64` before `+`, so \
-         the generated Rust does not add two different integer types; got: {s}"
+        s.contains("((a)asi128)+((b)asi128)"),
+        "an `i32` operand combined with an `i64` operand must be widened before `+`, so the \
+         generated Rust does not add two different integer types; got: {s}"
     );
 }
 

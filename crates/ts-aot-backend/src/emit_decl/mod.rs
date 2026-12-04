@@ -625,7 +625,10 @@ fn unpack_arg_stmt(
         | Type::U64 => {
             quote!(let #pname: #pty = #slot as #pty;)
         }
-        Type::F32 | Type::F64 => {
+        Type::F32 => {
+            quote!(let #pname: #pty = <#pty>::from_bits(#slot as u32);)
+        }
+        Type::F64 => {
             quote!(let #pname: #pty = <#pty>::from_bits(#slot);)
         }
         Type::Void => quote!(),
@@ -658,7 +661,10 @@ fn pack_return_stmt(ty: TypeId, types: &TypeTable) -> Result<TokenStream, Backen
         | Type::U64 => {
             quote!(__result as u64)
         }
-        Type::F32 | Type::F64 => {
+        Type::F32 => {
+            quote!(__result.to_bits() as u64)
+        }
+        Type::F64 => {
             quote!(__result.to_bits())
         }
         _ => {
@@ -960,7 +966,7 @@ fn emit_global_with_ctx(
             }
             (Some(expr), _) => {
                 let tokens = emit_const_expr(expr, emit_env.types)?;
-                body::coerce_static_init(expr, tokens, g.ty, emit_env)
+                body::coerce_static_init(expr, tokens, g.ty, emit_env)?
             }
             (None, Some(DurableGlobal::String)) => quote!(::std::string::String::new()),
             (None, Some(DurableGlobal::OptionalString)) => quote!(::core::option::Option::None),

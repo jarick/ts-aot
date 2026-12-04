@@ -1,17 +1,221 @@
 use std::collections::HashMap;
 
-use ts_aot_core::{LocalId, NullishKinds, Span, StructId, Type, TypeId, TypeTable};
+use ts_aot_core::{
+    LocalId, NullishKinds, Span, StructId, Type, TypeId, TypeTable,
+    numeric_array_element_coercion_allowed,
+};
 use ts_aot_ir_hir::{HirBinaryOp, HirExpr, HirUnaryOp};
-use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirStmt};
+use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirStmt, RuntimeOp};
 
 use crate::PassContext;
+use crate::hir_to_mir::convert_expr::binary::hir_expr_contains_call;
+use crate::hir_to_mir::convert_expr::owner_is_array;
 use crate::hir_to_mir::convert_expr::place::{mir_expr_to_place, mir_place_to_expr};
+use crate::hir_to_mir::convert_expr::rebind::RebindContext;
 use crate::hir_to_mir::convert_expr::util::{
     has_potential_side_effects, hir_expr_type_id, is_pure_place, mir_expr_ty,
 };
 use crate::hir_to_mir::converter::ExprConverter;
 use crate::hir_to_mir::nullish::LOGICAL_DIAG;
 use crate::hir_to_mir::ops::convert_binop;
+
+fn integer_literal_value(expr: &HirExpr) -> Option<i128> {
+    match expr {
+        HirExpr::Int(value, _) => Some(*value),
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => match expr.as_ref() {
+            HirExpr::Int(value, _) => value.checked_neg(),
+            _ => None,
+        },
+        HirExpr::TypeAssertion { expr, .. } => integer_literal_value(expr),
+        _ => None,
+    }
+}
+
+fn is_integer_element_type(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::U8 | Type::U16 | Type::U32 | Type::U64
+    )
+}
+
+pub(crate) fn array_element_type_of(ty: TypeId, types: &TypeTable) -> Option<TypeId> {
+    match types.resolve(ty) {
+        Some(Type::Array { element }) => Some(*element),
+        Some(Type::Optional { inner, .. }) => array_element_type_of(*inner, types),
+        _ => None,
+    }
+}
+
+fn is_numeric_arithmetic_op(op: HirBinaryOp) -> bool {
+    matches!(
+        op,
+        HirBinaryOp::Add
+            | HirBinaryOp::Sub
+            | HirBinaryOp::Mul
+            | HirBinaryOp::Div
+            | HirBinaryOp::Mod
+    )
+}
+
+fn is_numeric_scalar_ty(ty: TypeId, types: &TypeTable) -> bool {
+    matches!(
+        types.resolve(ty),
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::F32
+                | Type::F64
+        )
+    )
+}
+
+fn is_numeric_arithmetic_operand(expr: &HirExpr, types: &TypeTable) -> bool {
+    match expr {
+        HirExpr::Int(..) | HirExpr::Float(..) => true,
+        HirExpr::Binary { op, lhs, rhs, .. } if is_numeric_arithmetic_op(*op) => {
+            is_numeric_arithmetic_operand(lhs, types) && is_numeric_arithmetic_operand(rhs, types)
+        }
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => is_numeric_arithmetic_operand(expr, types),
+        _ => hir_expr_type_id(expr).is_some_and(|ty| is_numeric_scalar_ty(ty, types)),
+    }
+}
+
+fn is_numeric_arithmetic_expr(expr: &HirExpr, types: &TypeTable) -> bool {
+    match expr {
+        HirExpr::Binary { op, lhs, rhs, .. } if is_numeric_arithmetic_op(*op) => {
+            is_numeric_arithmetic_operand(lhs, types) && is_numeric_arithmetic_operand(rhs, types)
+        }
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => is_numeric_arithmetic_operand(expr, types),
+        _ => false,
+    }
+}
+
+fn is_float_valued_arithmetic(expr: &HirExpr, types: &TypeTable) -> bool {
+    match expr {
+        HirExpr::Float(..) => true,
+        HirExpr::Int(..) => false,
+        HirExpr::Binary { op, lhs, rhs, .. } if is_numeric_arithmetic_op(*op) => {
+            matches!(op, HirBinaryOp::Div | HirBinaryOp::Mod)
+                || is_float_valued_arithmetic(lhs, types)
+                || is_float_valued_arithmetic(rhs, types)
+        }
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => is_float_valued_arithmetic(expr, types),
+        _ => matches!(
+            hir_expr_type_id(expr).and_then(|ty| types.resolve(ty)),
+            Some(Type::F32 | Type::F64)
+        ),
+    }
+}
+
+fn arithmetic_value_ty(expr: &HirExpr, types: &mut TypeTable) -> Option<TypeId> {
+    (is_numeric_arithmetic_expr(expr, types) && is_float_valued_arithmetic(expr, types))
+        .then(|| types.intern(&Type::F64))
+}
+
+pub(crate) fn integer_element_sink_allowed(
+    value: &HirExpr,
+    value_ty: TypeId,
+    element_ty: TypeId,
+    types: &TypeTable,
+) -> bool {
+    let Some(element) = types.resolve(element_ty) else {
+        return true;
+    };
+    if !is_integer_element_type(element) {
+        return true;
+    }
+    if let Some(literal) = integer_literal_value(value) {
+        return super::binary::int_fits(literal, element);
+    }
+    if is_numeric_arithmetic_expr(value, types) {
+        return true;
+    }
+    let Some(source) = types.resolve(value_ty) else {
+        return true;
+    };
+    if source == element {
+        return true;
+    }
+    numeric_array_element_coercion_allowed(source, element)
+}
+
+fn is_numeric_element_value(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+    )
+}
+
+pub(crate) fn integer_array_literal_element_allowed(
+    value: &HirExpr,
+    value_ty: Option<TypeId>,
+    element_ty: TypeId,
+    types: &TypeTable,
+) -> bool {
+    let Some(element) = types.resolve(element_ty) else {
+        return true;
+    };
+    if !is_integer_element_type(element) {
+        return true;
+    }
+    if let Some(literal) = integer_literal_value(value) {
+        return super::binary::int_fits(literal, element);
+    }
+    if integer_element_sink_allowed(
+        value,
+        value_ty.unwrap_or(TypeId::from_raw(0)),
+        element_ty,
+        types,
+    ) {
+        return true;
+    }
+    matches!(value, HirExpr::Local { .. })
+        && value_ty
+            .is_some_and(|source| types.resolve(source).is_some_and(is_numeric_element_value))
+}
+
+pub(crate) fn report_integer_element_mismatch(ctx: &mut PassContext, span: Span) -> bool {
+    report_compat_error(
+        ctx,
+        "E0430",
+        "this integer value cannot be stored in the array's integer element type: this AOT target \
+         represents an array as one `Vec` of a single element type, so no element can be truncated \
+         or reinterpreted and the generated crate would not compile. Use an element type that can \
+         represent the value, or convert the value explicitly",
+        span,
+    )
+}
 
 fn condition_is_already_boolean(ty: TypeId, types: &TypeTable) -> bool {
     matches!(
@@ -245,6 +449,18 @@ impl ExprConverter {
                 return candidate;
             }
         }
+        if let Some(expected) = self.expected_ty {
+            let payload = optional_payload_ty(expected, types).unwrap_or(expected);
+            if matches!(types.resolve(payload), Some(Type::Array { .. }))
+                && let (Some(then_ty), Some(else_ty)) = (then_ty, else_ty)
+                && array_element_ty(then_ty, types).is_some()
+                && array_element_ty(else_ty, types).is_some()
+                && !array_element_category_mismatch(then_ty, payload, types)
+                && !array_element_category_mismatch(else_ty, payload, types)
+            {
+                return expected;
+            }
+        }
         match (then_ty, else_ty) {
             (Some(a), Some(b)) => match self.join_expr_types(a, b, types) {
                 Some(joined) => joined,
@@ -320,6 +536,13 @@ impl ExprConverter {
         } else {
             MirExpr::Unit
         }
+    }
+
+    fn array_element_target_ty(&self, target: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+        let HirExpr::Index { owner, .. } = target else {
+            return None;
+        };
+        array_element_type_of(hir_expr_type_id(owner)?, types)
     }
 
     fn assignment_target_ty(
@@ -406,13 +629,34 @@ impl ExprConverter {
             }));
             return MirExpr::Local(value_temp);
         }
+        if let Some(mir) = self.convert_array_length_assignment(
+            target,
+            value,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        ) {
+            return mir;
+        }
+        if self.index_write_may_reassign_receiver(target, Some(value), types) {
+            self.reject_reassignable_index_receiver(target, ctx);
+            return MirExpr::Unit;
+        }
         let rhs_ty = hir_expr_type_id(value).unwrap_or(ty);
         let target_ty = self.assignment_target_ty(target, ty, types);
+        if let Some(element_ty) = self.array_element_target_ty(target, types)
+            && !integer_element_sink_allowed(value, rhs_ty, element_ty, types)
+        {
+            report_integer_element_mismatch(ctx, value.span());
+            return MirExpr::Unit;
+        }
         if !check_assignment_value(value, rhs_ty, target_ty, types, target.span(), ctx, self) {
             return MirExpr::Unit;
         }
         let value_ty = match types.resolve(rhs_ty) {
-            Some(Type::Error) => target_ty,
+            Some(Type::Error) => arithmetic_value_ty(value, types).unwrap_or(target_ty),
             _ => rhs_ty,
         };
         let target_mir = self.convert_expr(
@@ -440,7 +684,13 @@ impl ExprConverter {
         }
         let null_typed_to_target = matches!(value_mir, MirExpr::Null { ty } if ty == target_ty);
         let value_temp = self.fresh_local();
-        let needs_cast = value_ty != target_ty
+        let float_into_integer_element = self
+            .array_element_target_ty(target, types)
+            .is_some_and(|element| types.resolve(element).is_some_and(is_integer_element_type))
+            && integer_literal_value(value).is_none()
+            && matches!(types.resolve(value_ty), Some(Type::F32 | Type::F64));
+        let needs_cast = !float_into_integer_element
+            && value_ty != target_ty
             && matches!(types.resolve(target_ty), Some(t) if is_primitive_cast_target(t))
             && matches!(types.resolve(value_ty), Some(t) if is_primitive_cast_target(t));
         let init_expr = if needs_cast {
@@ -471,6 +721,283 @@ impl ExprConverter {
         }
         MirExpr::Local(value_temp)
     }
+
+    fn array_length_owner<'a>(
+        &self,
+        target: &'a HirExpr,
+        types: &TypeTable,
+    ) -> Option<&'a HirExpr> {
+        let HirExpr::Field {
+            owner, field_name, ..
+        } = target
+        else {
+            return None;
+        };
+        if field_name.as_str() != "length" {
+            return None;
+        }
+        let owner_ty = match owner.as_ref() {
+            HirExpr::Global { name, .. } => self.global_decl_type(name),
+            _ => hir_expr_type_id(owner),
+        }?;
+        matches!(types.resolve(owner_ty), Some(Type::Array { .. })).then_some(owner.as_ref())
+    }
+
+    fn convert_array_length_receiver(
+        &mut self,
+        owner: &HirExpr,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> MirExpr {
+        let receiver = self.convert_expr(
+            owner,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        if is_pure_place(&receiver) {
+            receiver
+        } else {
+            MirExpr::Local(self.materialize_non_place(receiver, out))
+        }
+    }
+
+    fn array_length_write_may_reassign_receiver(
+        &self,
+        owner: &HirExpr,
+        value: &HirExpr,
+        types: &TypeTable,
+    ) -> bool {
+        let owner_ty = match owner {
+            HirExpr::Global { name, .. } => self
+                .global_decl_type(name)
+                .or_else(|| hir_expr_type_id(owner)),
+            _ => hir_expr_type_id(owner),
+        };
+        if !owner_ty.is_some_and(|ty| owner_is_array(ty, types)) {
+            return false;
+        }
+        let (program, name_to_function, function_globals) = self.rebind_sources();
+        let rebind_ctx = RebindContext {
+            program: &program,
+            name_to_function: &name_to_function,
+            function_globals: &function_globals,
+            types,
+            self_param: self.self_param,
+        };
+        self.rebind_facts
+            .write_may_reassign_receiver(owner, value, &rebind_ctx)
+    }
+
+    fn reject_reassignable_length_receiver(&self, target: &HirExpr, ctx: &mut PassContext) {
+        ctx.error(
+            "E0516",
+            "an expression on the right-hand side of this array `length` update may reassign the \
+             array the receiver denotes: JavaScript reads the receiver and its `length` before it \
+             evaluates the right-hand side and writes the new length back to the array it read, \
+             and this AOT target represents an array as a value, so once the right-hand side \
+             reassigns the receiver the update has no sound emission; bind the array into a local \
+             before the update (`const arr = receiver; arr.length -= n;`), which writes the array \
+             read before the right-hand side"
+                .to_owned(),
+            target.span(),
+        );
+    }
+
+    fn convert_array_length_assignment(
+        &mut self,
+        target: &HirExpr,
+        value: &HirExpr,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        let owner = self.array_length_owner(target, types)?;
+        if self.array_length_write_may_reassign_receiver(owner, value, types) {
+            self.reject_reassignable_length_receiver(target, ctx);
+            return Some(MirExpr::Unit);
+        }
+        let length_ty = types.intern(&Type::F64);
+        let rhs_ty = hir_expr_type_id(value).unwrap_or(length_ty);
+        if !check_assignment_value(value, rhs_ty, length_ty, types, target.span(), ctx, self) {
+            return Some(MirExpr::Unit);
+        }
+        let receiver = self.convert_array_length_receiver(
+            owner,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        let value_mir = self.convert_expr(
+            value,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        let value_temp = self.fresh_local();
+        self.push_temp_local(value_temp, length_ty);
+        out.push(MirStmt::Let {
+            local: value_temp,
+            ty: length_ty,
+            init: Some(value_mir),
+            mutable: false,
+        });
+        let dest = self.fresh_local();
+        self.push_temp_local(dest, length_ty);
+        out.push(MirStmt::Runtime {
+            op: RuntimeOp::ArraySetLen,
+            args: vec![receiver, MirExpr::Local(value_temp)],
+            dest: Some(dest),
+            ty: length_ty,
+            target_ty: None,
+        });
+        Some(MirExpr::Local(dest))
+    }
+
+    fn convert_array_length_compound_update(
+        &mut self,
+        target: &HirExpr,
+        op: HirBinaryOp,
+        rhs: &HirExpr,
+        post: bool,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        let owner = self.array_length_owner(target, types)?;
+        if self.array_length_write_may_reassign_receiver(owner, rhs, types) {
+            self.reject_reassignable_length_receiver(target, ctx);
+            return Some(MirExpr::Unit);
+        }
+        if matches!(
+            op,
+            HirBinaryOp::Coalesce | HirBinaryOp::And | HirBinaryOp::Or
+        ) {
+            ctx.error(
+                LOGICAL_DIAG,
+                "an array's `length` cannot be assigned conditionally: `length` is a computed \
+                 property, so a logical compound assignment to it has no place to write",
+                target.span(),
+            );
+            return Some(MirExpr::Unit);
+        }
+        let length_ty = types.intern(&Type::F64);
+        let rhs_ty = hir_expr_type_id(rhs).unwrap_or(length_ty);
+        if !check_assignment_value(rhs, rhs_ty, length_ty, types, target.span(), ctx, self) {
+            return Some(MirExpr::Unit);
+        }
+        let receiver = self.convert_array_length_receiver(
+            owner,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        let old_temp = self.fresh_local();
+        self.push_temp_local(old_temp, length_ty);
+        out.push(MirStmt::Runtime {
+            op: RuntimeOp::ArrayLen,
+            args: vec![receiver.clone()],
+            dest: Some(old_temp),
+            ty: length_ty,
+            target_ty: None,
+        });
+        let rhs_mir =
+            self.convert_expr(rhs, out, shared_struct_ids, shared_next_struct, types, ctx);
+        let new_temp = self.fresh_local();
+        self.push_temp_local(new_temp, length_ty);
+        out.push(MirStmt::Let {
+            local: new_temp,
+            ty: length_ty,
+            init: Some(MirExpr::Binary {
+                op: convert_binop(op, ctx),
+                left: Box::new(MirExpr::Local(old_temp)),
+                right: Box::new(rhs_mir),
+                ty: length_ty,
+            }),
+            mutable: false,
+        });
+        let dest = self.fresh_local();
+        self.push_temp_local(dest, length_ty);
+        out.push(MirStmt::Runtime {
+            op: RuntimeOp::ArraySetLen,
+            args: vec![receiver, MirExpr::Local(new_temp)],
+            dest: Some(dest),
+            ty: length_ty,
+            target_ty: None,
+        });
+        Some(if post {
+            MirExpr::Local(old_temp)
+        } else {
+            MirExpr::Local(dest)
+        })
+    }
+
+    fn index_write_may_reassign_receiver(
+        &self,
+        target: &HirExpr,
+        value: Option<&HirExpr>,
+        types: &TypeTable,
+    ) -> bool {
+        let HirExpr::Index { owner, index, .. } = target else {
+            return false;
+        };
+        if value.is_none() && !hir_expr_contains_call(index) {
+            return false;
+        }
+        let owner_ty = match owner.as_ref() {
+            HirExpr::Global { name, .. } => self
+                .global_decl_type(name)
+                .or_else(|| hir_expr_type_id(owner)),
+            _ => hir_expr_type_id(owner),
+        };
+        if !owner_ty.is_some_and(|ty| owner_is_array(ty, types)) {
+            return false;
+        }
+        let (program, name_to_function, function_globals) = self.rebind_sources();
+        let rebind_ctx = RebindContext {
+            program: &program,
+            name_to_function: &name_to_function,
+            function_globals: &function_globals,
+            types,
+            self_param: self.self_param,
+        };
+        self.rebind_facts
+            .index_write_may_reassign(owner, index, value, &rebind_ctx)
+    }
+
+    fn reject_reassignable_index_receiver(&self, target: &HirExpr, ctx: &mut PassContext) {
+        ctx.error(
+            "E0516",
+            "an expression in this array update may reassign the array the receiver denotes: \
+             JavaScript reads the receiver before it evaluates the index and the right-hand side, \
+             and this AOT target represents an array as a value, so once that expression reassigns \
+             the receiver its binding no longer denotes the array the update must write and the \
+             update has no sound emission. Bind the receiver into a local before the update \
+             (`const arr = receiver; arr[i] = v;`), which writes the array read before that \
+             expression and is the order this target can represent; reading the receiver back \
+             after it (`const i = f(); arr[i] = v;`) matches node only while no other binding \
+             observes the array the expression assigned, because an array assignment in this \
+             target copies the array instead of sharing it"
+                .to_owned(),
+            target.span(),
+        );
+    }
+
     pub(super) fn convert_compound_update(
         &mut self,
         target: &HirExpr,
@@ -497,6 +1024,24 @@ impl ExprConverter {
             ctx,
         ) {
             return mir;
+        }
+        if let Some(mir) = self.convert_array_length_compound_update(
+            target,
+            op,
+            rhs,
+            post,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        ) {
+            return mir;
+        }
+
+        if self.index_write_may_reassign_receiver(target, Some(rhs), types) {
+            self.reject_reassignable_index_receiver(target, ctx);
+            return MirExpr::Unit;
         }
 
         let target_ty = self.assignment_target_ty(target, ty, types);
@@ -598,13 +1143,38 @@ impl ExprConverter {
             return value;
         }
 
+        let element_ty = self.array_element_target_ty(target, types);
+        if let Some(element) = element_ty
+            && !integer_element_sink_allowed(rhs, rhs_ty, element, types)
+        {
+            report_integer_element_mismatch(ctx, target.span());
+            return MirExpr::Unit;
+        }
+        let rhs_value_ty = arithmetic_value_ty(rhs, types).unwrap_or(rhs_ty);
+        let float_into_integer_element = element_ty
+            .is_some_and(|element| types.resolve(element).is_some_and(is_integer_element_type))
+            && (matches!(op, HirBinaryOp::Div | HirBinaryOp::Mod)
+                || (integer_literal_value(rhs).is_none()
+                    && matches!(types.resolve(rhs_value_ty), Some(Type::F32 | Type::F64))));
+
         let rhs_mir =
             self.convert_expr(rhs, out, shared_struct_ids, shared_next_struct, types, ctx);
 
-        let needs_rhs_cast = rhs_ty != target_ty
+        let needs_rhs_cast = !float_into_integer_element
+            && rhs_ty != target_ty
             && matches!(types.resolve(target_ty), Some(t) if is_primitive_cast_target(t))
             && matches!(types.resolve(rhs_ty), Some(t) if is_primitive_cast_target(t));
-        let rhs_for_binop = if needs_rhs_cast {
+        let arithmetic_ty = if float_into_integer_element {
+            types.intern(&Type::F64)
+        } else {
+            target_ty
+        };
+        let rhs_for_binop = if float_into_integer_element {
+            MirExpr::Cast {
+                expr: Box::new(rhs_mir),
+                ty: arithmetic_ty,
+            }
+        } else if needs_rhs_cast {
             MirExpr::Cast {
                 expr: Box::new(rhs_mir),
                 ty: target_ty,
@@ -612,19 +1182,27 @@ impl ExprConverter {
         } else {
             rhs_mir
         };
+        let left_for_binop = if float_into_integer_element {
+            MirExpr::Cast {
+                expr: Box::new(MirExpr::Local(old_temp)),
+                ty: arithmetic_ty,
+            }
+        } else {
+            MirExpr::Local(old_temp)
+        };
 
         if post {
             let new_temp = self.fresh_local();
-            self.push_temp_local(new_temp, target_ty);
+            self.push_temp_local(new_temp, arithmetic_ty);
             let post_new_value = MirExpr::Binary {
                 op: convert_binop(op, ctx),
-                left: Box::new(MirExpr::Local(old_temp)),
+                left: Box::new(left_for_binop),
                 right: Box::new(rhs_for_binop),
-                ty: target_ty,
+                ty: arithmetic_ty,
             };
             out.push(MirStmt::Let {
                 local: new_temp,
-                ty: target_ty,
+                ty: arithmetic_ty,
                 init: Some(post_new_value),
                 mutable: false,
             });
@@ -635,16 +1213,16 @@ impl ExprConverter {
             MirExpr::Local(old_temp)
         } else {
             let new_temp = self.fresh_local();
-            self.push_temp_local(new_temp, target_ty);
+            self.push_temp_local(new_temp, arithmetic_ty);
             let new_value = MirExpr::Binary {
                 op: convert_binop(op, ctx),
-                left: Box::new(MirExpr::Local(old_temp)),
+                left: Box::new(left_for_binop),
                 right: Box::new(rhs_for_binop),
-                ty: target_ty,
+                ty: arithmetic_ty,
             };
             out.push(MirStmt::Let {
                 local: new_temp,
-                ty: target_ty,
+                ty: arithmetic_ty,
                 init: Some(new_value),
                 mutable: false,
             });
@@ -1157,6 +1735,108 @@ fn report_category_mismatch(
     }
 }
 
+fn array_element_ty(ty: TypeId, types: &TypeTable) -> Option<TypeId> {
+    match types.resolve(ty) {
+        Some(Type::Array { element }) => match types.resolve(*element) {
+            None | Some(Type::Error) => None,
+            _ => Some(*element),
+        },
+        Some(Type::Optional { inner, .. }) => array_element_ty(*inner, types),
+        _ => None,
+    }
+}
+
+pub(crate) fn array_element_category_mismatch(
+    value_ty: TypeId,
+    target_ty: TypeId,
+    types: &TypeTable,
+) -> bool {
+    let (Some(value_element), Some(target_element)) = (
+        array_element_ty(value_ty, types),
+        array_element_ty(target_ty, types),
+    ) else {
+        return false;
+    };
+    if value_element == target_element {
+        return false;
+    }
+    let crosses_optional = matches!(types.resolve(value_ty), Some(Type::Optional { .. }))
+        || matches!(types.resolve(target_ty), Some(Type::Optional { .. }));
+    if crosses_optional {
+        return true;
+    }
+    element_category_mismatch(value_element, target_element, types)
+}
+
+fn element_category_mismatch(
+    value_element: TypeId,
+    target_element: TypeId,
+    types: &TypeTable,
+) -> bool {
+    if value_element == target_element {
+        return false;
+    }
+    if let (
+        Some(Type::Array {
+            element: value_inner,
+        }),
+        Some(Type::Array {
+            element: target_inner,
+        }),
+    ) = (types.resolve(value_element), types.resolve(target_element))
+    {
+        return element_category_mismatch(*value_inner, *target_inner, types);
+    }
+    let value_cat = classify(types.resolve(value_element));
+    let target_cat = classify(types.resolve(target_element));
+    if is_primitive_category(value_cat) && is_primitive_category(target_cat) {
+        if value_cat != target_cat {
+            return true;
+        }
+        if value_cat == TypeCategory::Numeric {
+            let allowed = matches!(
+                (types.resolve(value_element), types.resolve(target_element)),
+                (Some(source), Some(target)) if numeric_array_element_coercion_allowed(source, target)
+            );
+            return !allowed;
+        }
+        return false;
+    }
+    true
+}
+
+fn literal_category(expr: &HirExpr) -> Option<TypeCategory> {
+    match expr {
+        HirExpr::Int(..) | HirExpr::Float(..) => Some(TypeCategory::Numeric),
+        HirExpr::String(..) => Some(TypeCategory::String),
+        HirExpr::Bool(..) => Some(TypeCategory::Bool),
+        HirExpr::BigInt { .. } => Some(TypeCategory::BigInt),
+        _ => None,
+    }
+}
+
+pub(crate) fn array_element_argument_mismatch(
+    arg: &HirExpr,
+    element_ty: TypeId,
+    types: &TypeTable,
+) -> bool {
+    let arg_cat = literal_category(arg).unwrap_or_else(|| classify(types.resolve(arg.ty())));
+    let element_cat = classify(types.resolve(element_ty));
+    is_primitive_category(arg_cat) && is_primitive_category(element_cat) && arg_cat != element_cat
+}
+
+pub(crate) fn report_array_element_mismatch(ctx: &mut PassContext, span: Span) -> bool {
+    report_compat_error(
+        ctx,
+        "E0430",
+        "this array value's element type does not match the array's element type: this AOT target \
+         represents an array as one `Vec` of a single element type, so the element cannot be \
+         coerced and the generated crate would not compile. Convert the elements (for example \
+         `arr.map(String)`), or change the array's element type",
+        span,
+    )
+}
+
 pub(super) fn is_call_argument_compatible(
     value: &HirExpr,
     value_ty: TypeId,
@@ -1168,6 +1848,17 @@ pub(super) fn is_call_argument_compatible(
 ) -> bool {
     let param_optional = matches!(types.resolve(param_ty), Some(Type::Optional { .. }));
     let target_ty = optional_payload_ty(param_ty, types).unwrap_or(param_ty);
+    if array_element_category_mismatch(value_ty, param_ty, types) {
+        return report_compat_error(
+            ctx,
+            "E0430",
+            "the array argument's element type does not match the parameter's element type: this \
+             AOT target represents an array as one `Vec` of a single element type, so the argument \
+             cannot be coerced and the generated crate would not compile. Convert the elements \
+             (for example `arr.map(String)`), or change the parameter's element type",
+            span,
+        );
+    }
     let value_cat = classify_hir(value, value_ty, types, converter);
     let target_cat = classify(types.resolve(target_ty));
     if matches!(target_cat, TypeCategory::Void | TypeCategory::Other) {
@@ -1280,6 +1971,17 @@ pub(super) fn is_assignment_compatible(
     }
     let target_cat = classify(target_resolved);
 
+    if array_element_category_mismatch(value_ty, target_ty, types) {
+        return report_compat_error(
+            ctx,
+            "E0430",
+            "the array value's element type does not match the target's element type: this AOT \
+             target represents an array as one `Vec` of a single element type, so the value cannot \
+             be coerced and the generated crate would not compile. Convert the elements (for \
+             example `arr.map(String)`), or change the target's element type",
+            span,
+        );
+    }
     if target_cat == value_cat {
         return true;
     }

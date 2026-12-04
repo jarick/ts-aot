@@ -8,7 +8,7 @@ fn build_enum_decl(name: &str, variants: Vec<(&str, Option<i64>)>) -> HirDecl {
         .into_iter()
         .map(|(n, v)| HirEnumVariant {
             name: Atom::new_inline(n),
-            value: v.map(|v| HirExpr::Int(v, Span::default())),
+            value: v.map(|v| HirExpr::Int(i128::from(v), Span::default())),
         })
         .collect();
     HirDecl::Enum {
@@ -26,7 +26,7 @@ fn build_enum_decl_returning_sym(
         .into_iter()
         .map(|(n, v)| HirEnumVariant {
             name: Atom::new_inline(n),
-            value: v.map(|v| HirExpr::Int(v, Span::default())),
+            value: v.map(|v| HirExpr::Int(i128::from(v), Span::default())),
         })
         .collect();
     (

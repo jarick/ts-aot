@@ -19,9 +19,22 @@ pub enum BackendError {
     UnrepresentableJsNumberResult {
         operator: &'static str,
     },
+    UnrepresentableOptionalArithmetic {
+        code: &'static str,
+        operator: &'static str,
+        operand: &'static str,
+    },
     UnrepresentableAbsentValue {
         code: &'static str,
         message: &'static str,
+    },
+    NonStaticGeneratorBody {
+        code: &'static str,
+        message: &'static str,
+    },
+    IntegerLiteralOutOfRange {
+        code: &'static str,
+        message: String,
     },
 }
 
@@ -31,7 +44,10 @@ impl BackendError {
         match self {
             Self::UndecidableNullishComparison { code, .. }
             | Self::EscapingThisCapture { code, .. }
-            | Self::UnrepresentableAbsentValue { code, .. } => code,
+            | Self::UnrepresentableAbsentValue { code, .. }
+            | Self::UnrepresentableOptionalArithmetic { code, .. }
+            | Self::IntegerLiteralOutOfRange { code, .. }
+            | Self::NonStaticGeneratorBody { code, .. } => code,
             Self::NotImplemented(_)
             | Self::Internal(_)
             | Self::UnrepresentableStructGlobalDefault { .. }
@@ -46,9 +62,11 @@ impl BackendError {
                 "ts-aot-backend emission is not yet implemented for non-empty MIR: {reason}"
             ),
             Self::Internal(msg) => format!("ts-aot-backend internal error: {msg}"),
-            Self::UndecidableNullishComparison { message, .. } => message.clone(),
+            Self::UndecidableNullishComparison { message, .. }
+            | Self::IntegerLiteralOutOfRange { message, .. } => message.clone(),
             Self::UnrepresentableAbsentValue { message, .. }
-            | Self::EscapingThisCapture { message, .. } => (*message).to_string(),
+            | Self::EscapingThisCapture { message, .. }
+            | Self::NonStaticGeneratorBody { message, .. } => (*message).to_string(),
             Self::UnrepresentableStructGlobalDefault { name, initializer } => format!(
                 "the initializer of struct-typed global `{name}` is {initializer}, which cannot \
                  be represented as the lazy default of that struct; reading the global would \
@@ -57,6 +75,14 @@ impl BackendError {
                  declare the global as `<struct> | null`; a constant initializer is rejected in \
                  module mode as well, so it does not help to move it into the module body that \
                  runs through `__tla_main`"
+            ),
+            Self::UnrepresentableOptionalArithmetic {
+                operator, operand, ..
+            } => format!(
+                "`{operator}` cannot combine an optional value: the {operand} may be `undefined` \
+                 or `null`, and the AOT target represents such a value as `Option<T>`, which has \
+                 no arithmetic operator in Rust; handle the nullish case first (for example with \
+                 `x!` after a check, or by narrowing the operand's type)"
             ),
             Self::UnrepresentableJsNumberResult { operator } => format!(
                 "the `{operator}` operator always produces a JavaScript number, which may be \
@@ -76,7 +102,10 @@ impl fmt::Display for BackendError {
             | Self::EscapingThisCapture { .. }
             | Self::UnrepresentableStructGlobalDefault { .. }
             | Self::UnrepresentableJsNumberResult { .. }
-            | Self::UnrepresentableAbsentValue { .. } => {
+            | Self::UnrepresentableAbsentValue { .. }
+            | Self::IntegerLiteralOutOfRange { .. }
+            | Self::NonStaticGeneratorBody { .. }
+            | Self::UnrepresentableOptionalArithmetic { .. } => {
                 write!(f, "{}: {}", self.code(), self.message())
             }
             _ => write!(f, "{}", self.message()),

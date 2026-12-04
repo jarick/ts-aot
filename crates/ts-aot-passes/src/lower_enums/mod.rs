@@ -25,14 +25,14 @@ pub fn lower_enums(program: &mut HirProgram, types: &mut TypeTable, ctx: &mut Pa
                 });
                 let mut next_value: i128 = 0;
                 for variant in variants {
-                    let (value, init_span): (i64, Span) = match variant.value {
+                    let (value, init_span): (i128, Span) = match variant.value {
                         Some(HirExpr::Int(v, span)) => {
-                            next_value = i128::from(v) + 1;
+                            next_value = v + 1;
                             (v, span)
                         }
                         Some(_) | None => {
-                            let v: i64 = match i64::try_from(next_value) {
-                                Ok(v) => v,
+                            let v: i128 = match i64::try_from(next_value) {
+                                Ok(v) => i128::from(v),
                                 Err(_) => {
                                     ctx.error(
                                         "P0007",
@@ -41,7 +41,7 @@ pub fn lower_enums(program: &mut HirProgram, types: &mut TypeTable, ctx: &mut Pa
                                         ),
                                         Span::new(0, 0),
                                     );
-                                    i64::MAX
+                                    i128::from(i64::MAX)
                                 }
                             };
                             next_value = next_value.saturating_add(1);
