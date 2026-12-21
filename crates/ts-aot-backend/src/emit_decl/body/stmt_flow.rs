@@ -3,7 +3,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use super::super::types::emit_type_id_with_ctx;
-use super::coerce::{generator_item_coerce, numeric_coerce, optional_coerce};
+use super::coerce::{
+    generator_item_coerce, numeric_coerce, optional_coerce, optional_index_read_tokens,
+};
 use super::equality::is_nullish_literal;
 use super::expr::{emit_expr, emit_value_expr};
 use super::helpers::{as_promise_type, is_dynamic_expr, type_requires_arena, value_ty};
@@ -950,6 +952,12 @@ fn finalize_return_value(
             None => (false, None, ret_ty),
         },
     };
+    if !through_result
+        && promise.is_none()
+        && let Some(tokens) = optional_index_read_tokens(expr, scalar, ctx, emit_env, body_ctx)?
+    {
+        return Ok(tokens);
+    }
 
     let (inner_expr, mut inner_tokens) = if through_result {
         if let MirExpr::ResultOk { value, .. } = expr {
@@ -1133,9 +1141,23 @@ pub(super) fn emit_throw_payload(
     body_ctx: &BodyCtx,
 ) -> Result<TokenStream, BackendError> {
     let error_tokens = emit_expr(error, ctx, emit_env, body_ctx)?;
+    if matches!(error, MirExpr::Unit) {
+        return Ok(quote!(ts_aot_runtime::CaughtValue::Undefined));
+    }
+    if matches!(error, MirExpr::Null { .. }) {
+        return Ok(quote!(ts_aot_runtime::CaughtValue::Null));
+    }
     let Some(ty) = value_ty(error, ctx, emit_env, body_ctx) else {
         return Ok(error_tokens);
     };
+    if matches!(emit_env.types.resolve(ty), Some(Type::Struct { .. })) {
+        return Err(BackendError::NotImplemented(
+            "throw: an object or a class instance cannot cross the `'static` panic boundary of \
+             `try`/`catch`: the caught payload must be `Send`, while a class instance and an \
+             object literal keep their fields behind `Rc<RefCell<..>>`; throw a primitive, a \
+             string, or a bigint instead, or carry the object out through a variable",
+        ));
+    }
     if !type_requires_arena(ty, ctx, emit_env) {
         return Ok(error_tokens);
     }

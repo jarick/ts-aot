@@ -27,11 +27,13 @@ fn emit_fixed(optional_digits: bool) -> String {
             id: value,
             name: Atom::from("n"),
             ty: f64_ty,
+            rest: false,
         },
         MirParam {
             id: digits,
             name: Atom::from("d"),
             ty: digits_ty,
+            rest: false,
         },
     ];
     f.ret = string_ty;
@@ -108,11 +110,13 @@ fn number_to_fixed_optional_float_digits_keep_the_numeric_cast() {
             id: value,
             name: Atom::from("n"),
             ty: f64_ty,
+            rest: false,
         },
         MirParam {
             id: digits,
             name: Atom::from("d"),
             ty: digits_ty,
+            rest: false,
         },
     ];
     f.ret = string_ty;

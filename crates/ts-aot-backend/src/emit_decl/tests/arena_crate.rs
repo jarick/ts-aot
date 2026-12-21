@@ -46,6 +46,7 @@ fn generated_arena_crate_passes_cargo_check() {
         id: xs,
         name: Atom::from("xs"),
         ty: str_arr_ty,
+        rest: false,
     }];
     copy.body = MirBody {
         locals: Vec::new(),
@@ -64,6 +65,7 @@ fn generated_arena_crate_passes_cargo_check() {
         id: p,
         name: Atom::from("p"),
         ty: point_ty,
+        rest: false,
     }];
     keys_of.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -111,6 +113,7 @@ fn generated_arena_crate_passes_cargo_check() {
         id: json_arg,
         name: Atom::from("j"),
         ty: string_ty,
+        rest: false,
     }];
     parse_strings.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -179,9 +182,9 @@ fn generated_arena_crate_passes_cargo_check() {
         .to_string();
     let compact: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        compact.contains("ts_aot_runtime::bumpalo::collections::Vec"),
-        "array types must be qualified through the runtime crate so consumers need no direct \
-         bumpalo dependency; got:\n{rust}"
+        compact.contains("ts_aot_runtime::Array<'a,ts_aot_runtime::JsString<'a>>"),
+        "a `string[]` array type must be qualified through the runtime crate with its element \
+         type, so consumers need no direct bumpalo dependency; got:\n{rust}"
     );
     assert!(
         compact.contains("to_js_string(__ctx)"),
@@ -214,6 +217,7 @@ fn generated_arena_crate_passes_cargo_check() {
         id: arg,
         name: Atom::from("xs"),
         ty: min_arr,
+        rest: false,
     }];
     min_copy.body = MirBody {
         locals: Vec::new(),

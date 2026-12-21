@@ -59,6 +59,17 @@ fn index_place_hoists(
     ) && index_base_is_array_like(base, ctx, emit_env, body_ctx)
 }
 
+fn index_base_is_array(
+    base: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> bool {
+    value_ty(base, ctx, emit_env, body_ctx)
+        .and_then(|ty| emit_env.types.resolve(ty))
+        .is_some_and(|ty| matches!(ty, Type::Array { .. }))
+}
+
 fn emit_index_place_tokens(
     base: &MirExpr,
     index: &MirExpr,
@@ -69,13 +80,22 @@ fn emit_index_place_tokens(
     borrow: PlaceBorrow,
 ) -> Result<TokenStream, BackendError> {
     let base_tokens = emit_place_ref_expr(base, ctx, emit_env, body_ctx, prologue, borrow)?;
+    let base_is_array = index_base_is_array(base, ctx, emit_env, body_ctx);
     if index_place_hoists(base, ctx, emit_env, body_ctx) {
         let index = hoist_place_index(base, index, ctx, emit_env, body_ctx, prologue)?;
-        Ok(quote!(#base_tokens[#index]))
+        Ok(if base_is_array {
+            quote!(#base_tokens.read(#index as i64))
+        } else {
+            quote!(#base_tokens[#index])
+        })
     } else {
         let tokens = emit_expr(index, ctx, emit_env, body_ctx)?;
         let tokens = canonical_array_index(base, index, tokens, ctx, emit_env, body_ctx);
-        Ok(quote!(#base_tokens[#tokens as usize]))
+        Ok(if base_is_array {
+            quote!(#base_tokens.read(#tokens as i64))
+        } else {
+            quote!(#base_tokens[#tokens as usize])
+        })
     }
 }
 
@@ -178,7 +198,13 @@ fn emit_shared_place(
                 return Ok(None);
             }
             let index = hoist_place_index(base, index, ctx, emit_env, body_ctx, prologue)?;
-            Ok(Some(quote!((#base_place)[#index])))
+            Ok(Some(
+                if index_base_is_array(base, ctx, emit_env, body_ctx) {
+                    quote!((#base_place).read(#index as i64))
+                } else {
+                    quote!((#base_place)[#index])
+                },
+            ))
         }
         _ => Ok(None),
     }
@@ -338,6 +364,7 @@ pub(super) fn emit_array_index_write(
     prologue.push(quote!(let #index_ident = (#index_tokens) as i64;));
     let value_ident = body_ctx.alloc_hoist_ident("__ts_value");
     prologue.push(quote!(let #value_ident = #value;));
+    ctx.mark_runtime_used();
     let body = quote!(let _ = __ts_aot_array_set(&mut #base_place, #index_ident, #value_ident););
     let block = quote!({
         #(#prologue)*
@@ -383,20 +410,6 @@ pub(super) fn is_non_copy_place(expr: &MirExpr, emit_env: &EmitEnv, body_ctx: &B
         }
         MirExpr::Field { base, .. } => {
             if is_shared_local_base(base, body_ctx) {
-                return false;
-            }
-            expr.ty().is_some_and(|t| !is_copy_type(emit_env.types, t))
-        }
-        MirExpr::Index { base, index, .. } => {
-            let simple_index = matches!(
-                index.as_ref(),
-                MirExpr::Int { .. }
-                    | MirExpr::Float { .. }
-                    | MirExpr::Bool(_)
-                    | MirExpr::Local(_)
-                    | MirExpr::Global(_)
-            );
-            if simple_index && is_shared_local_base(base, body_ctx) {
                 return false;
             }
             expr.ty().is_some_and(|t| !is_copy_type(emit_env.types, t))

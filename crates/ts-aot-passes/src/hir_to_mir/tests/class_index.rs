@@ -12,6 +12,7 @@ fn class_with_fields(name: &str, ty: TypeId, pre_pass_ty: Option<TypeId>) -> Hir
             name: Atom::new_inline("v"),
             ty: TypeId::from_raw(99),
             declare: false,
+            inferred: true,
         }],
         methods: Vec::new(),
         extends: None,

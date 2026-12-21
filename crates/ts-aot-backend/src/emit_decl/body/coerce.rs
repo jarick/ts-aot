@@ -5,12 +5,13 @@ use super::super::literals::{
 };
 use super::super::types::emit_type_id_with_ctx;
 use super::binary::emit_binary_expr_in;
+use super::call::emit_array_slice_arg;
 use super::equality::{SourceNullish, is_nullish_literal, source_nullish_kind};
 use super::equality_optional::optional_operand_kinds;
 use super::expr::{emit_expr, emit_value_expr};
 use super::helpers::{
-    is_dynamic_expr, is_float_type, is_integer_type, is_numeric_type, is_unsigned_integer_type,
-    value_ty,
+    is_array_like_owner, is_dynamic_expr, is_float_type, is_integer_type, is_numeric_type,
+    is_unsigned_integer_type, read_array_index, value_ty,
 };
 use super::place::{expr_base_ty, is_non_copy_place};
 use crate::error::BackendError;
@@ -18,6 +19,39 @@ use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 use ts_aot_core::{Type, TypeId, TypeTable, numeric_array_element_coercion_allowed};
 use ts_aot_ir_mir::{BinaryOp, MirExpr, UnaryOp};
+
+pub(super) fn type_needs_array_copy(ty: TypeId, types: &TypeTable) -> bool {
+    match types.resolve(ty) {
+        Some(Type::Array { .. }) => true,
+        Some(Type::Optional { inner, .. }) => type_needs_array_copy(*inner, types),
+        _ => false,
+    }
+}
+
+pub(super) fn array_copy_tokens(ty: TypeId, tokens: TokenStream, types: &TypeTable) -> TokenStream {
+    if !type_needs_array_copy(ty, types) {
+        return tokens;
+    }
+    if let Some(Type::Optional { inner, .. }) = types.resolve(ty) {
+        let inner = *inner;
+        let value = array_copy_tokens(inner, quote!(__ts_opt_item), types);
+        quote!((#tokens).map(|__ts_opt_item| #value))
+    } else {
+        quote!(ts_aot_runtime::__ts_aot_array_copy(__ctx, &#tokens))
+    }
+}
+
+pub(super) fn array_copy_option_tokens(
+    ty: TypeId,
+    tokens: TokenStream,
+    types: &TypeTable,
+) -> TokenStream {
+    if !type_needs_array_copy(ty, types) {
+        return tokens;
+    }
+    let value = array_copy_tokens(ty, quote!(__ts_opt_item), types);
+    quote!((#tokens).map(|__ts_opt_item| #value))
+}
 
 pub(super) fn emit_owned_value(
     expr: &MirExpr,
@@ -27,7 +61,18 @@ pub(super) fn emit_owned_value(
 ) -> Result<TokenStream, BackendError> {
     let tokens = emit_value_expr(expr, ctx, emit_env, body_ctx)?;
     if is_non_copy_place(expr, emit_env, body_ctx) {
-        Ok(quote!(#tokens.clone()))
+        let ty = value_ty(expr, ctx, emit_env, body_ctx);
+        if matches!(expr, MirExpr::Field { .. })
+            && ty.is_some_and(|ty| matches!(emit_env.types.resolve(ty), Some(Type::Array { .. })))
+        {
+            return Ok(tokens);
+        }
+        match ty {
+            Some(ty) if type_needs_array_copy(ty, emit_env.types) => {
+                Ok(array_copy_tokens(ty, tokens, emit_env.types))
+            }
+            _ => Ok(quote!(#tokens.clone())),
+        }
     } else {
         Ok(tokens)
     }
@@ -66,6 +111,46 @@ pub(super) fn emit_owned_exprs_coerced(
             ))
         })
         .collect()
+}
+
+pub(super) fn optional_index_read_tokens(
+    expr: &MirExpr,
+    target: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<Option<TokenStream>, BackendError> {
+    let Some(Type::Optional { inner, nullish }) = emit_env.types.resolve(target) else {
+        return Ok(None);
+    };
+    if !nullish.undefined {
+        return Ok(None);
+    }
+    let inner = *inner;
+    if matches!(emit_env.types.resolve(inner), Some(Type::Optional { .. })) {
+        return Ok(None);
+    }
+    let MirExpr::Index {
+        base,
+        index: index_expr,
+        ty,
+    } = expr
+    else {
+        return Ok(None);
+    };
+    if *ty != inner || !is_array_like_owner(base, ctx, emit_env, body_ctx) {
+        return Ok(None);
+    }
+    let array = emit_array_slice_arg(base, ctx, emit_env, body_ctx)?;
+    let index = emit_expr(index_expr, ctx, emit_env, body_ctx)?;
+    let index = read_array_index(base, index_expr, index, ctx, emit_env, body_ctx);
+    let element = emit_type_id_with_ctx(inner, emit_env, ctx);
+    ctx.mark_runtime_used();
+    Ok(Some(quote!({
+        let __ts_array = #array;
+        let __ts_index = #index as i64;
+        __ts_aot_array_get::<#element>(__ts_array, __ts_index)
+    })))
 }
 
 fn float_width(ty: &Type) -> Option<u8> {
@@ -127,14 +212,13 @@ fn common_numeric_id(
     if !is_numeric_type(left) || !is_numeric_type(right) {
         return None;
     }
-    if let Some(left_width) = float_width(left) {
-        return Some(match float_width(right) {
-            Some(right_width) if right_width > left_width => right_id,
-            _ => left_id,
-        });
-    }
-    if float_width(right).is_some() {
-        return Some(right_id);
+    if float_width(left).is_some() || float_width(right).is_some() {
+        let float_id = if float_width(left).is_some() {
+            left_id
+        } else {
+            right_id
+        };
+        return Some(existing_f64_id(types).unwrap_or(float_id));
     }
     let (left_signed, left_width) = integer_width(left)?;
     let (right_signed, right_width) = integer_width(right)?;
@@ -237,6 +321,12 @@ pub(super) fn numeric_expr_ty(
         } else {
             common_numeric_target(left_ty, right_ty, emit_env)
         };
+    }
+    if let MirExpr::Binary {
+        op: BinaryOp::Pow, ..
+    } = expr
+    {
+        return existing_f64_id(emit_env.types);
     }
     if let MirExpr::Unary {
         op: UnaryOp::Neg,
@@ -1189,7 +1279,8 @@ pub(super) fn is_js_bitwise_expr(expr: &MirExpr) -> bool {
                 | BinaryOp::BitOr
                 | BinaryOp::BitXor
                 | BinaryOp::Shl
-                | BinaryOp::Shr,
+                | BinaryOp::Shr
+                | BinaryOp::Usr,
             ..
         }
     )
@@ -1209,7 +1300,14 @@ fn numeric_coerce_from_source_ty(
         let Some(dst) = dst else {
             return tokens;
         };
-        if is_numeric_type(dst) && !matches!(dst, Type::I32) {
+        let unsigned_shift = matches!(
+            value,
+            MirExpr::Binary {
+                op: BinaryOp::Usr,
+                ..
+            }
+        );
+        if is_numeric_type(dst) && (!matches!(dst, Type::I32) || unsigned_shift) {
             let dst_tokens = emit_type_id_with_ctx(target, emit_env, ctx);
             return quote!(((#tokens) as #dst_tokens));
         }

@@ -25,7 +25,7 @@ fn index_needs_canonicalization(
         .is_some_and(is_numeric_type)
 }
 
-fn is_array_like_owner(
+pub(super) fn is_array_like_owner(
     base: &MirExpr,
     ctx: &EmitCtx,
     emit_env: &EmitEnv,
@@ -37,6 +37,24 @@ fn is_array_like_owner(
             matches!(emit_env.types.resolve(*inner), Some(Type::Array { .. }))
         }
         _ => false,
+    }
+}
+
+pub(super) fn array_element_type(
+    base: &MirExpr,
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<TypeId> {
+    let base_ty = value_ty(base, ctx, emit_env, body_ctx)?;
+    let resolved = match emit_env.types.resolve(base_ty) {
+        Some(Type::Optional { inner, .. }) => emit_env.types.resolve(*inner),
+        other => other,
+    };
+    match resolved {
+        Some(Type::Array { element }) => Some(*element),
+        _ => expr.ty(),
     }
 }
 

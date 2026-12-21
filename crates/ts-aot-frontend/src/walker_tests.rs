@@ -4874,6 +4874,7 @@ fn function_type_in_param_resolves_to_type_fn() {
             optional: vec![false],
             ret: i64_id,
             err: None,
+            variadic: false,
         }),
         "param type `(a: i64) => i64` must resolve to Type::Fn with single i64 param and i64 return"
     );
@@ -4906,6 +4907,7 @@ fn function_type_in_return_position_resolves_to_type_fn() {
             optional: vec![false],
             ret: i64_id,
             err: None,
+            variadic: false,
         }),
         "return type `(a: i64) => i64` must resolve to Type::Fn with single i64 param and i64 return"
     );
@@ -4938,6 +4940,7 @@ fn function_type_with_no_params_resolves_to_type_fn() {
             optional: vec![],
             ret: i64_id,
             err: None,
+            variadic: false,
         }),
         "param type `() => i64` must resolve to Type::Fn with empty params and i64 return"
     );
@@ -5026,6 +5029,7 @@ fn function_type_with_nested_array_param_resolves_recursively() {
             optional: vec![false],
             ret: i64_id,
             err: None,
+            variadic: false,
         }),
         "function type with array param must resolve nested TSArrayType to Type::Array inside Type::Fn.params"
     );
@@ -5095,6 +5099,7 @@ fn function_type_with_untyped_param_emits_e0404_and_resolves_param_to_type_error
             optional: vec![false, false],
             ret: i64_id,
             err: None,
+            variadic: false,
         }),
         "function type with two untyped params must produce Type::Fn with two Type::Error params (preserves arity, downstream passes can detect by checking params[0]==Type::Error)"
     );

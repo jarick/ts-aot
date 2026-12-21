@@ -395,6 +395,7 @@ fn preserves_await_when_arg_is_promise_typed_local() {
             ty: type_id,
             init: Some(await_promise_resolve(p_local, type_id, &mut types)),
             narrowed: false,
+            inferred: true,
         }],
         is_async: true,
         is_generator: false,
@@ -508,6 +509,7 @@ fn walks_let_init_expr() {
             ty: typed_id,
             init: Some(init),
             narrowed: false,
+            inferred: true,
         }],
         is_async: false,
         is_generator: false,
@@ -581,6 +583,7 @@ fn walks_global_init_expr() {
         name: Atom::new_inline("G"),
         ty: typed_id,
         init: Some(init),
+        inferred: false,
     };
     let mut program = build_program(global);
 
@@ -708,6 +711,7 @@ fn skips_when_user_declares_top_level_var_promise() {
         name: Atom::new_inline("Promise"),
         ty: typed_id,
         init: Some(HirExpr::Int(99, Span::default())),
+        inferred: false,
     });
     program
         .declarations
@@ -741,6 +745,7 @@ fn unrelated_top_level_var_does_not_block_rewrite() {
         name: Atom::new_inline("Counter"),
         ty: typed_id,
         init: Some(HirExpr::Int(0, Span::default())),
+        inferred: false,
     });
     program
         .declarations
@@ -848,6 +853,7 @@ fn still_clears_async_info_when_promise_globally_shadowed() {
         name: Atom::new_inline("Promise"),
         ty: typed_id,
         init: Some(HirExpr::Int(7, Span::default())),
+        inferred: false,
     });
     program.declarations.push(HirDecl::Function(f));
 

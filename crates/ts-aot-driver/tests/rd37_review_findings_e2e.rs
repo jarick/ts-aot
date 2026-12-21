@@ -108,7 +108,7 @@ fn integer_arithmetic_is_computed_in_the_javascript_number_domain() {
     assert_eq!(rd37_i64arith::inc(&ctx, 41), 42);
     assert_eq!(rd37_i64arith::letAdd(&ctx, 2, 3), 5);
     assert_eq!(rd37_i64arith::callId(&ctx, 2, 3), 5);
-    assert_eq!(rd37_i64arith::arr(&ctx, 2, 3)[0], 5);
+    assert_eq!(rd37_i64arith::arr(&ctx, 2, 3).read(0), 5);
     assert_eq!(
         rd37_i64arith::strCat(&ctx, 2, 3).to_string_lossy().to_string(),
         "5"
@@ -200,67 +200,207 @@ fn float_and_constant_switch_case_values_reach_their_arms() {
     );
 }
 
+const UNSIGNED_RIGHT_SHIFT_SOURCE: &str = "
+export function zeroCount(): number { return -1 >>> 0; }
+export function oneCount(): number { return -1 >>> 1; }
+export function wrappingBase(): number { return 2147483648 >>> 0; }
+export function negativeBase(): number { return -2147483649 >>> 0; }
+export function maskedBy32(): number { return 1 >>> 32; }
+export function maskedBy33(): number { return 1 >>> 33; }
+export function fractional(): number { return 1.9 >>> 0; }
+export function notANumber(): number { return (0 / 0) >>> 0; }
+export function infinity(): number { return (1 / 0) >>> 0; }
+export function fractionalCount(): number { return (-1) >>> 0.9; }
+export function variable(a: number, b: number): number { return a >>> b; }
+export function compound(): number { let x: number = -8; x >>>= 2; return x; }
+export function i64Operand(x: i64, y: i64): number { return x >>> y; }
+export function u64Operand(x: u64, y: u64): number { return x >>> y; }
+export function f32Operand(x: f32, y: f32): number { return x >>> y; }
+export function argument(a: number, b: number): number { return id(a >>> b); }
+export function condition(a: number, b: number): number { if ((a >>> b) > 0) { return a >>> b; } return 0; }
+export function arrayLiteral(a: number, b: number): number { const arr: number[] = [a >>> b]; return arr[0]; }
+export function closure(a: number, b: number): number { const f = (): number => a >>> b; return f(); }
+export function* generator(a: number, b: number): Generator<number> { yield a >>> b; }
+export function generatorBody(a: number, b: number): number { const it = generator(a, b); const first = it.next(); return first.value ?? -1; }
+function id(x: number): number { return x; }
+";
+
 #[test]
-fn unsigned_right_shift_is_refused_by_name() {
-    let out = compile("export function f(x: i64): number { return x >>> 0; }");
+fn unsigned_right_shift_lowers_and_computes_the_javascript_value() {
+    let out = compile(UNSIGNED_RIGHT_SHIFT_SOURCE);
     assert!(
-        out.has_errors(),
-        "`>>>` must be refused instead of lowered to equality; got {:?}",
+        !out.has_errors(),
+        "`>>>` must lower instead of being refused; got {:?}",
         out.diagnostics
     );
     assert!(
+        !out.diagnostics.iter().any(
+            |d| (d.code.as_str() == "P0005" || d.code.as_str() == "E0500")
+                && d.message.contains(">>>")
+        ),
+        "no diagnostic may still name `>>>` as unsupported; got {:?}",
         out.diagnostics
-            .errors()
-            .any(|d| d.code.as_str() == "P0005" && d.message.contains(">>>")),
-        "the refusal must name the `>>>` operator; got {:?}",
-        out.diagnostics
+    );
+    run_checks(
+        "rd37_usr",
+        UNSIGNED_RIGHT_SHIFT_SOURCE,
+        r"    assert_eq!(rd37_usr::zeroCount(&ctx), 4294967295.0_f64);
+    assert_eq!(rd37_usr::oneCount(&ctx), 2147483647.0_f64);
+    assert_eq!(rd37_usr::wrappingBase(&ctx), 2147483648.0_f64);
+    assert_eq!(rd37_usr::negativeBase(&ctx), 2147483647.0_f64);
+    assert_eq!(rd37_usr::maskedBy32(&ctx), 1.0_f64);
+    assert_eq!(rd37_usr::maskedBy33(&ctx), 0.0_f64);
+    assert_eq!(rd37_usr::fractional(&ctx), 1.0_f64);
+    assert_eq!(rd37_usr::notANumber(&ctx), 0.0_f64);
+    assert_eq!(rd37_usr::infinity(&ctx), 0.0_f64);
+    assert_eq!(rd37_usr::fractionalCount(&ctx), 4294967295.0_f64);
+    assert_eq!(rd37_usr::variable(&ctx, -5.0, 1.0), 2147483645.0_f64);
+    assert_eq!(rd37_usr::compound(&ctx), 1073741822.0_f64);
+    assert_eq!(rd37_usr::i64Operand(&ctx, -1, 1), 2147483647.0_f64);
+    assert_eq!(rd37_usr::u64Operand(&ctx, 4294967295, 1), 2147483647.0_f64);
+    assert_eq!(rd37_usr::f32Operand(&ctx, -1.0_f32, 1.0_f32), 2147483647.0_f64);
+    assert_eq!(rd37_usr::argument(&ctx, -5.0, 1.0), 2147483645.0_f64);
+    assert_eq!(rd37_usr::condition(&ctx, -5.0, 1.0), 2147483645.0_f64);
+    assert_eq!(rd37_usr::arrayLiteral(&ctx, -5.0, 1.0), 2147483645.0_f64);
+    assert_eq!(rd37_usr::closure(&ctx, -5.0, 1.0), 2147483645.0_f64);
+    assert_eq!(rd37_usr::generatorBody(&ctx, -5.0, 1.0), 2147483645.0_f64);
+",
     );
 }
 
 #[test]
-fn unsigned_right_shift_is_refused_when_used_as_a_statement() {
-    let out = compile("export function f(x: i64): number { let y: i64 = x; y >>> 0; return y; }");
+fn a_discarded_unsigned_right_shift_still_lowers() {
+    let source = "export function f(x: i64): number { let y: i64 = x; y >>> 0; return y; }";
+    let out = compile(source);
     assert!(
-        out.has_errors(),
-        "a discarded `>>>` must be refused instead of silently doing nothing; got {:?}",
+        !out.has_errors(),
+        "a discarded `>>>` must lower instead of being refused; got {:?}",
+        out.diagnostics
+    );
+    run_checks(
+        "rd37_usr_stmt",
+        source,
+        r"    assert_eq!(rd37_usr_stmt::f(&ctx, -1), -1.0_f64);
+",
+    );
+}
+
+const EXPONENTIATION_SOURCE: &str = "
+export function integerPower(): number { return 2 ** 3; }
+export function squareRoot(): number { return 2 ** 0.5; }
+export function negativeBase(): number { return (-2) ** 3; }
+export function rightAssociative(): number { return 2 ** 3 ** 2; }
+export function leftAssociative(): number { return (2 ** 3) ** 2; }
+export function zeroToZero(): number { return 0 ** 0; }
+export function negativeBaseEven(): number { return (-2) ** 2; }
+export function negativeBaseFractional(): number { return (-8) ** (1 / 3); }
+export function unsafeInteger(): number { return 2 ** 53; }
+export function negativeOneToInfinity(): number { return (-1) ** (1 / 0); }
+export function oneToInfinity(): number { return 1 ** (1 / 0); }
+export function notANumberToZero(): number { return (0 / 0) ** 0; }
+export function infinityToZero(): number { return (1 / 0) ** 0; }
+export function negativeZeroCubed(): number { return 1 / ((-0) ** 3); }
+export function underflow(): number { return 2 ** -1075; }
+export function variable(a: number, b: number): number { return a ** b; }
+export function i64Operand(x: i64, y: i64): number { return x ** y; }
+export function u64Operand(x: u64, y: u64): number { return x ** y; }
+export function f32Operand(x: f32, y: f32): number { return x ** y; }
+export function compound(): number { let x: number = 2; x **= 3; return x; }
+export function argument(a: number, b: number): number { return id(a ** b); }
+export function condition(a: number, b: number): number { if ((a ** b) > 1) { return a ** b; } return 0; }
+export function arrayLiteral(a: number, b: number): number { const arr: number[] = [a ** b]; return arr[0]; }
+export function bigintPower(): bigint { return 2n ** 3n; }
+export function bigintNegativeBase(): bigint { return (-2n) ** 3n; }
+function id(x: number): number { return x; }
+";
+
+#[test]
+fn exponentiation_lowers_and_computes_the_javascript_value() {
+    let out = compile(EXPONENTIATION_SOURCE);
+    assert!(
+        !out.has_errors(),
+        "`**` must lower instead of being refused; got {:?}",
         out.diagnostics
     );
     assert!(
+        !out.diagnostics.iter().any(
+            |d| (d.code.as_str() == "P0005" || d.code.as_str() == "E0500")
+                && d.message.contains("**")
+        ),
+        "no diagnostic may still name `**` as unsupported; got {:?}",
         out.diagnostics
-            .errors()
-            .any(|d| d.code.as_str() == "P0005" && d.message.contains(">>>")),
-        "the refusal must name the `>>>` operator; got {:?}",
-        out.diagnostics
+    );
+    run_checks(
+        "rd37_exp",
+        EXPONENTIATION_SOURCE,
+        r#"    assert_eq!(rd37_exp::integerPower(&ctx), 8.0_f64);
+    assert_eq!(rd37_exp::squareRoot(&ctx), 1.4142135623730951_f64);
+    assert_eq!(rd37_exp::negativeBase(&ctx), -8.0_f64);
+    assert_eq!(rd37_exp::rightAssociative(&ctx), 512.0_f64);
+    assert_eq!(rd37_exp::leftAssociative(&ctx), 64.0_f64);
+    assert_eq!(rd37_exp::zeroToZero(&ctx), 1.0_f64);
+    assert_eq!(rd37_exp::negativeBaseEven(&ctx), 4.0_f64);
+    assert!(rd37_exp::negativeBaseFractional(&ctx).is_nan());
+    assert_eq!(rd37_exp::unsafeInteger(&ctx), 9007199254740992.0_f64);
+    assert!(rd37_exp::negativeOneToInfinity(&ctx).is_nan());
+    assert!(rd37_exp::oneToInfinity(&ctx).is_nan());
+    assert_eq!(rd37_exp::notANumberToZero(&ctx), 1.0_f64);
+    assert_eq!(rd37_exp::infinityToZero(&ctx), 1.0_f64);
+    assert_eq!(rd37_exp::negativeZeroCubed(&ctx), f64::NEG_INFINITY);
+    assert_eq!(rd37_exp::underflow(&ctx), 0.0_f64);
+    assert_eq!(rd37_exp::variable(&ctx, 3.0, 4.0), 81.0_f64);
+    assert_eq!(rd37_exp::i64Operand(&ctx, 2, 10), 1024.0_f64);
+    assert_eq!(rd37_exp::u64Operand(&ctx, 2, 10), 1024.0_f64);
+    assert_eq!(rd37_exp::f32Operand(&ctx, 3.0_f32, 4.0_f32), 81.0_f64);
+    assert_eq!(rd37_exp::compound(&ctx), 8.0_f64);
+    assert_eq!(rd37_exp::argument(&ctx, 3.0, 4.0), 81.0_f64);
+    assert_eq!(rd37_exp::condition(&ctx, 2.0, 3.0), 8.0_f64);
+    assert_eq!(rd37_exp::arrayLiteral(&ctx, 2.0, 3.0), 8.0_f64);
+    assert_eq!(
+        ts_aot_runtime::__ts_aot_bigint_to_string(&rd37_exp::bigintPower(&ctx), None),
+        "8"
+    );
+    assert_eq!(
+        ts_aot_runtime::__ts_aot_bigint_to_string(&rd37_exp::bigintNegativeBase(&ctx), None),
+        "-8"
+    );
+"#,
     );
 }
 
 #[test]
-fn exponentiation_is_refused_by_name() {
-    let out = compile("export function f(): number { return 2 ** 3; }");
+fn unary_minus_before_exponentiation_stays_a_parse_error() {
+    let out = compile("export function f(): number { return -2 ** 2; }");
     assert!(
+        out.has_errors(),
+        "JavaScript makes `-2 ** 2` a syntax error; got {:?}",
         out.diagnostics
-            .errors()
-            .any(|d| d.code.as_str() == "E0500" && d.message.contains("**")),
-        "`**` must be a hard E0500 refusal that names the operator, not a warning; got {:?}",
+    );
+    assert!(
+        out.diagnostics.errors().any(|d| d.code.as_str() == "E0200"),
+        "the source must stay a parse error instead of computing 4; got {:?}",
         out.diagnostics
     );
     assert!(
         out.rust_source.is_none(),
-        "a refused `**` must not emit an artifact; got:\n{:?}",
+        "a parse error must not emit an artifact; got:\n{:?}",
         out.rust_source
     );
-    let compound = compile("export function f(): number { let y: number = 2; y **= 3; return y; }");
+}
+
+#[test]
+fn exponentiation_refuses_a_mixed_bigint_and_number_operand() {
+    let out = compile("export function f(): number { return 2 ** 3n; }");
     assert!(
-        compound
-            .diagnostics
+        out.diagnostics
             .errors()
-            .any(|d| d.code.as_str() == "E0500" && d.message.contains("**=")),
-        "`**=` must be a hard E0500 refusal that names the operator; got {:?}",
-        compound.diagnostics
+            .any(|d| d.code.as_str() == "E0406" && d.message.contains("**")),
+        "`2 ** 3n` throws a TypeError in JavaScript, so it must be refused; got {:?}",
+        out.diagnostics
     );
     assert!(
-        compound.rust_source.is_none(),
-        "a refused `**=` must not emit an artifact; got:\n{:?}",
-        compound.rust_source
+        out.rust_source.is_none(),
+        "a refused mixed `**` must not emit an artifact; got:\n{:?}",
+        out.rust_source
     );
 }

@@ -124,6 +124,49 @@ pub(super) fn array_push_receiver<'a>(
     is_array_static_type(owner, types).then_some(owner.as_ref())
 }
 
+pub(super) fn array_method_receiver<'a>(
+    inner: &'a HirExpr,
+    types: &TypeTable,
+) -> Option<(&'a HirExpr, &'a str)> {
+    let HirExpr::Field {
+        owner, field_name, ..
+    } = inner
+    else {
+        return None;
+    };
+    is_array_static_type(owner, types).then_some((owner.as_ref(), field_name.as_str()))
+}
+
+pub(super) fn array_index_of_receiver<'a>(
+    inner: &'a HirExpr,
+    types: &TypeTable,
+) -> Option<&'a HirExpr> {
+    array_method_receiver(inner, types)
+        .filter(|(_, method)| *method == "indexOf")
+        .map(|(owner, _)| owner)
+}
+
+pub(super) fn optional_array_method_receiver<'a>(
+    inner: &'a HirExpr,
+    types: &TypeTable,
+) -> Option<(&'a HirExpr, &'a str)> {
+    let HirExpr::Field {
+        owner, field_name, ..
+    } = inner
+    else {
+        return None;
+    };
+    let optional = hir_expr_type_id(owner)
+        .and_then(|ty| types.resolve(ty))
+        .is_some_and(|ty| match ty {
+            Type::Optional { inner, .. } => {
+                matches!(types.resolve(*inner), Some(Type::Array { .. }))
+            }
+            _ => false,
+        });
+    optional.then_some((owner.as_ref(), field_name.as_str()))
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum JsonOpKind {
     Parse,

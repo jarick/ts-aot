@@ -1909,9 +1909,7 @@ fn e2e_array_from_borrows_source_and_types_array() {
     assert!(!out.has_errors(), "got {:?}", out.diagnostics);
     let rust = out.rust_source.expect("rust_source");
     assert!(
-        rust.contains(
-            "ts_aot_runtime :: bumpalo :: collections :: Vec < 'a , i64 > = __ts_aot_array_from (__ctx , & src)"
-        ),
+        rust.contains("ts_aot_runtime :: Array < 'a , i64 > = __ts_aot_array_from (__ctx , & src)"),
         "`Array.from` must borrow its source and bind an array result, got:\n{rust}"
     );
 }

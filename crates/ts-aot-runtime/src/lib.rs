@@ -3,6 +3,7 @@ pub use ts_aot_core::MAX_DENSE_ARRAY_LEN;
 mod arena;
 mod array;
 mod array_buffer;
+mod array_handle;
 mod bigint;
 mod caught;
 mod date;
@@ -28,26 +29,29 @@ pub use array::{
     __ts_aot_array_from, __ts_aot_array_from_length_mapped, __ts_aot_array_from_mapped,
     __ts_aot_array_from_string, __ts_aot_array_get, __ts_aot_array_get_or_default,
     __ts_aot_array_has_index, __ts_aot_array_has_key, __ts_aot_array_hole, __ts_aot_array_index,
-    __ts_aot_array_index_or_absent, __ts_aot_array_integer_element,
+    __ts_aot_array_index_of, __ts_aot_array_index_or_absent, __ts_aot_array_integer_element,
     __ts_aot_array_integer_element_from, __ts_aot_array_is_array, __ts_aot_array_is_array_false,
-    __ts_aot_array_len, __ts_aot_array_own_keys, __ts_aot_array_push, __ts_aot_array_set,
-    __ts_aot_array_truncate, __ts_aot_unsigned_difference, ArraySetLen, IsArray,
-    MAX_ARRAY_INDEX_EXCLUSIVE, TsArrayMarker,
+    __ts_aot_array_len, __ts_aot_array_own_keys, __ts_aot_array_push, __ts_aot_array_read,
+    __ts_aot_array_set, __ts_aot_array_truncate, __ts_aot_unsigned_difference, ArrayLen,
+    ArraySetLen, ArrayView, IsArray, MAX_ARRAY_INDEX_EXCLUSIVE, TsArrayMarker,
 };
 pub use array_buffer::{__ts_aot_array_buffer_new, __ts_aot_array_buffer_slice, ArrayBufferHandle};
+pub use array_handle::{__ts_aot_array_copy, Array};
 pub use bigint::{
     __ts_aot_bigint_add, __ts_aot_bigint_and, __ts_aot_bigint_div, __ts_aot_bigint_eq,
     __ts_aot_bigint_ge, __ts_aot_bigint_gt, __ts_aot_bigint_le, __ts_aot_bigint_lt,
     __ts_aot_bigint_mul, __ts_aot_bigint_neg, __ts_aot_bigint_neq, __ts_aot_bigint_new,
-    __ts_aot_bigint_not, __ts_aot_bigint_or, __ts_aot_bigint_rem, __ts_aot_bigint_shl,
-    __ts_aot_bigint_shr, __ts_aot_bigint_sub, __ts_aot_bigint_to_number, __ts_aot_bigint_to_string,
-    __ts_aot_bigint_xor, BigIntHandle, BigIntSyntaxError, parse_string_integer_literal,
+    __ts_aot_bigint_not, __ts_aot_bigint_or, __ts_aot_bigint_pow, __ts_aot_bigint_rem,
+    __ts_aot_bigint_shl, __ts_aot_bigint_shr, __ts_aot_bigint_sub, __ts_aot_bigint_to_number,
+    __ts_aot_bigint_to_string, __ts_aot_bigint_xor, BigIntHandle, BigIntSyntaxError,
+    parse_string_integer_literal,
 };
 pub use bumpalo;
 pub use bumpalo::Bump;
 pub use caught::{
-    __ts_aot_catch_bind, __ts_aot_catch_string, __ts_aot_catch_typed, __ts_aot_caught_eq,
-    __ts_aot_caught_eq_dyn, CaughtValue, FromCaught,
+    __ts_aot_catch_bind, __ts_aot_catch_refuse, __ts_aot_catch_string, __ts_aot_catch_typed,
+    __ts_aot_caught_eq, __ts_aot_caught_eq_dyn, __ts_aot_caught_number, __ts_aot_caught_string,
+    __ts_aot_caught_to, CaughtValue, FromCaught,
 };
 pub use date::{
     __ts_aot_date_get_date, __ts_aot_date_get_full_year, __ts_aot_date_get_hours,

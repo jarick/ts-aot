@@ -3,10 +3,12 @@ use super::super::ctx::{
     shared_write_tokens,
 };
 use super::super::types::emit_type_id_with_ctx;
-use super::coerce::{dynamic_string_coerce, emit_owned_value, numeric_coerce, optional_coerce};
+use super::coerce::{
+    array_copy_tokens, dynamic_string_coerce, emit_owned_value, numeric_coerce, optional_coerce,
+};
 use super::expr::emit_expr;
 use super::globals::check_fn_value_init;
-use super::helpers::{is_dynamic_expr, loop_label};
+use super::helpers::{is_dynamic_expr, loop_label, value_ty};
 use super::runtime_call::collections::emit_weakmap_liveness_reset;
 use super::runtime_call::emit_runtime_call;
 use super::stmt_assign::{emit_assign_stmt, shared_write_capture};
@@ -41,6 +43,11 @@ pub(super) fn let_init_tokens(
     body_ctx: &BodyCtx,
 ) -> Result<TokenStream, BackendError> {
     check_fn_value_init(init, target_ty, ctx)?;
+    if let Some(tokens) =
+        super::coerce::optional_index_read_tokens(init, target_ty, ctx, emit_env, body_ctx)?
+    {
+        return Ok(tokens);
+    }
     let init_tokens = emit_owned_value(init, ctx, emit_env, body_ctx)?;
     let init_tokens = dynamic_string_coerce(init, init_tokens, target_ty, emit_env, body_ctx);
     let init_tokens =
@@ -242,6 +249,7 @@ pub(super) fn emit_stmt(
             } else {
                 quote!(#item_ident)
             };
+            let iterable_value_ty = value_ty(iterable, ctx, emit_env, body_ctx);
             let iterable = emit_expr(iterable, ctx, emit_env, body_ctx)?;
             let (loop_label_lt, mut body_stmts) = with_loop_body(body_ctx, "for_of", || {
                 emit_block_stmts(body, ctx, emit_env, body_ctx)
@@ -312,14 +320,84 @@ pub(super) fn emit_stmt(
                 types.resolve(*iter_ty),
                 Some(ts_aot_core::Type::Generator { .. })
             );
+            let for_of_array = iterable_value_ty
+                .and_then(|ty| match types.resolve(ty) {
+                    Some(ts_aot_core::Type::Array { element }) => Some((*element, false)),
+                    Some(ts_aot_core::Type::Optional { inner, .. }) => {
+                        match types.resolve(*inner) {
+                            Some(ts_aot_core::Type::Array { element }) => Some((*element, true)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                })
+                .or_else(|| match types.resolve(*iter_ty) {
+                    Some(ts_aot_core::Type::Array { element }) => Some((*element, false)),
+                    Some(ts_aot_core::Type::Optional { inner, .. }) => {
+                        match types.resolve(*inner) {
+                            Some(ts_aot_core::Type::Array { element }) => Some((*element, true)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                });
             if needs_mut_ref {
                 Ok(quote!(#loop_label_lt: for #item in &mut (#iterable) { #(#body_stmts)* }))
+            } else if let Some((element, optional)) = for_of_array {
+                ctx.mark_runtime_used();
+                let element_ty = emit_type_id_with_ctx(element, emit_env, ctx);
+                let owner_ident = body_ctx.alloc_hoist_ident("__ts_for_of_owner");
+                let index_ident = body_ctx.alloc_hoist_ident("__ts_for_of_index");
+                let read = quote!(ts_aot_runtime::__ts_aot_array_read::<#element_ty>(
+                    &#owner_ident,
+                    #index_ident as i64
+                ));
+                let read = array_copy_tokens(element, read, types);
+                let loop_tokens = quote!({
+                    let mut #index_ident: usize = 0;
+                    #loop_label_lt: loop {
+                        if #index_ident >= #owner_ident.contents().len() {
+                            break;
+                        }
+                        let #item = #read;
+                        #index_ident += 1;
+                        #(#body_stmts)*
+                    }
+                });
+                if optional {
+                    let scrutinee_ident = body_ctx.alloc_hoist_ident("__ts_for_of_optional");
+                    Ok(quote!({
+                        let #scrutinee_ident = #iterable;
+                        match #scrutinee_ident {
+                            Some(#owner_ident) => #loop_tokens
+                            None => {}
+                        }
+                    }))
+                } else {
+                    Ok(quote!({
+                        let #owner_ident = #iterable;
+                        #loop_tokens
+                    }))
+                }
             } else {
                 Ok(quote!(#loop_label_lt: for #item in #iterable { #(#body_stmts)* }))
             }
         }
         MirStmt::ForIn { key, object, body } => {
             let key_ident = body_ctx.local_ident(*key);
+            let key_binding = if body_ctx.local_mut(*key) {
+                quote!(mut #key_ident)
+            } else {
+                quote!(#key_ident)
+            };
+            let object_ty = value_ty(object, ctx, emit_env, body_ctx)
+                .and_then(|ty| types.resolve(ty))
+                .cloned();
+            let optional_inner = match &object_ty {
+                Some(Type::Optional { inner, .. }) => types.resolve(*inner).cloned(),
+                _ => None,
+            };
+            let concrete = optional_inner.clone().or_else(|| object_ty.clone());
             let object = emit_expr(object, ctx, emit_env, body_ctx)?;
             let (loop_label_lt, mut body_stmts) = with_loop_body(body_ctx, "for_in", || {
                 emit_block_stmts(body, ctx, emit_env, body_ctx)
@@ -327,7 +405,99 @@ pub(super) fn emit_stmt(
             if let Some(acc) = body_ctx.shared_access_for_local(*key) {
                 body_stmts.insert(0, shared_write_tokens(&acc, &quote!(#key_ident)));
             }
-            Ok(quote!(#loop_label_lt: for #key_ident in #object { #(#body_stmts)* }))
+            let owner_ident = body_ctx.alloc_hoist_ident("__ts_for_in_owner");
+            let index_ident = body_ctx.alloc_hoist_ident("__ts_for_in_index");
+            let len_ident = body_ctx.alloc_hoist_ident("__ts_for_in_len");
+            let key_value = quote!(ts_aot_runtime::JsString::Valid(
+                __ctx.arena.alloc_str(&#index_ident.to_string())
+            ));
+            let indexed_loop = |length: &TokenStream, shrink_guard: bool| {
+                let guard = shrink_guard.then(|| {
+                    quote! {
+                        if #index_ident >= #owner_ident.contents().len() {
+                            break;
+                        }
+                    }
+                });
+                quote! {
+                    let #len_ident = #length;
+                    #loop_label_lt: for #index_ident in 0..#len_ident {
+                        #guard
+                        let #key_binding = #key_value;
+                        #(#body_stmts)*
+                    }
+                }
+            };
+            let loop_tokens = match concrete {
+                Some(Type::Array { .. }) => {
+                    let inner = indexed_loop(&quote!(#owner_ident.contents().len()), true);
+                    if optional_inner.is_some() {
+                        quote!(match #object {
+                            Some(#owner_ident) => { #inner }
+                            None => {}
+                        })
+                    } else {
+                        quote!({
+                            let #owner_ident = #object;
+                            #inner
+                        })
+                    }
+                }
+                Some(Type::String) => {
+                    let inner = indexed_loop(&quote!(#owner_ident.len_code_units()), false);
+                    if optional_inner.is_some() {
+                        quote!(match #object {
+                            Some(#owner_ident) => { #inner }
+                            None => {}
+                        })
+                    } else {
+                        quote!({
+                            let #owner_ident = #object;
+                            #inner
+                        })
+                    }
+                }
+                Some(Type::Struct { id }) if ctx.struct_field_names(id).is_some() => {
+                    let field_names = ctx
+                        .struct_field_names(id)
+                        .expect("guarded by the match arm condition");
+                    let keys: Vec<TokenStream> = field_names
+                        .iter()
+                        .map(|name| {
+                            let name = name.as_str();
+                            quote!(ts_aot_runtime::JsString::Valid(#name))
+                        })
+                        .collect();
+                    let iterable = if keys.is_empty() {
+                        quote!(::std::iter::empty::<ts_aot_runtime::JsString<'static>>())
+                    } else {
+                        quote!([#(#keys),*].into_iter())
+                    };
+                    let inner = quote!(#loop_label_lt: for #key_binding in #iterable {
+                        #(#body_stmts)*
+                    });
+                    if optional_inner.is_some() {
+                        quote!(match #object {
+                            Some(_) => { #inner }
+                            None => {}
+                        })
+                    } else {
+                        quote!({
+                            let _ = #object;
+                            #inner
+                        })
+                    }
+                }
+                _ if optional_inner.is_some() => {
+                    return Err(BackendError::NotImplemented(
+                        "for...in over an optional value whose present type is neither an array, a \
+                         string, nor a struct cannot be emitted: iterating the `Option` directly \
+                         would enumerate the `Option`, not the value it holds",
+                    ));
+                }
+                _ => quote!(#loop_label_lt: for #key_binding in #object { #(#body_stmts)* }),
+            };
+            Ok(loop_tokens)
         }
         MirStmt::Break => {
             if body_ctx.break_escapes_try() {

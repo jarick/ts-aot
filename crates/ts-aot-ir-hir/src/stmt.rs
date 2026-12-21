@@ -26,6 +26,7 @@ pub enum HirStmt {
         ty: TypeId,
         init: Option<HirExpr>,
         narrowed: bool,
+        inferred: bool,
     },
 
     Expr {
@@ -110,6 +111,7 @@ impl HirStmt {
             ty,
             init,
             narrowed: false,
+            inferred: true,
         }
     }
 
@@ -121,6 +123,7 @@ impl HirStmt {
             ty,
             init,
             narrowed: true,
+            inferred: true,
         }
     }
 

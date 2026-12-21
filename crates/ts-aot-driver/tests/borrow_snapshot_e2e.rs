@@ -202,7 +202,7 @@ fn the_place_shapes_fixed_earlier_still_snapshot_and_run() {
     );
     assert_borrow_read_precedes(
         &function_body(&rust, "arrayElemCall"),
-        "[0asusize]",
+        "__ts_aot_array_read",
         "__ts_fn_call_0",
     );
     assert_borrow_read_precedes(

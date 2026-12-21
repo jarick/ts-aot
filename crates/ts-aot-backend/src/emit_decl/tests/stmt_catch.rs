@@ -63,7 +63,7 @@ fn untyped_catch_equality_uses_tag_aware_helper() {
 }
 
 #[test]
-fn non_primitive_typed_catch_uses_plain_downcast() {
+fn bigint_typed_catch_converts_the_payload() {
     let mut types = ts_aot_core::TypeTable::new();
     let i64_ty = types.intern(&Type::I64);
     let bigint_ty = types.intern(&Type::BigInt);
@@ -100,13 +100,17 @@ fn non_primitive_typed_catch_uses_plain_downcast() {
         .to_string();
     let compact = norm(&s);
     assert!(
-        compact.contains("__e.downcast::<ts_aot_runtime::BigIntHandle>()"),
-        "an owned non-primitive typed catch must recover the payload via \
-         `__e.downcast::<T>()` for the catch binding's own type, got:\n{s}"
+        compact.contains("__ts_aot_catch_typed::<ts_aot_runtime::BigIntHandle>"),
+        "a bigint typed catch must recover the payload through the converting helper, so a thrown \
+         number, boolean, or string converts like JavaScript's `BigInt()`, got:\n{s}"
     );
     assert!(
-        !compact.contains("__ts_aot_catch_typed"),
-        "a non-primitive typed catch must not use the primitive extraction helper, got:\n{s}"
+        compact.contains("__ts_aot_caught_to::<ts_aot_runtime::BigIntHandle>"),
+        "a bigint typed catch must fall back to the JavaScript conversion, got:\n{s}"
+    );
+    assert!(
+        !compact.contains("downcast::<ts_aot_runtime::BigIntHandle>()"),
+        "a bigint typed catch must not fall back to a bare downcast, got:\n{s}"
     );
 }
 
@@ -192,13 +196,12 @@ fn primitive_typed_catch_uses_catch_typed_helper() {
         .expect("function should emit")
         .to_string();
     assert!(
-        s.contains("__ts_aot_catch_typed"),
-        "a primitive-typed catch must recover rethrown `CaughtValue` payloads via \
-         `__ts_aot_catch_typed`, got:\n{s}"
+        s.contains("let e : i64 = match ts_aot_runtime :: __ts_aot_catch_typed :: < i64 >"),
+        "a primitive-typed catch must bind the value returned by `__ts_aot_catch_typed`, got:\n{s}"
     );
     assert!(
-        !s.contains("__ts_aot_catch_bind"),
-        "a primitive-typed catch must not use the untyped catch-all binding, got:\n{s}"
+        !s.contains("let e : ts_aot_runtime :: CaughtValue"),
+        "a primitive-typed catch must not bind the untyped `CaughtValue`, got:\n{s}"
     );
 }
 

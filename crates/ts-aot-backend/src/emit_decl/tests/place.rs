@@ -410,11 +410,13 @@ fn nested_field_target_captures_its_base_before_the_value_runs() {
             id: holder_param,
             name: Atom::from("h"),
             ty: holder_ty,
+            rest: false,
         },
         MirParam {
             id: inner_param,
             name: Atom::from("i"),
             ty: inner_ty,
+            rest: false,
         },
     ];
     replace.body = MirBody {
@@ -444,11 +446,13 @@ fn nested_field_target_captures_its_base_before_the_value_runs() {
             id: holder_param,
             name: Atom::from("h"),
             ty: holder_ty,
+            rest: false,
         },
         MirParam {
             id: inner_param,
             name: Atom::from("i"),
             ty: inner_ty,
+            rest: false,
         },
     ];
     touch.body = MirBody {

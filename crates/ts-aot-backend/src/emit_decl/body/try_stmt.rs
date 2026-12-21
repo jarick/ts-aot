@@ -1,6 +1,6 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv, shared_write_tokens};
 use super::super::types::emit_type_id_with_ctx;
-use super::helpers::{loop_label, type_requires_arena};
+use super::helpers::{is_integer_type, loop_label, type_requires_arena};
 use super::stmt::emit_block_stmts;
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
@@ -112,8 +112,13 @@ pub(super) fn emit_try(
                 Some(acc) => shared_write_tokens(&acc, &quote!(#param_ident)),
                 None => TokenStream::default(),
             };
+            let bind_mut = if body_ctx.local_mut(param) {
+                quote!(mut)
+            } else {
+                TokenStream::default()
+            };
             let bind = if is_any_catch {
-                quote!(let #param_ident: ts_aot_runtime::CaughtValue = ts_aot_runtime::__ts_aot_catch_bind(&*__e);)
+                quote!(let #bind_mut #param_ident: ts_aot_runtime::CaughtValue = ts_aot_runtime::__ts_aot_catch_bind(&*__e);)
             } else {
                 let param_ty = param_ty_id
                     .map_or_else(|| quote!(()), |t| emit_type_id_with_ctx(t, emit_env, ctx));
@@ -125,20 +130,46 @@ pub(super) fn emit_try(
                         .resolve(t)
                         .is_some_and(super::super::types::is_comparable_primitive)
                 });
+                let resolved_param = param_ty_id.and_then(|t| emit_env.types.resolve(t));
+                let is_bigint = matches!(resolved_param, Some(Type::BigInt));
+                let is_object_class = matches!(
+                    resolved_param,
+                    Some(Type::Struct { .. } | Type::Named { .. })
+                );
                 if is_string {
                     quote! {
-                        let #param_ident: #param_ty =
+                        let #bind_mut #param_ident: #param_ty =
                             match ts_aot_runtime::__ts_aot_catch_string(__ctx, __e) {
                                 Ok(v) => v,
-                                Err(__e) => std::panic::#resume_unwind(__e),
+                                Err(__e) => {
+                                    let __caught = ts_aot_runtime::__ts_aot_catch_bind(&*__e);
+                                    ts_aot_runtime::__ts_aot_caught_string(__ctx, &__caught)
+                                }
                             };
                     }
                 } else if extractable {
+                    let is_bool = param_ty_id
+                        .is_some_and(|t| matches!(emit_env.types.resolve(t), Some(Type::Bool)));
+                    let is_integer = param_ty_id
+                        .and_then(|t| emit_env.types.resolve(t))
+                        .is_some_and(is_integer_type);
+                    let coerced = if is_bool {
+                        quote!(__caught.is_truthy())
+                    } else if is_integer {
+                        quote!(ts_aot_runtime::__ts_aot_array_integer_element::<#param_ty>(
+                            ts_aot_runtime::__ts_aot_caught_number(&__caught)
+                        ))
+                    } else {
+                        quote!(ts_aot_runtime::__ts_aot_caught_number(&__caught) as #param_ty)
+                    };
                     quote! {
-                        let #param_ident: #param_ty =
+                        let #bind_mut #param_ident: #param_ty =
                             match ts_aot_runtime::__ts_aot_catch_typed::<#param_ty>(__e) {
                                 Ok(v) => v,
-                                Err(__e) => std::panic::#resume_unwind(__e),
+                                Err(__e) => {
+                                    let __caught = ts_aot_runtime::__ts_aot_catch_bind(&*__e);
+                                    #coerced
+                                }
                             };
                     }
                 } else if param_ty_id.is_some_and(|t| type_requires_arena(t, ctx, emit_env)) {
@@ -147,11 +178,32 @@ pub(super) fn emit_try(
                          the `'static` panic boundary of `try`/`catch`; catch a primitive, a \
                          string, or a type that owns its data instead",
                     ));
+                } else if is_bigint {
+                    quote! {
+                        let #bind_mut #param_ident: #param_ty =
+                            match ts_aot_runtime::__ts_aot_catch_typed::<#param_ty>(__e) {
+                                Ok(v) => v,
+                                Err(__e) => {
+                                    let __caught = ts_aot_runtime::__ts_aot_catch_bind(&*__e);
+                                    ts_aot_runtime::__ts_aot_caught_to::<#param_ty>(&__caught)
+                                }
+                            };
+                    }
+                } else if is_object_class {
+                    return Err(BackendError::NotImplemented(
+                        "catch binding: a class instance or an object literal cannot cross the \
+                         `'static` panic boundary of `try`/`catch`, so a catch parameter of this \
+                         type could never receive a value; catch a primitive, a string, or a \
+                         bigint instead",
+                    ));
                 } else {
                     quote! {
-                        let #param_ident: #param_ty = match __e.downcast::<#param_ty>() {
+                        let #bind_mut #param_ident: #param_ty = match __e.downcast::<#param_ty>() {
                             Ok(v) => *v,
-                            Err(__e) => std::panic::#resume_unwind(__e),
+                            Err(__e) => {
+                                let __caught = ts_aot_runtime::__ts_aot_catch_bind(&*__e);
+                                ts_aot_runtime::__ts_aot_catch_refuse::<#param_ty>(&__caught)
+                            }
                         };
                     }
                 }

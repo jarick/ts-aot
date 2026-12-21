@@ -22,6 +22,27 @@ pub(super) fn resolve_union(
     if let Some((inner, nullish)) = nullable_inner(&variants, types) {
         return types.intern(&Type::Optional { inner, nullish });
     }
+    let only_nullish = !variants.is_empty()
+        && variants
+            .iter()
+            .all(|variant| matches!(types.resolve(*variant), Some(Type::Null | Type::Void)));
+    if only_nullish {
+        if let Some(diag) = diagnostics.as_deref_mut() {
+            let span = types_arena.first().map_or_else(
+                || core_span_from_oxc(oxc_span::Span::default()),
+                |ty| core_span_from_oxc(ty.span()),
+            );
+            diag.push(Diagnostic::error(
+                "E0401",
+                "a union of only `null` and `undefined` is not representable in strict AOT mode: \
+                 the AOT optional collapses both nullish kinds into a single absent state, so the \
+                 two members cannot be told apart. Pick one of them, or give the value a present \
+                 type (`T | null`, `T | undefined`).",
+                span,
+            ));
+        }
+        return types.intern(&Type::Error);
+    }
     types.intern(&Type::Union { variants })
 }
 

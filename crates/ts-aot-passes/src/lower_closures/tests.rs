@@ -18,6 +18,7 @@ fn param(name: &str, ty: TypeId) -> HirParam {
         name: Atom::from(name),
         ty,
         optional: false,
+        rest: false,
     }
 }
 
@@ -55,6 +56,7 @@ fn non_capturing_closure_is_emitted_as_top_level_fn() {
             span: Span::default(),
         }),
         narrowed: false,
+        inferred: true,
     }];
     let mut program = HirProgram::new(ModuleId::from_raw(0));
     program.declarations.push(HirDecl::Function(f));
@@ -117,6 +119,7 @@ fn call_to_closure_is_rewritten_to_indirect_global() {
                 span: Span::default(),
             }),
             narrowed: false,
+            inferred: true,
         },
         HirStmt::Expr {
             expr: HirExpr::Call {
@@ -199,6 +202,7 @@ fn capturing_closure_emits_warning_and_is_unchanged() {
             span: Span::default(),
         }),
         narrowed: false,
+        inferred: true,
     }];
     let mut program = HirProgram::new(ModuleId::from_raw(0));
     program.declarations.push(HirDecl::Function(f));
@@ -254,6 +258,7 @@ fn two_functions_with_closure_at_local_zero_get_distinct_names() {
             span: Span::default(),
         }),
         narrowed: false,
+        inferred: true,
     }];
 
     let mut fb = empty_function("b");
@@ -278,6 +283,7 @@ fn two_functions_with_closure_at_local_zero_get_distinct_names() {
             span: Span::default(),
         }),
         narrowed: false,
+        inferred: true,
     }];
 
     let mut program = HirProgram::new(ModuleId::from_raw(0));
@@ -332,6 +338,7 @@ fn closure_inside_namespace_is_walked_and_emitted() {
             span: Span::default(),
         }),
         narrowed: false,
+        inferred: true,
     }];
 
     let mut program = HirProgram::new(ModuleId::from_raw(0));
@@ -427,11 +434,13 @@ fn nested_non_capturing_closure_is_walked_and_rewritten() {
                     span: Span::default(),
                 }),
                 narrowed: false,
+                inferred: true,
             }],
             ty: int_ty(),
             span: Span::default(),
         }),
         narrowed: false,
+        inferred: true,
     }];
     let mut program = HirProgram::new(ModuleId::from_raw(0));
     program.declarations.push(HirDecl::Function(f));
@@ -530,6 +539,7 @@ fn generated_name_skips_names_already_taken_by_user_decls() {
             span: Span::default(),
         }),
         narrowed: false,
+        inferred: true,
     }];
     let mut program = HirProgram::new(ModuleId::from_raw(0));
     program.declarations.push(HirDecl::Function(f));
@@ -600,6 +610,7 @@ fn generated_name_skips_names_taken_by_class_methods() {
                     id: ts_aot_core::LocalId::from_raw(0),
                     name: Atom::from("self"),
                     ty: unit_ty(),
+                    rest: false,
                 }],
                 ret: unit_ty(),
                 throws: None,
@@ -617,6 +628,7 @@ fn generated_name_skips_names_taken_by_class_methods() {
                     id: ts_aot_core::LocalId::from_raw(1),
                     name: Atom::from("self"),
                     ty: unit_ty(),
+                    rest: false,
                 }],
                 ret: unit_ty(),
                 throws: None,
@@ -649,6 +661,7 @@ fn generated_name_skips_names_taken_by_class_methods() {
             span: Span::default(),
         }),
         narrowed: false,
+        inferred: true,
     }];
 
     let mut program = HirProgram::new(ModuleId::from_raw(0));

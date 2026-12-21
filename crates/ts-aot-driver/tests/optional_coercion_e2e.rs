@@ -244,7 +244,7 @@ fn main() {
     let ctx = Ctx { arena: &bump, host: &host };
     optional_container_coercion::fill(&ctx);
     let built = optional_container_coercion::build(&ctx);
-    let values: Vec<::core::option::Option<f64>> = built.iter().copied().collect();
+    let values: Vec<::core::option::Option<f64>> = built.contents().iter().copied().collect();
     assert_eq!(
         values,
         vec![

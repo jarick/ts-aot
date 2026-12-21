@@ -58,6 +58,7 @@ fn let_of_string_into_optional_string_local_wraps_in_some() {
         id: LocalId::from_raw(0),
         name: Atom::from("s"),
         ty: string_ty,
+        rest: false,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -101,6 +102,7 @@ fn assignment_of_string_to_optional_string_local_wraps_in_some() {
         id: LocalId::from_raw(0),
         name: Atom::from("s"),
         ty: string_ty,
+        rest: false,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -182,6 +184,7 @@ fn let_of_number_into_optional_number_local_wraps_in_some() {
         id: LocalId::from_raw(0),
         name: Atom::from("n"),
         ty: f64_ty,
+        rest: false,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -267,6 +270,7 @@ fn assignment_of_number_to_optional_number_local_wraps_in_some() {
         id: LocalId::from_raw(0),
         name: Atom::from("n"),
         ty: f64_ty,
+        rest: false,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -319,6 +323,7 @@ fn assignment_of_number_to_optional_number_global_wraps_in_some() {
         id: LocalId::from_raw(0),
         name: Atom::from("n"),
         ty: f64_ty,
+        rest: false,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -394,6 +399,7 @@ fn plain_float_into_optional_float_narrows_the_payload() {
         id: LocalId::from_raw(0),
         name: Atom::from("n"),
         ty: f64_ty,
+        rest: false,
     }];
     f.ret = opt_f32_ty;
     f.body = MirBody {
@@ -533,11 +539,13 @@ fn numeric_add_emission(left: &Type, right: &Type, result: &Type) -> String {
             id: LocalId::from_raw(0),
             name: Atom::from("a"),
             ty: left_ty,
+            rest: false,
         },
         MirParam {
             id: LocalId::from_raw(1),
             name: Atom::from("b"),
             ty: right_ty,
+            rest: false,
         },
     ];
     f.body = MirBody {
@@ -602,11 +610,13 @@ fn array_from_mapped_wraps_the_runtime_index_for_an_optional_mapper_parameter() 
             id: LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: f64_ty,
+            rest: false,
         },
         MirParam {
             id: LocalId::from_raw(1),
             name: Atom::from("i"),
             ty: opt_f64_ty,
+            rest: false,
         },
     ];
     opt_idx.ret = f64_ty;
@@ -623,6 +633,7 @@ fn array_from_mapped_wraps_the_runtime_index_for_an_optional_mapper_parameter() 
         id: LocalId::from_raw(0),
         name: Atom::from("a"),
         ty: arr_ty,
+        rest: false,
     }];
     mapped.ret = arr_ty;
     mapped.body = MirBody {

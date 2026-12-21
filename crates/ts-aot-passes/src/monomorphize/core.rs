@@ -1113,6 +1113,31 @@ fn classify_decls(
     method_owner: &mut HashMap<FunctionId, (TypeId, bool)>,
     stats: &mut MonomorphizeStats,
 ) {
+    let mut path: Vec<String> = Vec::new();
+    classify_decls_at(
+        decls,
+        &mut path,
+        next_fid,
+        generic_fn_ids,
+        fn_index,
+        top_level_names,
+        method_to_generic,
+        method_owner,
+        stats,
+    );
+}
+
+fn classify_decls_at(
+    decls: &[HirDecl],
+    path: &mut Vec<String>,
+    next_fid: &mut u32,
+    generic_fn_ids: &mut HashSet<FunctionId>,
+    fn_index: &mut HashMap<FunctionId, HirFunction>,
+    top_level_names: &mut HashMap<Atom, FunctionId>,
+    method_to_generic: &mut MethodIndex,
+    method_owner: &mut HashMap<FunctionId, (TypeId, bool)>,
+    stats: &mut MonomorphizeStats,
+) {
     for decl in decls {
         match decl {
             HirDecl::Function(f) => {
@@ -1120,13 +1145,18 @@ fn classify_decls(
                 *next_fid += 1;
                 if !f.type_params.is_empty() {
                     generic_fn_ids.insert(fid);
-                    top_level_names.insert(f.name.clone(), fid);
+                    top_level_names
+                        .insert(ts_aot_ir_hir::qualified_name(path, f.name.as_str()), fid);
                     stats.generic_functions += 1;
                 }
-                fn_index.insert(fid, f.clone());
+                let mut indexed = f.clone();
+                indexed.name = ts_aot_ir_hir::qualified_name(path, f.name.as_str());
+                fn_index.insert(fid, indexed);
             }
             HirDecl::Class(c) => {
-                method_to_generic.class_types.insert(c.name.clone(), c.ty);
+                method_to_generic
+                    .class_types
+                    .insert(ts_aot_ir_hir::qualified_name(path, c.name.as_str()), c.ty);
                 for m in &c.methods {
                     let fid = FunctionId::from_raw(*next_fid);
                     *next_fid += 1;
@@ -1141,7 +1171,21 @@ fn classify_decls(
                     fn_index.insert(fid, m.clone());
                 }
             }
-            HirDecl::Namespace { .. } => {}
+            HirDecl::Namespace { name, members } => {
+                path.push(name.as_str().to_owned());
+                classify_decls_at(
+                    members,
+                    path,
+                    next_fid,
+                    generic_fn_ids,
+                    fn_index,
+                    top_level_names,
+                    method_to_generic,
+                    method_owner,
+                    stats,
+                );
+                path.pop();
+            }
             _ => {}
         }
     }

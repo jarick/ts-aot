@@ -358,6 +358,7 @@ impl ExprConverter {
                 ty,
                 init,
                 narrowed,
+                inferred: _,
             } => {
                 let new_id = self.map_local_id(*id);
                 let name = name.clone();
@@ -428,6 +429,7 @@ impl ExprConverter {
                     mutable,
                     narrowed: *narrowed,
                 });
+                self.local_tys.insert(new_id, effective_ty);
                 out.push(MirStmt::Let {
                     local: new_id,
                     ty: effective_ty,
@@ -720,8 +722,14 @@ impl ExprConverter {
                 let new_binding = self.map_local_id(*binding);
                 let binding_name = self.unique_synth_local_name(new_binding, "__for_of");
                 let iter_span = iter.span();
+                let optional_iterand =
+                    matches!(types.resolve(iter.ty()), Some(Type::Optional { .. }));
+                let iter_ty = match types.resolve(iter.ty()) {
+                    Some(Type::Optional { inner, .. }) => *inner,
+                    _ => iter.ty(),
+                };
                 if matches!(
-                    types.resolve(iter.ty()),
+                    types.resolve(iter_ty),
                     Some(Type::Generator { is_async: true, .. })
                 ) {
                     ctx.error(
@@ -732,7 +740,7 @@ impl ExprConverter {
                     );
                     return;
                 }
-                let item_ty = match types.resolve(iter.ty()) {
+                let item_ty = match types.resolve(iter_ty) {
                     Some(Type::Array { element })
                     | Some(Type::Generator { inner: element, .. }) => *element,
                     Some(Type::Error) => types.intern(&Type::Error),
@@ -772,7 +780,11 @@ impl ExprConverter {
                                  AOT target; got unsupported iterable type `{other:?}`"
                             ),
                         };
-                        ctx.warning("E0406", message, iter_span);
+                        if optional_iterand {
+                            ctx.error("E0406", message, iter_span);
+                        } else {
+                            ctx.warning("E0406", message, iter_span);
+                        }
                         types.intern(&Type::Error)
                     }
                 };
@@ -795,7 +807,7 @@ impl ExprConverter {
                 out.push(MirStmt::ForOf {
                     item: new_binding,
                     iterable: iter_mir,
-                    iter_ty: iter.ty(),
+                    iter_ty,
                     body: body_mir,
                 });
             }

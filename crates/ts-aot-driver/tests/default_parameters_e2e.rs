@@ -277,8 +277,8 @@ fn a_default_on_a_destructured_parameter_is_reported_and_stays_required() {
         .expect("emit-rust must populate rust_source");
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("__tmp0:ts_aot_runtime::bumpalo::collections::Vec<'a,f64>")
-            && !norm.contains("Option<ts_aot_runtime::bumpalo::collections::Vec<'a,f64>>"),
+        norm.contains("__tmp0:ts_aot_runtime::Array<'a,f64>")
+            && !norm.contains("Option<ts_aot_runtime::Array<'a,f64>>"),
         "a destructured parameter has no `Option` ABI slot, so the argument stays required; \
          got:\n{rust}"
     );

@@ -80,8 +80,8 @@ pub(crate) fn exact_integer_literal(raw: &str) -> Option<i128> {
         .filter(|value| value.unsigned_abs() <= u128::from(u64::MAX))
 }
 
-pub(crate) fn map_binary_op(op: BinaryOperator) -> Option<HirBinaryOp> {
-    Some(match op {
+pub(crate) fn map_binary_op(op: BinaryOperator) -> HirBinaryOp {
+    match op {
         BinaryOperator::Addition => HirBinaryOp::Add,
         BinaryOperator::Subtraction => HirBinaryOp::Sub,
         BinaryOperator::Multiplication => HirBinaryOp::Mul,
@@ -103,8 +103,8 @@ pub(crate) fn map_binary_op(op: BinaryOperator) -> Option<HirBinaryOp> {
         BinaryOperator::ShiftRightZeroFill => HirBinaryOp::Usr,
         BinaryOperator::In => HirBinaryOp::In,
         BinaryOperator::Instanceof => HirBinaryOp::InstanceOf,
-        BinaryOperator::Exponential => return None,
-    })
+        BinaryOperator::Exponential => HirBinaryOp::Exp,
+    }
 }
 
 pub(crate) fn map_logical_op(op: LogicalOperator) -> HirBinaryOp {
@@ -130,7 +130,6 @@ pub(crate) fn map_unary_op(op: UnaryOperator) -> Option<HirUnaryOp> {
 pub(crate) enum CompoundOp {
     Assign,
     Binary(HirBinaryOp),
-    Unsupported,
 }
 
 pub(crate) fn compound_op(op: AssignmentOperator) -> CompoundOp {
@@ -150,6 +149,6 @@ pub(crate) fn compound_op(op: AssignmentOperator) -> CompoundOp {
         AssignmentOperator::LogicalAnd => CompoundOp::Binary(HirBinaryOp::And),
         AssignmentOperator::LogicalOr => CompoundOp::Binary(HirBinaryOp::Or),
         AssignmentOperator::LogicalNullish => CompoundOp::Binary(HirBinaryOp::Coalesce),
-        AssignmentOperator::Exponential => CompoundOp::Unsupported,
+        AssignmentOperator::Exponential => CompoundOp::Binary(HirBinaryOp::Exp),
     }
 }

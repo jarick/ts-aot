@@ -267,7 +267,7 @@ pub(super) fn emit_dynamic_equality(
     Ok(Some(if neg { quote!(!(#call)) } else { call }))
 }
 
-fn typeof_of_optional_inner(ty: TypeId, emit_env: &EmitEnv) -> Option<&'static str> {
+fn typeof_of_type(ty: TypeId, emit_env: &EmitEnv) -> Option<&'static str> {
     match emit_env.types.resolve(ty) {
         Some(
             Type::I8
@@ -350,7 +350,7 @@ pub(super) fn emit_typeof(
                 .cloned()
                 && nullish.undefined
                 && !nullish.null
-                && let Some(some_typeof) = typeof_of_optional_inner(inner, emit_env)
+                && let Some(some_typeof) = typeof_of_type(inner, emit_env)
             {
                 let inner = emit_expr(expr, ctx, emit_env, body_ctx)?;
                 let some_literal = Literal::string(some_typeof);
@@ -362,7 +362,52 @@ pub(super) fn emit_typeof(
                     }
                 )));
             }
+            if let Some(Type::Optional { nullish, .. }) = value_ty(expr, ctx, emit_env, body_ctx)
+                .and_then(|ty| emit_env.types.resolve(ty))
+                .cloned()
+                && nullish.null
+                && nullish.undefined
+            {
+                return Err(BackendError::NotImplemented(
+                    "typeof on a value that may be null or undefined: the AOT representation \
+                     collapses both nullish kinds into None, so the resulting string cannot be \
+                     decided; narrow the value with `!== null` and `!== undefined` before `typeof`",
+                ));
+            }
+            if let Some(Type::Optional { inner, nullish }) = value_ty(expr, ctx, emit_env, body_ctx)
+                .and_then(|ty| emit_env.types.resolve(ty))
+                .cloned()
+                && nullish.null
+                && !nullish.undefined
+                && let Some(some_typeof) = typeof_of_type(inner, emit_env)
+            {
+                let inner = emit_expr(expr, ctx, emit_env, body_ctx)?;
+                let some_literal = Literal::string(some_typeof);
+                return Ok(quote!(ts_aot_runtime::JsString::from(
+                    if (#inner).is_none() {
+                        "object"
+                    } else {
+                        #some_literal
+                    }
+                )));
+            }
             let inner = emit_expr(expr, ctx, emit_env, body_ctx)?;
+            if let Some(kind) = value_ty(expr, ctx, emit_env, body_ctx)
+                .filter(|ty| {
+                    ctx.type_needs_lifetime(*ty, emit_env.types)
+                        || matches!(
+                            emit_env.types.resolve(*ty),
+                            Some(Type::BigInt | Type::Symbol)
+                        )
+                })
+                .and_then(|ty| typeof_of_type(ty, emit_env))
+            {
+                let literal = Literal::string(kind);
+                return Ok(quote!(ts_aot_runtime::JsString::from({
+                    let _ = #inner;
+                    #literal
+                })));
+            }
             Ok(quote!(ts_aot_runtime::JsString::from(__ts_aot_typeof(&#inner))))
         }
     }

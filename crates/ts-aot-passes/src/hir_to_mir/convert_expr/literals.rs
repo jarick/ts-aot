@@ -105,6 +105,10 @@ impl ExprConverter {
         if let Some(element_ty) = super::control::array_element_type_of(ty, types) {
             for element in elements {
                 let element_value_ty = self.expr_type(element, types);
+                if super::control::negative_zero_sink_refused(element, element_ty, types) {
+                    super::control::report_negative_zero_sink(ctx, element.span());
+                    continue;
+                }
                 if !super::control::integer_array_literal_element_allowed(
                     element,
                     element_value_ty,

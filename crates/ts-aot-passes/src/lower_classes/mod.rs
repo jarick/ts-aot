@@ -12,6 +12,12 @@ use crate::PassContext;
 #[cfg(test)]
 mod tests;
 
+mod numeric;
+mod upcast;
+
+use numeric::widen_numeric_places;
+use upcast::{parent_map, retype_upcasts};
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LowerClassesStats {
     pub flattened_classes: usize,
@@ -35,7 +41,10 @@ pub fn lower_classes(
 ) -> LowerClassesStats {
     let mut stats = LowerClassesStats::default();
 
+    widen_numeric_places(program, types);
     let class_index = collect_class_index(&program.declarations);
+    let parents = parent_map(&class_index);
+    retype_upcasts(program, &class_index, types, ctx);
     let mut retyped_receivers: HashMap<(TypeId, Atom), TypeId> = HashMap::new();
     let own_inits = program.class_field_inits.clone();
     let flattened_inits = build_flattened_field_inits(&class_index, &own_inits, types, ctx);
@@ -52,7 +61,7 @@ pub fn lower_classes(
         );
     }
 
-    validate_retyped_receiver_uses(program, &retyped_receivers, types, ctx);
+    validate_retyped_receiver_uses(program, &retyped_receivers, &parents, types, ctx);
 
     stats
 }
@@ -534,21 +543,21 @@ fn apply_super_alias_rewrites(
 fn validate_retyped_receiver_uses(
     program: &HirProgram,
     retyped_receivers: &HashMap<(TypeId, Atom), TypeId>,
+    parents: &HashMap<TypeId, TypeId>,
     types: &TypeTable,
     ctx: &mut PassContext,
 ) {
-    if retyped_receivers.is_empty() {
-        return;
-    }
     let index = ProgramIndex::collect(&program.declarations);
     let mut check = RetypedReceiverUseCheck {
         retyped_receivers,
+        parents,
         types,
         functions: &index.functions,
         classes: &index.classes,
         classes_by_name: &index.classes_by_name,
         current_ret: None,
         errors: Vec::new(),
+        flow_errors: Vec::new(),
     };
     for decl in &program.declarations {
         check.check_decl(decl);
@@ -563,6 +572,9 @@ fn validate_retyped_receiver_uses(
     }
     for (message, span) in check.errors {
         ctx.error("E0514", message, span);
+    }
+    for (message, span) in check.flow_errors {
+        ctx.error("E0515", message, span);
     }
 }
 
@@ -691,12 +703,14 @@ fn slot_expect(ty: Option<TypeId>) -> Expect {
 
 struct RetypedReceiverUseCheck<'a> {
     retyped_receivers: &'a HashMap<(TypeId, Atom), TypeId>,
+    parents: &'a HashMap<TypeId, TypeId>,
     types: &'a TypeTable,
     functions: &'a HashMap<Atom, Vec<TypeId>>,
     classes: &'a HashMap<TypeId, ClassSig>,
     classes_by_name: &'a HashMap<Atom, TypeId>,
     current_ret: Option<TypeId>,
     errors: Vec<(String, Span)>,
+    flow_errors: Vec<(String, Span)>,
 }
 
 impl RetypedReceiverUseCheck<'_> {
@@ -868,8 +882,140 @@ impl RetypedReceiverUseCheck<'_> {
             if rejects {
                 self.errors.push((retyped_use_message(&name), expr.span()));
             }
+        } else {
+            self.check_upcast_flow(expr, expects);
         }
         self.walk_expr(expr, expects);
+    }
+
+    fn class_of(&self, ty: TypeId) -> Option<TypeId> {
+        match self.types.resolve(ty) {
+            Some(Type::Optional { inner, .. }) => self.class_of(*inner),
+            _ => self.classes.contains_key(&ty).then_some(ty),
+        }
+    }
+
+    fn class_name(&self, ty: TypeId) -> String {
+        self.classes_by_name
+            .iter()
+            .find(|(_, class)| **class == ty)
+            .map_or_else(|| format!("#{}", ty.raw()), |(name, _)| name.to_string())
+    }
+
+    fn contains_retyped_call(&self, expr: &HirExpr) -> bool {
+        if self.retyped_call(expr).is_some() {
+            return true;
+        }
+        match expr {
+            HirExpr::TypeAssertion { expr, .. }
+            | HirExpr::OptionalChain { base: expr, .. }
+            | HirExpr::Unary { expr, .. }
+            | HirExpr::Await { expr, .. } => self.contains_retyped_call(expr),
+            HirExpr::Field { owner, .. } => self.contains_retyped_call(owner),
+            HirExpr::Index { owner, index, .. } => {
+                self.contains_retyped_call(owner) || self.contains_retyped_call(index)
+            }
+            HirExpr::Binary { lhs, rhs, .. } => {
+                self.contains_retyped_call(lhs) || self.contains_retyped_call(rhs)
+            }
+            HirExpr::Assignment { value, .. } => self.contains_retyped_call(value),
+            HirExpr::CompoundUpdate { target, .. } => self.contains_retyped_call(target),
+            HirExpr::Sequence { exprs, .. }
+            | HirExpr::ArrayLiteral {
+                elements: exprs, ..
+            } => exprs.iter().any(|item| self.contains_retyped_call(item)),
+            HirExpr::Ternary {
+                cond,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.contains_retyped_call(cond)
+                    || self.contains_retyped_call(then_branch)
+                    || self.contains_retyped_call(else_branch)
+            }
+            HirExpr::Unit(_)
+            | HirExpr::Bool(_, _)
+            | HirExpr::Int(_, _)
+            | HirExpr::Float(_, _)
+            | HirExpr::String(_, _)
+            | HirExpr::Null(_)
+            | HirExpr::Undefined(_)
+            | HirExpr::Local { .. }
+            | HirExpr::Global { .. }
+            | HirExpr::Call { .. }
+            | HirExpr::New { .. }
+            | HirExpr::StructLiteral { .. }
+            | HirExpr::ObjectLiteral { .. }
+            | HirExpr::Closure { .. }
+            | HirExpr::Yield { .. }
+            | HirExpr::Template { .. }
+            | HirExpr::DefaultConstruct { .. }
+            | HirExpr::RegExp { .. }
+            | HirExpr::BigInt { .. }
+            | HirExpr::Import { .. } => false,
+        }
+    }
+
+    fn check_upcast_flow(&mut self, expr: &HirExpr, expects: &[Expect]) {
+        if self.contains_retyped_call(expr) {
+            return;
+        }
+        let Some(actual) = self.class_of(self.instance_ty(expr.ty())) else {
+            return;
+        };
+        for expect in expects {
+            let Expect::Slot(slot) = *expect else {
+                continue;
+            };
+            let Some(slot) = self.class_of(self.instance_ty(slot)) else {
+                continue;
+            };
+            if slot == actual || !self.related(actual, slot) {
+                continue;
+            }
+            self.flow_errors.push((
+                format!(
+                    "a value of class `{}` flows into a place declared as class `{}`: this AOT \
+                     target lowers every class to its own Rust struct, so a subclass instance \
+                     cannot be stored where the base class (or another subclass) is expected; \
+                     construct the value with the declared class, or declare the place with the \
+                     subclass type",
+                    self.class_name(actual),
+                    self.class_name(slot)
+                ),
+                expr.span(),
+            ));
+            break;
+        }
+    }
+
+    fn related(&self, left: TypeId, right: TypeId) -> bool {
+        let mut current = left;
+        let mut steps = 0;
+        while let Some(next) = self.parents.get(&current).copied() {
+            if next == right {
+                return true;
+            }
+            current = next;
+            steps += 1;
+            if steps > 64 {
+                return false;
+            }
+        }
+        let mut current = right;
+        let mut steps = 0;
+        while let Some(next) = self.parents.get(&current).copied() {
+            if next == left {
+                return true;
+            }
+            current = next;
+            steps += 1;
+            if steps > 64 {
+                return false;
+            }
+        }
+        false
     }
 
     fn check_assignment_value(&mut self, target: &HirExpr, value: &HirExpr, outer: &[Expect]) {
@@ -1575,6 +1721,9 @@ impl VisitorMut for ThisRetyper {
                 *ty = self.class_ty;
             }
             HirExpr::Global { name, ty, .. } if name.as_str() == "this" => *ty = self.class_ty,
+            HirExpr::TypeAssertion { expr, target, .. } if self.is_receiver(expr) => {
+                *target = self.class_ty;
+            }
             HirExpr::Assignment {
                 target,
                 value,

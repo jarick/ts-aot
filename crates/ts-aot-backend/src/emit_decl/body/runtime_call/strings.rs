@@ -1,6 +1,7 @@
 use super::super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use super::super::super::runtime_op::runtime_op_ident;
 use super::super::super::types::emit_type_id_with_ctx;
+use super::super::coerce::{existing_f64_id, numeric_coerce};
 use super::super::expr::emit_expr;
 use super::super::helpers::value_ty;
 use super::runtime_op_takes_ctx;
@@ -13,7 +14,7 @@ use ts_aot_ir_mir::{MirExpr, RuntimeOp};
 fn string_op_string_arg_indices(op: RuntimeOp) -> &'static [usize] {
     match op {
         RuntimeOp::StringLen | RuntimeOp::StringCharAt => &[0],
-        RuntimeOp::StringConcat | RuntimeOp::StringEquals | RuntimeOp::StringIndexOf => &[0, 1],
+        RuntimeOp::StringConcat | RuntimeOp::StringEquals => &[0, 1],
         _ => &[],
     }
 }
@@ -104,7 +105,6 @@ pub(super) fn emit_strings_runtime_call(
         RuntimeOp::StringConcat
         | RuntimeOp::StringEquals
         | RuntimeOp::StringLen
-        | RuntimeOp::StringIndexOf
         | RuntimeOp::StringCharAt => {
             let string_arg_indices = string_op_string_arg_indices(op);
             let name = runtime_op_ident(op)?;
@@ -125,6 +125,42 @@ pub(super) fn emit_strings_runtime_call(
                 })
                 .collect::<Result<Vec<_>, BackendError>>()?;
             Ok(quote!(#name(#ctx_arg #(#emitted),*)))
+        }
+        RuntimeOp::StringIndexOf => {
+            let name = runtime_op_ident(op)?;
+            let haystack = emit_js_string_arg(&args[0], ctx, emit_env, body_ctx)?;
+            let needle = emit_js_string_arg(&args[1], ctx, emit_env, body_ctx)?;
+            let from_index = if let Some(from) = args.get(2) {
+                let literal = match from {
+                    MirExpr::Int { value, .. } => Some(*value as f64),
+                    MirExpr::Float { value, .. } => Some(*value),
+                    _ => None,
+                }
+                .filter(|value| value.is_finite());
+                if let Some(value) = literal {
+                    let value = if value.fract() == 0.0 {
+                        match value.to_string().parse::<i64>() {
+                            Ok(integer) => Literal::i64_unsuffixed(integer),
+                            Err(_) => Literal::f64_unsuffixed(value),
+                        }
+                    } else {
+                        Literal::f64_unsuffixed(value)
+                    };
+                    quote!((#value) as i64)
+                } else {
+                    let tokens = emit_expr(from, ctx, emit_env, body_ctx)?;
+                    let float = match existing_f64_id(emit_env.types) {
+                        Some(float_ty) => {
+                            numeric_coerce(from, tokens, float_ty, ctx, emit_env, body_ctx)
+                        }
+                        None => tokens,
+                    };
+                    quote!((#float) as i64)
+                }
+            } else {
+                quote!(0_i64)
+            };
+            Ok(quote!((#name(#haystack, #needle, #from_index) as f64)))
         }
         RuntimeOp::ArrayFromString => {
             let name = runtime_op_ident(op)?;

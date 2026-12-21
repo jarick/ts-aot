@@ -26,6 +26,7 @@ pub(crate) fn dump_stmt(stmt: &HirStmt, d: &mut Dumper) {
             ty,
             init,
             narrowed,
+            inferred: _,
         } => {
             d.write(&format!(
                 "let {} (id={}): {} narrowed={}",
@@ -541,6 +542,7 @@ fn fmt_bin_op(op: HirBinaryOp) -> &'static str {
         HirBinaryOp::Shl => "<<",
         HirBinaryOp::Shr => ">>",
         HirBinaryOp::Usr => ">>>",
+        HirBinaryOp::Exp => "**",
         HirBinaryOp::In => "in",
         HirBinaryOp::InstanceOf => "instanceof",
     }
@@ -1091,6 +1093,7 @@ mod tests {
                     name: Atom::new_inline("a"),
                     ty: TypeId::from_raw(1),
                     optional: false,
+                    rest: false,
                 }],
                 captures: vec![HirExpr::Int(2, Span::default())],
                 body: vec![HirStmt::ret(Some(HirExpr::Int(3, Span::default())))],
@@ -1308,6 +1311,7 @@ mod tests {
             ("<<", HirBinaryOp::Shl),
             (">>", HirBinaryOp::Shr),
             (">>>", HirBinaryOp::Usr),
+            ("**", HirBinaryOp::Exp),
             ("in", HirBinaryOp::In),
             ("instanceof", HirBinaryOp::InstanceOf),
         ];

@@ -15,7 +15,7 @@ enum TaggedTemplateCallee {
 
 struct TaggedTemplateSignature {
     callee: TaggedTemplateCallee,
-    params: Vec<(TypeId, bool)>,
+    params: Vec<(TypeId, bool, bool)>,
     ret: Option<TypeId>,
 }
 
@@ -62,7 +62,7 @@ impl ExprConverter {
                 let params = function
                     .params
                     .iter()
-                    .map(|param| (param.ty, param.optional))
+                    .map(|param| (param.ty, param.optional, param.rest))
                     .collect();
                 return Some(TaggedTemplateSignature {
                     callee: TaggedTemplateCallee::Named(probe),
@@ -83,6 +83,29 @@ impl ExprConverter {
             }
         }
         None
+    }
+
+    pub(super) fn tagged_template_result_ty(
+        &self,
+        tag: &HirExpr,
+        ty: TypeId,
+        types: &TypeTable,
+    ) -> Option<TypeId> {
+        let signature = self.tagged_template_function(tag, types);
+        let result_ty = match &signature {
+            Some(TaggedTemplateSignature { ret: Some(ret), .. })
+                if matches!(types.resolve(ty), None | Some(Type::Error))
+                    && !matches!(types.resolve(*ret), None | Some(Type::Error | Type::Void)) =>
+            {
+                *ret
+            }
+            _ => ty,
+        };
+        (!matches!(
+            types.resolve(result_ty),
+            None | Some(Type::Error | Type::Void)
+        ))
+        .then_some(result_ty)
     }
 
     pub(super) fn convert_template(
@@ -139,7 +162,22 @@ impl ExprConverter {
                 ));
             }
             if let Some(signature) = &signature {
-                if let Some((first_ty, _)) = signature.params.first()
+                let fixed = signature
+                    .params
+                    .iter()
+                    .position(|param| param.2)
+                    .unwrap_or(signature.params.len());
+                if fixed == 0 && !signature.params.is_empty() {
+                    ctx.error(
+                        "E0406",
+                        "a tagged template always passes its template strings array, so a tag \
+                         must declare that array as a fixed first parameter; a tag whose only \
+                         parameter is a rest parameter cannot receive it",
+                        tag_expr.span(),
+                    );
+                    return MirExpr::Unit;
+                }
+                if let Some((first_ty, _, _)) = signature.params.first()
                     && !matches!(
                         types.resolve(*first_ty),
                         None | Some(
@@ -160,19 +198,25 @@ impl ExprConverter {
                     );
                     return MirExpr::Unit;
                 }
-                if call_args.len() > signature.params.len() {
-                    let extras = call_args.split_off(signature.params.len());
-                    for extra in extras {
-                        if !matches!(extra, MirExpr::TemplateStringsArray { .. })
-                            && has_potential_side_effects(&extra)
-                        {
-                            out.push(MirStmt::Expr(extra));
+                if call_args.len() > fixed {
+                    if fixed == signature.params.len() {
+                        let extras = call_args.split_off(fixed);
+                        for extra in extras {
+                            if !matches!(extra, MirExpr::TemplateStringsArray { .. })
+                                && has_potential_side_effects(&extra)
+                            {
+                                out.push(MirStmt::Expr(extra));
+                            }
                         }
+                    } else {
+                        let rest_ty = signature.params[fixed].0;
+                        let extras = call_args.split_off(fixed);
+                        let packed = self.pack_rest_values(extras, &[], rest_ty, out);
+                        call_args.push(packed);
                     }
                 }
-                let mut index = call_args.len();
-                while index < signature.params.len() {
-                    if !signature.params[index].1 {
+                while call_args.len() < fixed {
+                    if !signature.params[call_args.len()].1 {
                         ctx.error(
                             "E0406",
                             "a tagged template supplies the template strings array plus one \
@@ -183,21 +227,16 @@ impl ExprConverter {
                         return MirExpr::Unit;
                     }
                     call_args.push(MirExpr::Unit);
-                    index += 1;
+                }
+                if fixed < signature.params.len() && call_args.len() == fixed {
+                    let rest_ty = signature.params[fixed].0;
+                    let packed = self.pack_rest_values(Vec::new(), &[], rest_ty, out);
+                    call_args.push(packed);
                 }
             }
-            let result_ty = match &signature {
-                Some(TaggedTemplateSignature { ret: Some(ret), .. })
-                    if matches!(types.resolve(ty), None | Some(Type::Error))
-                        && !matches!(
-                            types.resolve(*ret),
-                            None | Some(Type::Error | Type::Void)
-                        ) =>
-                {
-                    *ret
-                }
-                _ => ty,
-            };
+            let result_ty = self
+                .tagged_template_result_ty(tag_expr, ty, types)
+                .unwrap_or(ty);
             let init = match &signature {
                 Some(TaggedTemplateSignature {
                     callee: TaggedTemplateCallee::Direct(fid),

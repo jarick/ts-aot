@@ -84,8 +84,8 @@ fn json_parse_vec_string() {
         let parsed = __ts_aot_json_parse_vec_string(ctx, &s);
         (
             parsed.len(),
-            parsed[0].to_string_lossy(),
-            parsed[1].to_string_lossy(),
+            parsed.read(0).to_string_lossy(),
+            parsed.read(1).to_string_lossy(),
         )
     });
     assert_eq!(len, 2, "a JSON string array must materialize both elements");

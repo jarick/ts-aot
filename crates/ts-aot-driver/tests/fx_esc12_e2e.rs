@@ -1809,6 +1809,12 @@ const DEBT_NEW_NAMESPACE: &str = "namespace ns { export class C { x: number = 1;
 const DEBT_OPTIONAL_METHOD_VALUE: &str = "class C { m(): number { return 5; } }\n\
      export function got(): number { const c: C | null = new C(); const r = c?.m(); \
      return r === undefined ? 7 : r; }\n";
+const DEBT_NAMESPACE_METHOD_LOWERED: &str = "var h;\n\
+     (function (h) { function run() { return 5; } h.run = run; })(h || (h = {}));\n\
+     function got() { return h.run(); }\n";
+const DEBT_NEW_NAMESPACE_LOWERED: &str = "var ns;\n\
+     (function (ns) { class C { constructor() { this.x = 1; } } ns.C = C; })(ns || (ns = {}));\n\
+     function got() { return new ns.C().x; }\n";
 
 #[test]
 fn the_pre_existing_callee_debt_keeps_its_exact_diagnostics() {
@@ -1827,12 +1833,54 @@ fn the_pre_existing_callee_debt_keeps_its_exact_diagnostics() {
     }
     for (label, source, code) in [
         ("array_map", DEBT_ARRAY_MAP, "E0414"),
-        ("namespace_method", DEBT_NAMESPACE_METHOD, "E0300"),
         ("new_ternary", DEBT_NEW_TERNARY, "E0414"),
-        ("new_namespace", DEBT_NEW_NAMESPACE, "E0300"),
         ("optional_method_value", DEBT_OPTIONAL_METHOD_VALUE, "P0018"),
     ] {
         assert_frontend_refuses_with(label, source, code);
+    }
+}
+
+#[test]
+fn the_retired_namespace_debt_matches_the_lowered_javascript() {
+    for (label, package, source, lowered, expected) in [
+        (
+            "namespace_method",
+            "fx12n0",
+            DEBT_NAMESPACE_METHOD,
+            DEBT_NAMESPACE_METHOD_LOWERED,
+            5.0,
+        ),
+        (
+            "new_namespace",
+            "fx12n1",
+            DEBT_NEW_NAMESPACE,
+            DEBT_NEW_NAMESPACE_LOWERED,
+            1.0,
+        ),
+    ] {
+        assert_eq!(
+            node_number(label, lowered, "got()"),
+            expected,
+            "{label}: the JavaScript TypeScript lowers the namespace to must print {expected}"
+        );
+        let out = compile(source);
+        assert!(
+            !out.has_errors(),
+            "{label}: the retired namespace debt must now compile; got {:?}",
+            out.diagnostics
+        );
+        let rust = out.rust_source.expect("rust_source");
+        let output = run_generated_crate_output(package, &rust, &generated_main(package));
+        assert!(
+            output.status.success(),
+            "{label}: the generated crate must build and run;\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("value={expected}")),
+            "{label}: the generated crate must print {expected}; got stdout:\n{stdout}"
+        );
     }
 }
 

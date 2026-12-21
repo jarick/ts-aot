@@ -101,6 +101,7 @@ fn indirect_call_to_resolved_global_uses_direct_call_not_runtime_fallback() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: i64_ty,
+            rest: false,
         }],
         ret: i64_ty,
         throws: None,

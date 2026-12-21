@@ -62,6 +62,7 @@ pub enum Type {
         optional: Vec<bool>,
         ret: TypeId,
         err: Option<TypeId>,
+        variadic: bool,
     },
     Promise {
         ok: TypeId,
@@ -121,6 +122,14 @@ impl Type {
     pub fn fn_param_optional(&self, index: usize) -> bool {
         match self {
             Type::Fn { optional, .. } => optional.get(index).copied().unwrap_or(false),
+            _ => false,
+        }
+    }
+
+    #[must_use]
+    pub fn fn_is_variadic(&self) -> bool {
+        match self {
+            Type::Fn { variadic, .. } => *variadic,
             _ => false,
         }
     }
@@ -279,6 +288,7 @@ mod tests {
             optional: vec![false, true],
             ret,
             err: None,
+            variadic: false,
         };
         assert_eq!(
             base.clone(),
@@ -286,7 +296,8 @@ mod tests {
                 params: vec![p1, p2],
                 optional: vec![false, true],
                 ret,
-                err: None
+                err: None,
+                variadic: false,
             }
         );
         assert_ne!(
@@ -295,7 +306,8 @@ mod tests {
                 params: vec![p1, p2],
                 optional: vec![false, true],
                 ret,
-                err: Some(err)
+                err: Some(err),
+                variadic: false,
             }
         );
         assert_ne!(
@@ -304,7 +316,8 @@ mod tests {
                 params: vec![p2, p1],
                 optional: vec![false, true],
                 ret,
-                err: None
+                err: None,
+                variadic: false,
             }
         );
     }
@@ -319,12 +332,14 @@ mod tests {
             optional: vec![false, false],
             ret,
             err: None,
+            variadic: false,
         };
         let second_omittable = Type::Fn {
             params: vec![p1, p2],
             optional: vec![false, true],
             ret,
             err: None,
+            variadic: false,
         };
         assert_ne!(
             required, second_omittable,
@@ -337,7 +352,8 @@ mod tests {
                 params: vec![p1, p2],
                 optional: vec![],
                 ret,
-                err: None
+                err: None,
+                variadic: false,
             },
             "an all-`false` vector is not the same value as the empty one, even though both mean \
              \"every parameter is required\""
@@ -351,6 +367,7 @@ mod tests {
             optional: vec![],
             ret: TypeId::from_raw(3),
             err: None,
+            variadic: false,
         };
         assert!(!required.fn_param_optional(0));
         assert!(!required.fn_param_optional(1));
@@ -364,6 +381,7 @@ mod tests {
             optional: vec![true],
             ret: TypeId::from_raw(3),
             err: None,
+            variadic: false,
         };
         assert!(flagged.fn_param_optional(0));
         assert!(
@@ -644,6 +662,7 @@ mod tests {
             optional: vec![],
             ret: i64_ty,
             err: None,
+            variadic: false,
         });
         let mixed = Type::Tuple {
             elements: vec![i64_ty, fn_ty],

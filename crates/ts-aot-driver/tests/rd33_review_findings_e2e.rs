@@ -119,6 +119,48 @@ fn assert_refused_with(label: &str, source: &str, expected_code: &str, node_valu
     );
 }
 
+fn assert_refused_mentioning(
+    label: &str,
+    source: &str,
+    expected_code: &str,
+    node_value: &str,
+    needle: &str,
+) {
+    assert_eq!(
+        node_prints(label, source),
+        node_value,
+        "{label}: `node --experimental-strip-types` v26.13.1 prints {node_value} for this source, \
+         which this target cannot reproduce, so the source must be refused"
+    );
+    let out = compile(source);
+    let codes: Vec<&str> = out
+        .diagnostics
+        .errors()
+        .map(|diagnostic| diagnostic.code.as_str())
+        .collect();
+    assert!(
+        codes.contains(&expected_code),
+        "{label}: the source must be refused with {expected_code}; got {codes:?} with diagnostics \
+         {:?}",
+        out.diagnostics
+    );
+    let joined = out
+        .diagnostics
+        .errors()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        joined.contains(needle),
+        "{label}: the refusal must mention {needle:?}; got:\n{joined}"
+    );
+    assert!(
+        out.rust_source.is_none(),
+        "{label}: a refused source must not emit Rust; got:\n{:?}",
+        out.rust_source
+    );
+}
+
 fn assert_aborts_with(label: &str, source: &str, node_value: &str, needle: &str) {
     assert_eq!(
         node_prints(label, source),
@@ -221,19 +263,31 @@ fn a_widening_numeric_array_coercion_stays_exact() {
 }
 
 #[test]
-fn a_negative_zero_element_enters_an_integer_array_as_zero() {
-    assert_eq!(
-        node_prints("rd33_negative_zero", NEGATIVE_ZERO),
+fn a_negative_zero_element_cannot_enter_an_integer_array() {
+    assert_aborts_with(
+        "rd33_negative_zero",
+        NEGATIVE_ZERO,
         "-Infinity",
-        "node keeps the sign of the zero through the reciprocal"
+        "RangeError",
     );
-    let rust = rust_of(NEGATIVE_ZERO);
-    let stdout = run_generated_crate("rd33_negzero", &rust, &main_that_prints("rd33_negzero"));
-    let printed = stdout.lines().last().unwrap_or_default().trim().to_owned();
-    assert_eq!(
-        printed, "inf",
-        "an integer element stores -0 as 0, so the reciprocal is +Infinity; got `{printed}`"
+}
+
+const NEGATIVE_ZERO_STORE: &str = "export function got(): number { \
+     const a: i64[] = [1, 2, 3]; a[0] = -0; return 1 / a[0]; }";
+
+const NEGATIVE_ZERO_NUMBER: &str = "export function got(): number { \
+     const a: number[] = [-0]; return 1 / a[0] < 0 ? 1 : 0; }";
+
+#[test]
+fn a_provably_negative_zero_store_is_refused_and_a_number_element_keeps_it() {
+    assert_refused_mentioning(
+        "rd33_negative_zero_store",
+        NEGATIVE_ZERO_STORE,
+        "E0430",
+        "-Infinity",
+        "negative zero",
     );
+    run_and_normalize("rd33_negative_zero_number", NEGATIVE_ZERO_NUMBER, "1");
 }
 
 #[test]

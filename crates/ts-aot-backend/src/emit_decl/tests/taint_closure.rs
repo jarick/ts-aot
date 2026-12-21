@@ -25,6 +25,7 @@ fn closure_param_for_of_generator_iterable_emits_mut() {
         id: outer_param,
         name: Atom::from("g"),
         ty: gen_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -35,6 +36,7 @@ fn closure_param_for_of_generator_iterable_emits_mut() {
                     id: closure_param,
                     name: Atom::from("g"),
                     ty: gen_ty,
+                    rest: false,
                 }],
                 captures: Vec::new(),
                 locals: vec![MirLocalDecl {
@@ -93,6 +95,7 @@ fn closure_param_assigned_in_if_body_emits_mut() {
                     id: param_id,
                     name: Atom::from("x"),
                     ty: int_ty,
+                    rest: false,
                 }],
                 captures: Vec::new(),
                 locals: Vec::new(),
@@ -143,6 +146,7 @@ fn closure_param_unused_emits_immut() {
                     id: param_id,
                     name: Atom::from("x"),
                     ty: int_ty,
+                    rest: false,
                 }],
                 captures: Vec::new(),
                 locals: Vec::new(),
@@ -185,6 +189,7 @@ fn closure_param_passed_to_array_push_emits_mut() {
                     id: param_id,
                     name: Atom::from("arr"),
                     ty: arr_ty,
+                    rest: false,
                 }],
                 captures: Vec::new(),
                 locals: Vec::new(),
@@ -245,6 +250,7 @@ fn closure_param_assigned_via_optional_chain_place_emits_mut() {
                     id: param_id,
                     name: Atom::from("obj"),
                     ty: obj_ty,
+                    rest: false,
                 }],
                 captures: Vec::new(),
                 locals: Vec::new(),
@@ -379,6 +385,7 @@ fn doubly_nested_closure_reads_the_captured_shadowed_binding() {
         optional: Vec::new(),
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
     let outer_x = LocalId::from_raw(0);
     let inner_x = LocalId::from_raw(1);

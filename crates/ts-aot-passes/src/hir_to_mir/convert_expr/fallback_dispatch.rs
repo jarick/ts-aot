@@ -10,11 +10,11 @@ use crate::hir_to_mir::converter::ExprConverter;
 use crate::lower_generators::GENERATOR_DIAG_DEFERRED_METHOD;
 
 use super::globals::{
-    array_push_receiver, builtin_number_global_constant, generator_inner_type,
-    is_array_static_type, is_global_array_reference, is_global_is_nan_reference,
-    is_global_math_reference, is_global_number_reference, is_global_object_reference,
-    is_global_reflect_reference, is_global_string_reference, is_string_typed_source,
-    number_namespace_constant, type_label,
+    array_method_receiver, array_push_receiver, builtin_number_global_constant,
+    generator_inner_type, is_array_static_type, is_global_array_reference,
+    is_global_is_nan_reference, is_global_math_reference, is_global_number_reference,
+    is_global_object_reference, is_global_reflect_reference, is_global_string_reference,
+    is_string_typed_source, number_namespace_constant, optional_array_method_receiver, type_label,
 };
 
 pub(super) fn math_runtime_op(field: &str) -> Option<RuntimeOp> {
@@ -291,11 +291,11 @@ impl ExprConverter {
         known_math_ty(types, recovered)
     }
 
-    fn coerce_math_arg_to_f64(
+    pub(in crate::hir_to_mir::convert_expr) fn coerce_math_arg_to_f64(
         &self,
         arg: &HirExpr,
         mir: MirExpr,
-        method: &str,
+        label: &str,
         index: usize,
         types: &mut TypeTable,
         ctx: &mut PassContext,
@@ -338,7 +338,7 @@ impl ExprConverter {
             ctx.error(
                 "E0406",
                 format!(
-                    "Math.{method} argument {} must be a number; a nullish or boolean argument is \
+                    "{label} argument {} must be a number; a nullish or boolean argument is \
                      not supported in this AOT target",
                     index + 1
                 ),
@@ -352,7 +352,7 @@ impl ExprConverter {
             ctx.error(
                 "E0406",
                 format!(
-                    "Math.{method} argument {} must be a number, but its type is `{}`; this AOT \
+                    "{label} argument {} must be a number, but its type is `{}`; this AOT \
                      target does not perform the implicit ToNumber conversion",
                     index + 1,
                     type_label(types, ty)
@@ -651,8 +651,11 @@ impl ExprConverter {
             {
                 for arg in args {
                     let arg_ty = self.expr_type(arg, types).unwrap_or(TypeId::from_raw(0));
-                    if !super::control::integer_element_sink_allowed(arg, arg_ty, element_ty, types)
-                    {
+                    if super::control::negative_zero_sink_refused(arg, element_ty, types) {
+                        super::control::report_negative_zero_sink(ctx, arg.span());
+                    } else if !super::control::integer_element_sink_allowed(
+                        arg, arg_ty, element_ty, types,
+                    ) {
                         super::control::report_integer_element_mismatch(ctx, arg.span());
                     }
                 }
@@ -695,6 +698,142 @@ impl ExprConverter {
                 });
             }
             return Some(MirExpr::Local(len_dest));
+        }
+        if let Some((recv_owner, method)) = array_method_receiver(inner.as_ref(), types)
+            && method == "indexOf"
+        {
+            if mir_args.is_empty() || mir_args.len() > 2 {
+                ctx.error(
+                    "E0406",
+                    format!(
+                        "Array.prototype.{method} requires one or two arguments; got {}",
+                        mir_args.len()
+                    ),
+                    Span::new(0, 0),
+                );
+                return Some(MirExpr::Unit);
+            }
+            let recv_mir = recv.unwrap_or_else(|| {
+                self.convert_expr(
+                    recv_owner,
+                    out,
+                    shared_struct_ids,
+                    _shared_next_struct,
+                    types,
+                    ctx,
+                )
+            });
+            let index_ty = types.intern(&Type::F64);
+            let index_dest = self.fresh_local();
+            self.push_temp_local(index_dest, index_ty);
+            let mut op_args = vec![recv_mir, mir_args[0].clone()];
+            op_args.extend(mir_args.iter().skip(1).cloned());
+            out.push(MirStmt::Runtime {
+                op: RuntimeOp::ArrayIndexOf,
+                args: op_args,
+                dest: Some(index_dest),
+                ty: index_ty,
+                target_ty: None,
+            });
+            if method == "indexOf" {
+                return Some(MirExpr::Local(index_dest));
+            }
+            unreachable!("only indexOf reaches the array index dispatch");
+        }
+        if let Some((_, method)) = array_method_receiver(inner.as_ref(), types)
+            && matches!(
+                method,
+                "includes"
+                    | "pop"
+                    | "shift"
+                    | "unshift"
+                    | "join"
+                    | "reverse"
+                    | "sort"
+                    | "fill"
+                    | "map"
+                    | "filter"
+                    | "find"
+                    | "findIndex"
+                    | "splice"
+                    | "flat"
+                    | "flatMap"
+                    | "at"
+                    | "lastIndexOf"
+                    | "forEach"
+                    | "reduce"
+                    | "reduceRight"
+                    | "some"
+                    | "every"
+                    | "keys"
+                    | "values"
+                    | "entries"
+            )
+        {
+            ctx.error(
+                "E0406",
+                format!(
+                    "Array.prototype.{method} is not supported by this AOT target; arrays lower \
+                     only push, length and indexOf"
+                ),
+                Span::new(0, 0),
+            );
+            for arg in mir_args {
+                if has_potential_side_effects(&arg) {
+                    out.push(MirStmt::Expr(arg));
+                }
+            }
+            return Some(MirExpr::Unit);
+        }
+        if let Some((_, method)) = optional_array_method_receiver(inner.as_ref(), types)
+            && matches!(
+                method,
+                "push"
+                    | "indexOf"
+                    | "includes"
+                    | "slice"
+                    | "concat"
+                    | "pop"
+                    | "shift"
+                    | "unshift"
+                    | "join"
+                    | "reverse"
+                    | "sort"
+                    | "fill"
+                    | "map"
+                    | "filter"
+                    | "find"
+                    | "findIndex"
+                    | "splice"
+                    | "flat"
+                    | "flatMap"
+                    | "at"
+                    | "lastIndexOf"
+                    | "forEach"
+                    | "reduce"
+                    | "reduceRight"
+                    | "some"
+                    | "every"
+                    | "keys"
+                    | "values"
+                    | "entries"
+            )
+        {
+            ctx.error(
+                "E0406",
+                format!(
+                    "Array.prototype.{method} on an optional receiver is not supported by this \
+                     AOT target; narrow the optional first (`xs!` or an `if (xs !== undefined)` \
+                     guard) so the receiver is a definite array"
+                ),
+                Span::new(0, 0),
+            );
+            for arg in mir_args {
+                if has_potential_side_effects(&arg) {
+                    out.push(MirStmt::Expr(arg));
+                }
+            }
+            return Some(MirExpr::Unit);
         }
         if let HirExpr::Field {
             owner: freeze_owner,
@@ -807,7 +946,10 @@ impl ExprConverter {
             let element_ty = match hir_expr_type_id(&args[0]).and_then(|t| types.resolve(t)) {
                 Some(Type::Array { element }) => *element,
                 Some(Type::String) => types.intern(&Type::String),
-                _ => ty,
+                _ => match types.resolve(ty) {
+                    Some(Type::Array { element }) => *element,
+                    _ => ty,
+                },
             };
             let result_ty = if mir_args.len() == 2 {
                 let mapped = match &args[1] {
@@ -853,6 +995,30 @@ impl ExprConverter {
                     Span::new(0, 0),
                 );
                 return Some(MirExpr::Unit);
+            }
+            if mir_args.len() == 2 && is_string_typed_source(&args[0], types) {
+                let string_ty = types.intern(&Type::String);
+                let units_ty = types.intern(&Type::Array { element: string_ty });
+                let units_dest = self.fresh_local();
+                self.push_temp_local(units_dest, units_ty);
+                let mut parts = mir_args.into_iter();
+                let source = parts.next().expect("the source argument is present");
+                let mapper = parts.next().expect("the mapper argument is present");
+                out.push(MirStmt::Runtime {
+                    op: RuntimeOp::ArrayFromString,
+                    args: vec![source],
+                    dest: Some(units_dest),
+                    ty: units_ty,
+                    target_ty: None,
+                });
+                out.push(MirStmt::Runtime {
+                    op: RuntimeOp::ArrayFromMapped,
+                    args: vec![MirExpr::Local(units_dest), mapper],
+                    dest: Some(dest),
+                    ty: result_ty,
+                    target_ty: None,
+                });
+                return Some(MirExpr::Local(dest));
             }
             let op = if mir_args.len() == 2 {
                 RuntimeOp::ArrayFromMapped
@@ -931,9 +1097,10 @@ impl ExprConverter {
                     return Some(MirExpr::Unit);
                 }
                 let mut coerced_args = Vec::with_capacity(mir_args.len());
+                let label = format!("Math.{method}");
                 for (index, (arg, arg_mir)) in args.iter().zip(mir_args).enumerate() {
                     let Some(coerced) =
-                        self.coerce_math_arg_to_f64(arg, arg_mir, method, index, types, ctx)
+                        self.coerce_math_arg_to_f64(arg, arg_mir, &label, index, types, ctx)
                     else {
                         return Some(MirExpr::Unit);
                     };

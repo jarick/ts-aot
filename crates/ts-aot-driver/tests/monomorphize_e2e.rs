@@ -629,7 +629,7 @@ fn main() {
     assert!(!rust.contains("__generic"), "got:\n{rust}");
     let norm = normalize_rust(&rust);
     assert!(
-        norm.contains("Vec<'a, i64>"),
+        norm.contains("Array<'a, i64>"),
         "the array element must specialize from its elements; got:\n{rust}"
     );
     check_generated_crate("coalesce_array_element", &rust);
@@ -663,7 +663,7 @@ fn main() {
     assert!(!rust.contains("__generic"), "got:\n{rust}");
     let norm = normalize_rust(&rust);
     assert!(
-        norm.contains("Vec<'a, f64>"),
+        norm.contains("Array<'a, f64>"),
         "the annotation must keep the element type concrete; got:\n{rust}"
     );
     check_generated_crate("coalesce_array_element_annotated", &rust);
@@ -2076,7 +2076,7 @@ fn main() {
     let rust = rust_of(SOURCE);
     let norm = normalize_rust(&rust);
     assert!(
-        norm.contains("Vec<'a, Option<f64>>"),
+        norm.contains("Array<'a, Option<f64>>"),
         "the array element type must be the `??` result `Option<f64>`, not the frontend's stale \
          `f64`; got:\n{rust}"
     );
@@ -2154,7 +2154,7 @@ fn main() {
     let rust = rust_of(SOURCE);
     let norm = normalize_rust(&rust);
     assert!(
-        norm.contains("Vec<'a, Option<f64>>"),
+        norm.contains("Array<'a, Option<f64>>"),
         "a container nested in a call argument must still carry the `??` result `Option<f64>`; \
          got:\n{rust}"
     );

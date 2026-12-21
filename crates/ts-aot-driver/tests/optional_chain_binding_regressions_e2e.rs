@@ -388,16 +388,19 @@ fn main() {
     assert_eq!(chain_receiver_guard::runLocal(&ctx), 1010.0);
     assert_eq!(chain_receiver_guard::runParam(&ctx, None), 0.0);
     assert_eq!(chain_receiver_guard::runParam(&ctx, Some(chain_receiver_guard::K {})), 1010.0);
-    let absent = ts_aot_runtime::bumpalo::vec![in ctx.arena; None];
+    let absent: ts_aot_runtime::Array<'_, Option<chain_receiver_guard::K>> =
+        ts_aot_runtime::Array::from_slice(&ctx, &[None]);
     assert_eq!(chain_receiver_guard::runArray(&ctx, absent), 0.0);
-    let empty = ts_aot_runtime::bumpalo::collections::Vec::new_in(ctx.arena);
+    let empty: ts_aot_runtime::Array<'_, Option<chain_receiver_guard::K>> =
+        ts_aot_runtime::Array::from_slice(&ctx, &[]);
     assert_eq!(
         chain_receiver_guard::runArray(&ctx, empty),
         0.0,
         "an empty array must yield `undefined` through the optional chain instead of panicking \
          with an out-of-bounds index"
     );
-    let present = ts_aot_runtime::bumpalo::vec![in ctx.arena; Some(chain_receiver_guard::K {})];
+    let present: ts_aot_runtime::Array<'_, Option<chain_receiver_guard::K>> =
+        ts_aot_runtime::Array::from_slice(&ctx, &[Some(chain_receiver_guard::K {})]);
     assert_eq!(chain_receiver_guard::runArray(&ctx, present), 1010.0);
     let h = chain_receiver_guard::H {
         k: ::std::rc::Rc::new(::core::cell::RefCell::new(None)),

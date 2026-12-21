@@ -40,7 +40,9 @@ fn from_units(v: Vec<u16>) -> JsString<'static> {
 fn array_from_string(s: &JsString<'_>) -> Vec<JsString<'static>> {
     with_ctx(|ctx| {
         __ts_aot_array_from_string(ctx, s)
-            .into_iter()
+            .contents()
+            .iter()
+            .copied()
             .map(leak)
             .collect()
     })
@@ -448,7 +450,7 @@ fn runtime_array_is_array_returns_false_for_non_vec() {
 fn runtime_array_create_with_len_zero_returns_empty_vec() {
     with_ctx(|ctx| {
         let v = __ts_aot_array_create_with_len::<i64>(ctx, 0);
-        assert_eq!(v.as_slice(), [] as [i64; 0]);
+        assert_eq!(v.contents().as_slice(), [] as [i64; 0]);
         assert_f64_exact(__ts_aot_array_len(&v), 0.0);
     });
 }
@@ -458,9 +460,9 @@ fn runtime_array_create_with_len_fills_with_default() {
     with_ctx(|ctx| {
         let v = __ts_aot_array_create_with_len::<i64>(ctx, 3);
         assert_f64_exact(__ts_aot_array_len(&v), 3.0);
-        assert_eq!(v.as_slice(), &[0, 0, 0]);
+        assert_eq!(v.contents().as_slice(), &[0, 0, 0]);
         let s = __ts_aot_array_create_with_len::<String>(ctx, 2);
-        assert_eq!(s.as_slice(), &[String::new(), String::new()]);
+        assert_eq!(s.contents().as_slice(), &[String::new(), String::new()]);
     });
 }
 
@@ -519,12 +521,15 @@ fn runtime_array_from_clones_source_vec() {
     with_ctx(|ctx| {
         let src = [1_i64, 2, 3];
         let dst = __ts_aot_array_from(ctx, &src);
-        assert_eq!(dst.as_slice(), src);
+        assert_eq!(dst.contents().as_slice(), src);
         assert_f64_exact(__ts_aot_array_len(&src), 3.0);
         assert_f64_exact(__ts_aot_array_len(&dst), 3.0);
         let str_vec: Vec<String> = vec!["a".to_owned(), "b".to_owned()];
         let str_dst = __ts_aot_array_from(ctx, &str_vec);
-        assert_eq!(str_dst.as_slice(), &["a".to_owned(), "b".to_owned()]);
+        assert_eq!(
+            str_dst.contents().as_slice(),
+            &["a".to_owned(), "b".to_owned()]
+        );
     });
 }
 
@@ -572,12 +577,15 @@ fn runtime_array_from_mapped_applies_function_to_each_element() {
     with_ctx(|ctx| {
         let src = [1_i64, 2, 3];
         let doubled = __ts_aot_array_from_mapped(ctx, &src, |x, _i| x * 2);
-        assert_eq!(doubled.as_slice(), &[2, 4, 6]);
+        assert_eq!(doubled.contents().as_slice(), &[2, 4, 6]);
         let neg = __ts_aot_array_from_mapped(ctx, &src, |x, _i| -x);
-        assert_eq!(neg.as_slice(), &[-1, -2, -3]);
+        assert_eq!(neg.contents().as_slice(), &[-1, -2, -3]);
         let str_src = ["a".to_owned(), "b".to_owned()];
         let upper = __ts_aot_array_from_mapped(ctx, &str_src, |s, _i| s.to_uppercase());
-        assert_eq!(upper.as_slice(), &["A".to_owned(), "B".to_owned()]);
+        assert_eq!(
+            upper.contents().as_slice(),
+            &["A".to_owned(), "B".to_owned()]
+        );
     });
 }
 
@@ -586,11 +594,11 @@ fn runtime_array_from_mapped_passes_zero_based_index_to_mapper() {
     with_ctx(|ctx| {
         let src = [10_i64, 20, 30];
         let with_index = __ts_aot_array_from_mapped(ctx, &src, |x, i| x + i);
-        assert_eq!(with_index.as_slice(), &[10, 21, 32]);
+        assert_eq!(with_index.contents().as_slice(), &[10, 21, 32]);
         let only_index = __ts_aot_array_from_mapped(ctx, &src, |_x, i| i);
-        assert_eq!(only_index.as_slice(), &[0, 1, 2]);
+        assert_eq!(only_index.contents().as_slice(), &[0, 1, 2]);
         let empty = __ts_aot_array_from_mapped::<i64, i64, _>(ctx, &[], |_x, i| i * 10);
-        assert_eq!(empty.as_slice(), [] as [i64; 0]);
+        assert_eq!(empty.contents().as_slice(), [] as [i64; 0]);
     });
 }
 
@@ -598,13 +606,13 @@ fn runtime_array_from_mapped_passes_zero_based_index_to_mapper() {
 fn runtime_array_from_length_mapped_calls_mapfn_with_index() {
     with_ctx(|ctx| {
         let result = __ts_aot_array_from_length_mapped::<i64, i64, _>(ctx, 3, |_v, i| i * 2);
-        assert_eq!(result.as_slice(), &[0, 2, 4]);
+        assert_eq!(result.contents().as_slice(), &[0, 2, 4]);
         let empty = __ts_aot_array_from_length_mapped::<i64, i64, _>(ctx, 0, |_v, _i| 99);
-        assert_eq!(empty.as_slice(), [] as [i64; 0]);
+        assert_eq!(empty.contents().as_slice(), [] as [i64; 0]);
         let str_result =
             __ts_aot_array_from_length_mapped::<(), String, _>(ctx, 2, |_v, i| format!("idx{i}"));
         assert_eq!(
-            str_result.as_slice(),
+            str_result.contents().as_slice(),
             &["idx0".to_owned(), "idx1".to_owned()]
         );
     });
@@ -640,7 +648,7 @@ fn runtime_array_from_mapped_accepts_fnmut_with_mutable_state() {
             x + counter
         });
         assert_eq!(
-            result.as_slice(),
+            result.contents().as_slice(),
             &[20, 50, 90],
             "FnMut closure must mutate captured state across calls (counter: 0->10->30->60, returns x+counter: 10+10=20, 20+30=50, 30+60=90)"
         );
@@ -656,7 +664,7 @@ fn runtime_array_from_length_mapped_accepts_fnmut_with_mutable_state() {
             counter
         });
         assert_eq!(
-            result.as_slice(),
+            result.contents().as_slice(),
             &[1, 2, 3],
             "FnMut closure must mutate captured state across calls (counter: 0->1->2->3)"
         );

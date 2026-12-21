@@ -6,15 +6,15 @@ use super::super::literals::{
 use super::super::types::emit_type_id_with_ctx;
 use super::binary::{emit_binary_expr, emit_cast_expr, emit_unary_expr, optional_chain_map_arm};
 use super::call::{emit_array_slice_arg, emit_call_expr, emit_indirect_call_expr};
-use super::coerce::emit_float;
+use super::coerce::{array_copy_option_tokens, array_copy_tokens, emit_float};
 use super::equality_optional::emit_typeof;
 use super::expr_ops::{
     emit_await_expr, emit_is_some_expr, emit_unwrap_optional_expr, emit_yield_expr,
 };
 use super::globals::{emit_global_access, is_owned_global};
 use super::helpers::{
-    canonical_array_index, is_copy_type, is_float_type, is_integer_type, optional_chain_inner_ty,
-    read_array_index, struct_field_decl_ty, value_ty,
+    array_element_type, canonical_array_index, is_array_like_owner, is_copy_type, is_float_type,
+    is_integer_type, optional_chain_inner_ty, read_array_index, struct_field_decl_ty, value_ty,
 };
 use super::place::expr_base_ty;
 use super::self_env::emit_closure_expr;
@@ -100,9 +100,10 @@ pub(super) fn emit_expr(
                     quote!(ts_aot_runtime::JsString::from(#lit))
                 })
                 .collect();
-            Ok(quote!(
+            Ok(quote!(ts_aot_runtime::__ts_aot_array_create(
+                __ctx,
                 ts_aot_runtime::bumpalo::vec![in __ctx.arena; #(#cooked_lits),*]
-            ))
+            )))
         }
         MirExpr::RegExp { pattern, flags, .. } => {
             let pattern_lit = Literal::string(pattern);
@@ -155,6 +156,19 @@ pub(super) fn emit_exprs(
         .collect()
 }
 
+fn field_read_tokens(
+    base: &TokenStream,
+    field: &proc_macro2::Ident,
+    field_ty: Option<ts_aot_core::TypeId>,
+    emit_env: &EmitEnv,
+) -> TokenStream {
+    if let Some(Type::Array { .. }) = field_ty.and_then(|ty| emit_env.types.resolve(ty)) {
+        quote!(ts_aot_runtime::__ts_aot_array_copy(__ctx, &*#base.#field.borrow()))
+    } else {
+        quote!(#base.#field.borrow().clone())
+    }
+}
+
 fn emit_field_expr(
     expr: &MirExpr,
     ctx: &EmitCtx,
@@ -185,7 +199,7 @@ fn emit_field_expr(
         let field_id = *field;
         let field_ty = struct_field_decl_ty(emit_env, struct_id, field_id);
         let field = ctx.struct_field_ident(struct_id, field_id);
-        let access = quote!(o.#field.borrow().clone());
+        let access = field_read_tokens(&quote!(o), &field, field_ty, emit_env);
         if let Some(field_ty) = field_ty
             && matches!(
                 types.resolve(field_ty),
@@ -251,15 +265,16 @@ fn emit_field_expr(
         .ok_or(BackendError::NotImplemented(
             "field access: base is not a struct",
         ))?;
+    let field_ty = struct_field_decl_ty(emit_env, struct_id, *field);
     let field = ctx.struct_field_ident(struct_id, *field);
     if let MirExpr::Local(id) = base.as_ref()
         && let Some(acc) = body_ctx.shared_access_for_local(*id)
         && let Some(borrowed) = shared_borrow_tokens(&acc)
     {
-        return Ok(quote!(#borrowed.#field.borrow().clone()));
+        return Ok(field_read_tokens(&borrowed, &field, field_ty, emit_env));
     }
     let base = emit_expr(base, ctx, emit_env, body_ctx)?;
-    Ok(quote!(#base.#field.borrow().clone()))
+    Ok(field_read_tokens(&base, &field, field_ty, emit_env))
 }
 
 fn optional_array_element_ty(
@@ -275,6 +290,29 @@ fn optional_array_element_ty(
         },
         _ => None,
     }
+}
+
+fn emit_checked_array_read(
+    base: &MirExpr,
+    expr: &MirExpr,
+    array: &TokenStream,
+    index: &TokenStream,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<Option<TokenStream>, BackendError> {
+    if !is_array_like_owner(base, ctx, emit_env, body_ctx) {
+        return Ok(None);
+    }
+    let Some(element_ty) = array_element_type(base, expr, ctx, emit_env, body_ctx) else {
+        return Err(BackendError::NotImplemented(
+            "array index read: the element type is unresolved",
+        ));
+    };
+    let element = emit_type_id_with_ctx(element_ty, emit_env, ctx);
+    ctx.mark_runtime_used();
+    let read = quote!(__ts_aot_array_read::<#element>(#array, #index as i64));
+    Ok(Some(array_copy_tokens(element_ty, read, emit_env.types)))
 }
 
 fn emit_index_expr(
@@ -318,8 +356,8 @@ fn emit_index_expr(
                 Some(Type::Array { element }) => Some(*element),
                 _ => None,
             });
-        let access = if element_ty.is_some_and(|ty| !is_copy_type(types, ty)) {
-            quote!(o.get(#array_index as usize).cloned())
+        let access = if let Some(ty) = element_ty {
+            array_copy_option_tokens(ty, quote!(o.get(#array_index as i64)), types)
         } else {
             quote!(o.get(#array_index as usize).copied())
         };
@@ -360,10 +398,15 @@ fn emit_index_expr(
     {
         if let Some(element) = optional_array_element_ty(base, ctx, emit_env, body_ctx) {
             let element_ty = emit_type_id_with_ctx(element, emit_env, ctx);
+            let read = array_copy_option_tokens(
+                element,
+                quote!(__ts_aot_array_get::<#element_ty>(__ts_array, __ts_index)),
+                types,
+            );
             return Ok(quote!(match #borrowed {
                 Some(__ts_array) => {
                     let __ts_index = #array_index as i64;
-                    __ts_aot_array_get::<#element_ty>(__ts_array, __ts_index)
+                    #read
                 }
                 None => {
                     let _ = #array_index;
@@ -377,10 +420,26 @@ fn emit_index_expr(
             && matches!(types.resolve(read_ty), Some(Type::Optional { .. }))
         {
             let element_ty = emit_type_id_with_ctx(read_ty, emit_env, ctx);
-            return Ok(quote!(__ts_aot_array_get_or_default::<#element_ty>(
-                #borrowed,
-                #array_index as i64
-            )));
+            let read = array_copy_tokens(
+                read_ty,
+                quote!(__ts_aot_array_get_or_default::<#element_ty>(
+                    #borrowed,
+                    #array_index as i64
+                )),
+                types,
+            );
+            return Ok(read);
+        }
+        if let Some(read) = emit_checked_array_read(
+            base,
+            expr,
+            &quote!(#borrowed),
+            &quote!(#strict_array_index),
+            ctx,
+            emit_env,
+            body_ctx,
+        )? {
+            return Ok(read);
         }
         return Ok(quote!(#borrowed[#strict_array_index as usize].clone()));
     }
@@ -390,10 +449,15 @@ fn emit_index_expr(
         if let Some(element) = optional_array_element_ty(base, ctx, emit_env, body_ctx) {
             let element_ty = emit_type_id_with_ctx(element, emit_env, ctx);
             let base = emit_expr(base, ctx, emit_env, body_ctx)?;
+            let read = array_copy_option_tokens(
+                element,
+                quote!(__ts_aot_array_get::<#element_ty>(__ts_array, __ts_index)),
+                types,
+            );
             return Ok(quote!(match &#base {
                 Some(__ts_array) => {
                     let __ts_index = #array_index as i64;
-                    __ts_aot_array_get::<#element_ty>(__ts_array, __ts_index)
+                    #read
                 }
                 None => {
                     let _ = #array_index;
@@ -405,29 +469,59 @@ fn emit_index_expr(
         }
         let element_ty = emit_type_id_with_ctx(read_ty, emit_env, ctx);
         let base = emit_array_slice_arg(base, ctx, emit_env, body_ctx)?;
-        return Ok(quote!(__ts_aot_array_get_or_default::<#element_ty>(
-            #base,
-            #array_index as i64
-        )));
+        let read = array_copy_tokens(
+            read_ty,
+            quote!(__ts_aot_array_get_or_default::<#element_ty>(
+                #base,
+                #array_index as i64
+            )),
+            types,
+        );
+        return Ok(read);
     }
     if let MirExpr::Global(base_name) = base.as_ref()
         && is_owned_global(base_name, ctx, emit_env)
     {
-        let base = emit_global_access(base_name, ctx, emit_env, body_ctx, false);
+        let global = emit_global_access(base_name, ctx, emit_env, body_ctx, false);
+        if let Some(read) = emit_checked_array_read(
+            base,
+            expr,
+            &global,
+            &quote!(__ts_index),
+            ctx,
+            emit_env,
+            body_ctx,
+        )? {
+            return Ok(quote!({
+                let __ts_index = #strict_array_index as i64;
+                #read
+            }));
+        }
         if expr
             .ty()
             .is_some_and(|ty| !is_copy_type(emit_env.types, ty))
         {
             return Ok(quote!({
                 let __ts_index = #strict_array_index as usize;
-                (#base)[__ts_index].clone()
+                (#global)[__ts_index].clone()
             }));
         }
         return Ok(quote!({
             let __ts_index = #strict_array_index as usize;
-            (#base)[__ts_index]
+            (#global)[__ts_index]
         }));
     }
-    let base = emit_expr(base, ctx, emit_env, body_ctx)?;
-    Ok(quote!(#base[#strict_array_index as usize]))
+    let base_tokens = emit_expr(base, ctx, emit_env, body_ctx)?;
+    if let Some(read) = emit_checked_array_read(
+        base,
+        expr,
+        &quote!(&(#base_tokens)),
+        &quote!(#strict_array_index),
+        ctx,
+        emit_env,
+        body_ctx,
+    )? {
+        return Ok(read);
+    }
+    Ok(quote!(#base_tokens[#strict_array_index as usize]))
 }

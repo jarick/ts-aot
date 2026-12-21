@@ -1,10 +1,10 @@
 mod core;
 pub mod infer;
-mod substitute;
+pub(crate) mod substitute;
 mod substitute_decl;
 mod substitute_expr;
 mod substitute_stmt;
-mod substitute_ty;
+pub(crate) mod substitute_ty;
 
 #[cfg(test)]
 mod infer_tests;

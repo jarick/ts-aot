@@ -302,6 +302,17 @@ pub fn __ts_aot_bigint_neg(value: &BigIntHandle) -> BigIntHandle {
 }
 
 #[must_use]
+pub fn __ts_aot_bigint_pow(lhs: &BigIntHandle, rhs: &BigIntHandle) -> BigIntHandle {
+    if rhs.value().sign() == num_bigint::Sign::Minus {
+        __ts_aot_throw("RangeError: Exponent must be positive".to_string())
+    }
+    let Some(exponent) = rhs.value().to_u32() else {
+        __ts_aot_throw("RangeError: BigInt exponent is too large".to_string())
+    };
+    BigIntHandle::from_bigint(lhs.value().pow(exponent))
+}
+
+#[must_use]
 pub fn __ts_aot_bigint_not(value: &BigIntHandle) -> BigIntHandle {
     BigIntHandle::from_bigint(!value.value())
 }

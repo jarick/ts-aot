@@ -17,6 +17,7 @@ fn optional_fn_value_call_dispatches_through_the_fn_call_helper() {
         optional: vec![false],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
     let opt_fn_ty = types.intern(&Type::Optional {
         inner: fn_ty,
@@ -34,6 +35,7 @@ fn optional_fn_value_call_dispatches_through_the_fn_call_helper() {
         id: LocalId::from_raw(0),
         name: Atom::from("x"),
         ty: i64_ty,
+        rest: false,
     }];
 
     let callee_local = LocalId::from_raw(0);
@@ -46,6 +48,7 @@ fn optional_fn_value_call_dispatches_through_the_fn_call_helper() {
         id: callee_local,
         name: Atom::from("f"),
         ty: opt_fn_ty,
+        rest: false,
     }];
     caller.body = MirBody {
         locals: vec![
@@ -111,6 +114,7 @@ fn optional_fn_value_call_coerces_and_pads_its_arguments() {
         optional: vec![false],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
     let opt_fn_ty = types.intern(&Type::Optional {
         inner: fn_ty,
@@ -128,6 +132,7 @@ fn optional_fn_value_call_coerces_and_pads_its_arguments() {
         id: LocalId::from_raw(0),
         name: Atom::from("x"),
         ty: i64_ty,
+        rest: false,
     }];
 
     let callee_local = LocalId::from_raw(0);
@@ -139,6 +144,7 @@ fn optional_fn_value_call_coerces_and_pads_its_arguments() {
         id: callee_local,
         name: Atom::from("f"),
         ty: opt_fn_ty,
+        rest: false,
     }];
     let int_arg = MirExpr::Int {
         value: 7,
@@ -211,11 +217,13 @@ fn async_mutating_method_call_is_run_or_polled_in_the_staged_block() {
             id: self_param,
             name: Atom::from("self"),
             ty: struct_ty,
+            rest: false,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: f64_ty,
+            rest: false,
         },
     ];
     method.body = MirBody {
@@ -240,6 +248,7 @@ fn async_mutating_method_call_is_run_or_polled_in_the_staged_block() {
         id: recv_param,
         name: Atom::from("c"),
         ty: struct_ty,
+        rest: false,
     }];
     run.body = MirBody {
         locals: Vec::new(),
@@ -310,11 +319,13 @@ fn sync_mutating_method_call_stays_a_direct_call() {
             id: self_param,
             name: Atom::from("self"),
             ty: struct_ty,
+            rest: false,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: f64_ty,
+            rest: false,
         },
     ];
     method.body = MirBody {
@@ -339,6 +350,7 @@ fn sync_mutating_method_call_stays_a_direct_call() {
         id: recv_param,
         name: Atom::from("c"),
         ty: struct_ty,
+        rest: false,
     }];
     run.body = MirBody {
         locals: Vec::new(),
@@ -417,11 +429,13 @@ fn optional_method_call_closure_parameter_avoids_source_binding_names() {
             id: self_param,
             name: Atom::from("self"),
             ty: struct_ty,
+            rest: false,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: f64_ty,
+            rest: false,
         },
     ];
     method.body = MirBody {
@@ -447,6 +461,7 @@ fn optional_method_call_closure_parameter_avoids_source_binding_names() {
         id: recv_param,
         name: Atom::from("e"),
         ty: opt_struct_ty,
+        rest: false,
     }];
     caller.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -613,12 +628,14 @@ fn function_typed_param_and_return_exclude_function_from_dispatch_table() {
         optional: vec![false],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
     let fn_return_ty = types.intern(&Type::Fn {
         params: vec![],
         optional: vec![],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
 
     let mut with_fn_param = empty_func("with_fn_param");
@@ -627,6 +644,7 @@ fn function_typed_param_and_return_exclude_function_from_dispatch_table() {
         id: LocalId::from_raw(0),
         name: Atom::from("cb"),
         ty: fn_param_ty,
+        rest: false,
     }];
 
     let mut with_fn_return = empty_func("with_fn_return");
@@ -636,6 +654,7 @@ fn function_typed_param_and_return_exclude_function_from_dispatch_table() {
         id: LocalId::from_raw(0),
         name: Atom::from("x"),
         ty: i64_ty,
+        rest: false,
     }];
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -667,6 +686,7 @@ fn function_typed_param_emits_fn_value_enum() {
         optional: vec![false],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
 
     let mut f = empty_func("take_fn");
@@ -675,6 +695,7 @@ fn function_typed_param_emits_fn_value_enum() {
         id: LocalId::from_raw(0),
         name: Atom::from("cb"),
         ty: fn_ty,
+        rest: false,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -699,6 +720,7 @@ fn function_typed_return_emits_fn_value_enum() {
         optional: vec![false],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
 
     let mut f = empty_func("make_fn");
@@ -727,6 +749,7 @@ fn fn_value_let_local_emits_enum() {
         optional: vec![],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
     let mut clos = empty_func("__ts_aot_closure_0");
     clos.id = FunctionId::from_raw(1);
@@ -783,6 +806,7 @@ fn fn_value_enum_and_call_helper_are_emitted() {
         optional: vec![false],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
 
     let mut callee = empty_func("add_one");
@@ -792,6 +816,7 @@ fn fn_value_enum_and_call_helper_are_emitted() {
         id: LocalId::from_raw(0),
         name: Atom::from("x"),
         ty: i64_ty,
+        rest: false,
     }];
 
     let mut invoker = empty_func("call_it");
@@ -801,6 +826,7 @@ fn fn_value_enum_and_call_helper_are_emitted() {
         id: LocalId::from_raw(0),
         name: Atom::from("cb"),
         ty: fn_ty,
+        rest: false,
     }];
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));

@@ -137,10 +137,16 @@ fn main() {
     let bump = Bump::new();
     let ctx = Ctx { arena: &bump, host: &host };
     use ::core::option::Option::{None, Some};
-    let empty = ts_aot_runtime::bumpalo::collections::Vec::new_in(ctx.arena);
+    let empty = ts_aot_runtime::__ts_aot_array_create::<Option<bound_index_chain::K>>(
+        &ctx,
+        ts_aot_runtime::bumpalo::collections::Vec::new_in(ctx.arena),
+    );
     assert_eq!(bound_index_chain::run(&ctx, empty.clone()), 0.0);
     assert_eq!(bound_index_chain::direct(&ctx, empty), 0.0);
-    let present = ts_aot_runtime::bumpalo::vec![in ctx.arena; Some(bound_index_chain::K {})];
+    let present = ts_aot_runtime::__ts_aot_array_create(
+        &ctx,
+        ts_aot_runtime::bumpalo::vec![in ctx.arena; Some(bound_index_chain::K {})],
+    );
     assert_eq!(bound_index_chain::run(&ctx, present.clone()), 5.0);
     assert_eq!(bound_index_chain::direct(&ctx, present), 5.0);
     println!("ok");
@@ -163,14 +169,18 @@ fn main() {
 }
 
 #[test]
-fn a_non_optional_element_array_still_indexes_unchecked() {
+fn a_non_optional_element_array_read_uses_the_checked_accessor() {
     const SOURCE: &str = "export function got(xs: number[]): number { const v = xs[0]; return v; }";
     let rust = rust_of(SOURCE);
     let norm = compact(&rust);
     assert!(
-        norm.contains("xs[0asusize]"),
-        "only `Optional`-element arrays take the checked accessor; a `number[]` read must stay a \
-         plain index; got:\n{rust}"
+        norm.contains("__ts_aot_array_read::<f64>(&(xs),0asi64)"),
+        "a `number[]` read cannot index unchecked: an out-of-range read must abort with a \
+         documented RangeError instead of an unexplained Rust index panic; got:\n{rust}"
+    );
+    assert!(
+        !norm.contains("xs[0asusize]"),
+        "the unchecked index must not remain for a non-optional element type; got:\n{rust}"
     );
 }
 
@@ -235,9 +245,15 @@ fn main() {
     let host = NoHost;
     let bump = Bump::new();
     let ctx = Ctx { arena: &bump, host: &host };
-    let empty = ts_aot_runtime::bumpalo::collections::Vec::new_in(ctx.arena);
+    let empty = ts_aot_runtime::__ts_aot_array_create::<f64>(
+        &ctx,
+        ts_aot_runtime::bumpalo::collections::Vec::new_in(ctx.arena),
+    );
     assert_eq!(mir_optional_element_read::got(&ctx, empty), 1.0);
-    let present = ts_aot_runtime::bumpalo::vec![in ctx.arena; 7.0];
+    let present = ts_aot_runtime::__ts_aot_array_create(
+        &ctx,
+        ts_aot_runtime::bumpalo::vec![in ctx.arena; 7.0],
+    );
     assert_eq!(mir_optional_element_read::got(&ctx, present), 2.0);
     println!("ok");
 }

@@ -71,10 +71,21 @@ fn a_runtime_argument_that_rebinds_the_global_forces_the_getter_to_snapshot_the_
         RUNTIME_ARG_INDEX_REBINDS_THE_GLOBAL,
         "1",
     );
+    let snapshot_at = norm
+        .find("ts_aot_runtime::__ts_aot_array_from(__ctx,&*::core::ptr::addr_of!(a))")
+        .unwrap_or_else(|| {
+            panic!(
+                "the index runs `rebind`, whose body reassigns `a`, so the getter must read a copy \
+                 of the original `a`; got:\n{norm}"
+            )
+        });
+    let index_at = norm
+        .find("rebind(__ctx,0.0,0.0)")
+        .unwrap_or_else(|| panic!("the index call must survive; got:\n{norm}"));
     assert!(
-        norm.contains("from_iter_in((*::core::ptr::addr_of!(a)).iter().cloned(),__ctx.arena)"),
-        "the index runs `rebind`, whose body reassigns `a`, so the getter must read a copy of the \
-         original `a`; got:\n{norm}"
+        snapshot_at < index_at,
+        "the getter must snapshot the original `a` into a fresh array before the index expression \
+         runs, because `rebind` reassigns `a`; got:\n{norm}"
     );
 }
 
@@ -86,7 +97,12 @@ fn a_runtime_argument_that_only_clears_an_element_still_sees_the_clear() {
         "-1",
     );
     assert!(
-        !norm.contains("from_iter_in"),
+        norm.contains("let__ts_array=unsafe{&*::core::ptr::addr_of!(a)};"),
+        "the index only writes an element of `a`, so the read must observe the live global rather \
+         than a snapshot taken before the index ran; got:\n{norm}"
+    );
+    assert!(
+        !norm.contains("__ts_aot_array_from(__ctx,&*::core::ptr::addr_of!(a))"),
         "the index only writes an element of `a`, so the read must observe the element it cleared \
          and must not work on a stale copy; got:\n{norm}"
     );

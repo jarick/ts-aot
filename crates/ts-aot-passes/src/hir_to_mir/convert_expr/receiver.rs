@@ -247,6 +247,56 @@ impl ExprConverter {
         MirExpr::Local(temp)
     }
 
+    pub(super) fn push_snapshot_read_guard(
+        &mut self,
+        snapshot: &MirExpr,
+        index: &MirExpr,
+        out: &mut Vec<MirStmt>,
+        types: &mut TypeTable,
+    ) {
+        let len_ty = types.intern(&Type::F64);
+        let bool_ty = types.intern(&Type::Bool);
+        let string_ty = types.intern(&Type::String);
+        let len = self.fresh_local();
+        self.push_temp_local(len, len_ty);
+        out.push(MirStmt::Runtime {
+            op: ts_aot_ir_mir::RuntimeOp::ArrayLen,
+            args: vec![snapshot.clone()],
+            dest: Some(len),
+            ty: len_ty,
+            target_ty: None,
+        });
+        let index_f64 = MirExpr::Cast {
+            expr: Box::new(index.clone()),
+            ty: len_ty,
+        };
+        let cond = MirExpr::Binary {
+            op: ts_aot_ir_mir::BinaryOp::Ge,
+            left: Box::new(index_f64),
+            right: Box::new(MirExpr::Local(len)),
+            ty: bool_ty,
+        };
+        let message = MirExpr::String {
+            id: Atom::from(
+                "RangeError: the array this read takes its receiver from was appended to by the \
+                 index expression and then reassigned, so the receiver snapshot the read uses \
+                 cannot hold the appended elements; read the elements into a local before the \
+                 index expression runs",
+            ),
+            ty: string_ty,
+        };
+        out.push(MirStmt::If {
+            cond,
+            then_block: MirBlock {
+                stmts: vec![MirStmt::Throw {
+                    error: message,
+                    error_ty: string_ty,
+                }],
+            },
+            else_block: None,
+        });
+    }
+
     pub(super) fn snapshot_receiver_before_index(
         &mut self,
         receiver: MirExpr,
@@ -256,7 +306,8 @@ impl ExprConverter {
         out: &mut Vec<MirStmt>,
         types: &mut TypeTable,
         ctx: &mut PassContext,
-    ) -> (MirExpr, bool) {
+    ) -> (MirExpr, bool, bool) {
+        let receiver_is_global = matches!(receiver, MirExpr::Global(_));
         let is_place = receiver_path(&receiver).is_some();
         let rebinds = match receiver_path(&receiver) {
             Some(path) => {
@@ -268,7 +319,7 @@ impl ExprConverter {
             None => !out[checkpoint..].is_empty(),
         };
         if !rebinds {
-            return (receiver, is_place);
+            return (receiver, is_place, false);
         }
         if is_place && self.index_key_may_lose_element_writes(owner, index, types) {
             ctx.error(
@@ -316,6 +367,6 @@ impl ExprConverter {
                 );
             }
         }
-        (MirExpr::Local(temp), false)
+        (MirExpr::Local(temp), false, !receiver_is_global)
     }
 }

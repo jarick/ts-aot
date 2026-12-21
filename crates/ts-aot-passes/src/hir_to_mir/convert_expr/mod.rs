@@ -313,15 +313,27 @@ impl ExprConverter {
                 } else {
                     *ty
                 };
+                let owner_mir = self.convert_expr(
+                    owner,
+                    out,
+                    shared_struct_ids,
+                    shared_next_struct,
+                    types,
+                    ctx,
+                );
+                let owner_mir = match types.resolve(owner.ty()) {
+                    Some(Type::Optional { inner, .. })
+                        if !matches!(owner.as_ref(), HirExpr::OptionalChain { .. }) =>
+                    {
+                        MirExpr::UnwrapOptional {
+                            expr: Box::new(owner_mir),
+                            ty: *inner,
+                        }
+                    }
+                    _ => owner_mir,
+                };
                 MirExpr::Field {
-                    base: Box::new(self.convert_expr(
-                        owner,
-                        out,
-                        shared_struct_ids,
-                        shared_next_struct,
-                        types,
-                        ctx,
-                    )),
+                    base: Box::new(owner_mir),
                     field: resolved_field,
                     ty: field_ty,
                 }
@@ -383,10 +395,15 @@ impl ExprConverter {
                         ctx,
                     )
                 };
-                let (owner_mir, materialize_index) = self.snapshot_receiver_before_index(
-                    owner_mir, owner, index, checkpoint, out, types, ctx,
-                );
-                let index_mir = if materialize_index && !matches!(owner_mir, MirExpr::Global(_)) {
+                let (owner_mir, materialize_index, guard_snapshot) = self
+                    .snapshot_receiver_before_index(
+                        owner_mir, owner, index, checkpoint, out, types, ctx,
+                    );
+                let index_mir = if guard_snapshot {
+                    let index_mir = self.materialize_index_if_needed(index_mir, out, types);
+                    self.push_snapshot_read_guard(&owner_mir, &index_mir, out, types);
+                    index_mir
+                } else if materialize_index && !matches!(owner_mir, MirExpr::Global(_)) {
                     self.materialize_index_if_needed(index_mir, out, types)
                 } else {
                     index_mir

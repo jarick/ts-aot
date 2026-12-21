@@ -85,13 +85,14 @@ impl SkeletonBuilder {
     pub(crate) fn build_params_and_locals(
         &mut self,
         senv: &mut SkeletonEnv,
-        items: &[FormalParameter<'_>],
+        params: &FormalParameters<'_>,
         first_param_index: u32,
         type_param_map: Option<&TypeParamMap>,
         hints: Option<&crate::param_infer::ParamHints>,
         scope: Option<&crate::scope::BodyScope>,
     ) -> (Vec<HirParam>, Vec<(Atom, TypeId, HirExpr)>) {
-        let mut params = Vec::with_capacity(items.len());
+        let items = &params.items;
+        let mut params_out = Vec::with_capacity(items.len() + usize::from(params.rest.is_some()));
         let mut extra_locals: Vec<(Atom, TypeId, HirExpr)> = Vec::new();
         for (offset, param) in items.iter().enumerate() {
             let ty = self.resolve_param_ty(senv, param, type_param_map, hints, scope);
@@ -116,27 +117,30 @@ impl SkeletonBuilder {
                     ));
                 }
                 let abi_ty = wrap_optional_param(senv.types, ty);
-                params.push(HirParam {
+                params_out.push(HirParam {
                     id: LocalId::from_raw(index),
                     name: default_name
                         .clone()
                         .map_or_else(|| Atom::from("_"), Atom::from),
                     ty: abi_ty,
                     optional: true,
+                    rest: false,
                 });
             } else if let Some(name) = name {
-                params.push(HirParam {
+                params_out.push(HirParam {
                     id: LocalId::from_raw(index),
                     name: Atom::from(name),
                     ty,
                     optional: param.optional,
+                    rest: false,
                 });
             } else {
-                params.push(HirParam {
+                params_out.push(HirParam {
                     id: LocalId::from_raw(index),
                     name: Atom::from("_"),
                     ty,
                     optional: param.optional,
+                    rest: false,
                 });
                 let span = core_span_from_oxc(param.span);
                 let base = HirExpr::Local {
@@ -147,7 +151,79 @@ impl SkeletonBuilder {
                 destructure(senv, &param.pattern, &base, ty, span, &mut extra_locals);
             }
         }
-        (params, extra_locals)
+        if let Some(rest) = &params.rest {
+            let offset = u32::try_from(items.len()).unwrap_or(u32::MAX);
+            let index = first_param_index.saturating_add(offset);
+            let ty = self.resolve_rest_param_ty(senv, rest, type_param_map, scope);
+            let name = if let BindingPattern::BindingIdentifier(id) = &rest.rest.argument {
+                Atom::from(id.name.as_str())
+            } else {
+                senv.report_unsupported(
+                    "E0500",
+                    "a destructured rest parameter (`...{a}` or `...[a]`) is not supported in \
+                     this AOT target; bind a plain name and destructure the array in the body",
+                    rest.span,
+                );
+                Atom::from("_")
+            };
+            params_out.push(HirParam {
+                id: LocalId::from_raw(index),
+                name,
+                ty,
+                optional: false,
+                rest: true,
+            });
+        }
+        (params_out, extra_locals)
+    }
+
+    fn resolve_rest_param_ty(
+        &mut self,
+        senv: &mut SkeletonEnv,
+        rest: &oxc_ast::ast::FormalParameterRest<'_>,
+        type_param_map: Option<&TypeParamMap>,
+        scope: Option<&crate::scope::BodyScope>,
+    ) -> TypeId {
+        if rest.type_annotation.is_none() {
+            let subject = match binding_pattern_name(&rest.rest.argument) {
+                Some(name) => format!("rest parameter `{name}`"),
+                None => "rest parameter".to_string(),
+            };
+            senv.diagnostics.push(Diagnostic::error(
+                "E0405",
+                format!(
+                    "{subject} has no type annotation; strict AOT mode requires an explicit array \
+                     type (`...rest: T[]`)"
+                ),
+                core_span_from_oxc(rest.span),
+            ));
+            return senv.error_ty();
+        }
+        let ann = rest.type_annotation.as_deref();
+        let ty = match type_param_map {
+            Some(map) => self.resolve_ts_type_from_annotation_with_params_in_scope(
+                senv,
+                ann,
+                Some(map),
+                scope,
+            ),
+            None => self.resolve_ts_type_from_annotation_in_scope(senv, ann, scope),
+        };
+        let annotated_is_array = matches!(
+            senv.types.resolve(ty),
+            Some(Type::Array { .. } | Type::Error)
+        );
+        if annotated_is_array {
+            ty
+        } else {
+            senv.diagnostics.push(Diagnostic::error(
+                "E0405",
+                "a rest parameter must be declared with an array type (`...rest: T[]`); the \
+                 remaining arguments are collected into that array",
+                core_span_from_oxc(rest.span),
+            ));
+            senv.error_ty()
+        }
     }
 
     fn resolve_param_ty(

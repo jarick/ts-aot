@@ -117,6 +117,7 @@ pub(super) fn emit_numbers_runtime_call(
         | RuntimeOp::BigIntXor
         | RuntimeOp::BigIntShl
         | RuntimeOp::BigIntShr
+        | RuntimeOp::BigIntPow
         | RuntimeOp::BigIntLt
         | RuntimeOp::BigIntLe
         | RuntimeOp::BigIntGt

@@ -728,6 +728,7 @@ fn lower_generators_supports_params() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("n"),
             ty: i64_ty,
+            rest: false,
         }],
         ret: i64_ty,
         throws: None,
@@ -770,6 +771,7 @@ fn lower_generators_accepts_throw_inside_nested_closure() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("__p"),
             ty: i64_ty,
+            rest: false,
         }],
         captures: Vec::new(),
         body: vec![HirStmt::Throw {
@@ -1689,6 +1691,7 @@ fn propagate_generator_types_resolves_namespace_scoped_next() {
                 ty: i64_ty,
                 init: Some(constructor_call),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Expr { expr: next_call },
             HirStmt::Return {
@@ -1830,6 +1833,7 @@ fn propagate_generator_types_resolves_bare_name_global_call_in_namespace() {
                 ty: i64_ty,
                 init: Some(bare_constructor_call),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Expr { expr: next_call },
             HirStmt::Return {
@@ -2022,6 +2026,7 @@ fn propagate_generator_types_does_not_shadow_root_generator_with_namespace_plain
                 ty: i64_ty,
                 init: Some(bare_gen_call),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Return {
                 value: Some(HirExpr::Local {
@@ -2251,6 +2256,7 @@ fn propagate_generator_types_qualifier_does_not_shadow_root_generator_with_names
                 ty: i64_ty,
                 init: Some(qualified_gen_call),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Return {
                 value: Some(HirExpr::Local {
@@ -2408,6 +2414,7 @@ fn propagate_generator_types_resolves_root_generator_bare_from_namespace_without
                 ty: i64_ty,
                 init: Some(bare_gen_call),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Expr { expr: next_call },
             HirStmt::Return {
@@ -2571,6 +2578,7 @@ fn propagate_generator_types_skips_root_generator_shadowed_by_namespaced_global(
                 ty: i64_ty,
                 init: Some(bare_gen_call),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Return {
                 value: Some(HirExpr::Local {
@@ -2595,6 +2603,7 @@ fn propagate_generator_types_skips_root_generator_shadowed_by_namespaced_global(
                 name: Atom::from("gen"),
                 ty: i64_ty,
                 init: Some(HirExpr::Int(5, Span::default())),
+                inferred: false,
             },
             HirDecl::Function(main_fn),
         ],
@@ -2750,6 +2759,7 @@ fn propagate_generator_types_skips_outer_generator_shadowed_by_inner_namespace_n
                 ty: i64_ty,
                 init: Some(bare_gen_call),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Return {
                 value: Some(HirExpr::Local {
@@ -2937,6 +2947,7 @@ fn propagate_generator_types_does_not_reassign_closure_local_sharing_outer_local
         ty: i64_ty,
         init: Some(gen_call),
         narrowed: false,
+        inferred: true,
     };
 
     let closure_body_g_let = HirStmt::Let {
@@ -2945,6 +2956,7 @@ fn propagate_generator_types_does_not_reassign_closure_local_sharing_outer_local
         ty: i64_ty,
         init: Some(HirExpr::Int(42, Span::default())),
         narrowed: false,
+        inferred: true,
     };
 
     let closure_body_g_return = HirStmt::Return {
@@ -3165,6 +3177,7 @@ fn lower_generators_rejects_generator_nested_inside_global_closure_init() {
         name: Atom::from("f"),
         ty: unit_ty,
         init: Some(global_closure),
+        inferred: false,
     });
     hir.declarations.push(HirDecl::Function(HirFunction {
         name: Atom::from("main"),

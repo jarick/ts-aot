@@ -314,11 +314,17 @@ impl SkeletonBuilder {
             Declaration::VariableDeclaration(v) => {
                 self.handle_variable_declaration(senv, v);
             }
-            Declaration::TSModuleDeclaration(_) | Declaration::TSGlobalDeclaration(_) => {
+            Declaration::TSModuleDeclaration(ns) => {
+                if let Some(decl) = self.build_namespace_declaration(senv, ns) {
+                    senv.program.push_decl(decl);
+                }
+            }
+            Declaration::TSGlobalDeclaration(g) => {
                 senv.report_unsupported(
                     UNSUPPORTED_DECL_CODE,
-                    "declaration form is not supported by foundation pass",
-                    decl.span(),
+                    "a `declare global` block is type-only and emits no runtime object, so this \
+                     AOT target cannot lower it",
+                    g.span,
                 );
             }
             Declaration::TSImportEqualsDeclaration(_) => {
@@ -387,6 +393,20 @@ impl SkeletonBuilder {
                 }
                 self.handle_variable_declaration(senv, v);
             }
+            Declaration::TSModuleDeclaration(ns) => {
+                let name = match &ns.id {
+                    oxc_ast::ast::TSModuleDeclarationName::Identifier(id) => {
+                        Some(id.name.as_str().to_owned())
+                    }
+                    oxc_ast::ast::TSModuleDeclarationName::StringLiteral(_) => None,
+                };
+                if let Some(decl) = self.build_namespace_declaration(senv, ns) {
+                    senv.program.push_decl(decl);
+                }
+                if let Some(name) = name {
+                    senv.record_export(&name);
+                }
+            }
             _ => senv.report_unsupported(
                 UNSUPPORTED_DECL_CODE,
                 "exported declaration form is not supported",
@@ -395,7 +415,7 @@ impl SkeletonBuilder {
         }
     }
 
-    fn build_function(
+    pub(crate) fn build_function(
         &mut self,
         senv: &mut SkeletonEnv,
         func: &Function<'_>,
@@ -452,7 +472,7 @@ impl SkeletonBuilder {
         );
         let (params, extra_locals) = self.build_params_and_locals(
             senv,
-            &func.params.items,
+            &func.params,
             0,
             Some(&type_param_map),
             Some(&hints),
@@ -663,6 +683,7 @@ impl SkeletonBuilder {
                             name: global.clone(),
                             ty: field_ty,
                             init: const_init,
+                            inferred: false,
                         });
                     }
                     if let Some(value) = module_init {
@@ -913,6 +934,7 @@ impl SkeletonBuilder {
             ty: int_ty,
             init: Some(HirExpr::Int(i128::from(tag), span)),
             narrowed: false,
+            inferred: true,
         });
     }
 
@@ -1288,6 +1310,7 @@ impl SkeletonBuilder {
                                     span: CoreSpan::new(0, 0),
                                 }),
                                 narrowed: false,
+                                inferred: true,
                             });
                         }
                         prefix.append(&mut method.body);
@@ -1302,6 +1325,7 @@ impl SkeletonBuilder {
                         name: param.clone(),
                         ty: capture.ty,
                         optional: false,
+                        rest: false,
                     });
                 }
                 self.pending_static_captures
@@ -1390,6 +1414,7 @@ impl SkeletonBuilder {
                 name: field_name.clone(),
                 ty: *binding_ty,
                 declare: false,
+                inferred: true,
             });
             field_inits.push((
                 field_name.clone(),
@@ -3305,6 +3330,7 @@ impl SkeletonBuilder {
                 optional: method.params.iter().map(|param| param.optional).collect(),
                 ret: method.ret,
                 err: None,
+                variadic: method.params.last().is_some_and(|param| param.rest),
             });
             methods.insert(
                 method.name.clone(),
@@ -3448,10 +3474,16 @@ impl SkeletonBuilder {
                     return None;
                 };
                 let ty = self.class_property_ty(senv, p, type_params, scope);
+                let ty = if p.optional {
+                    crate::util::with_undefined(senv.types, ty)
+                } else {
+                    ty
+                };
                 Some(HirField {
                     name,
                     ty,
                     declare: p.declare,
+                    inferred: p.type_annotation.is_none(),
                 })
             })
             .collect()
@@ -3677,7 +3709,7 @@ impl SkeletonBuilder {
         );
         let (method_params, extra_locals) = self.build_params_and_locals(
             senv,
-            &value.params.items,
+            &value.params,
             u32::from(needs_synthetic_this),
             Some(&combined_map),
             Some(&hints),
@@ -3690,6 +3722,7 @@ impl SkeletonBuilder {
                 name: Atom::from("this"),
                 ty: class_ty,
                 optional: false,
+                rest: false,
             });
         }
         params.extend(method_params);
@@ -3752,7 +3785,7 @@ impl SkeletonBuilder {
         }
     }
 
-    fn handle_type_alias(
+    pub(crate) fn handle_type_alias(
         &mut self,
         senv: &mut SkeletonEnv,
         a: &oxc_ast::ast::TSTypeAliasDeclaration<'_>,
@@ -3789,26 +3822,11 @@ impl SkeletonBuilder {
                 .map(|init_expr| self.walk_top_level_init(senv, init_expr));
             if declarator.type_annotation.is_none()
                 && matches!(senv.types.resolve(ty), None | Some(Type::Error))
+                && let Some(t) = init
+                    .as_ref()
+                    .and_then(|e| crate::skeleton::recover_init_ty(senv.program, senv.types, e))
             {
-                let inferred = init.as_ref().and_then(|e| match e {
-                    HirExpr::Int(value, _) => Some(senv.types.intern(
-                        &if ts_aot_core::integer_literal_needs_f64(*value) {
-                            Type::F64
-                        } else {
-                            Type::I64
-                        },
-                    )),
-                    HirExpr::Float(..) => Some(senv.types.intern(&Type::F64)),
-                    HirExpr::String(..) => Some(senv.types.intern(&Type::String)),
-                    HirExpr::Bool(..) => Some(senv.types.intern(&Type::Bool)),
-                    _ => e
-                        .has_static_type()
-                        .then(|| e.ty())
-                        .filter(|t| !matches!(senv.types.resolve(*t), None | Some(Type::Error))),
-                });
-                if let Some(t) = inferred {
-                    ty = t;
-                }
+                ty = t;
             }
             match v.kind {
                 oxc_ast::ast::VariableDeclarationKind::Let => {
@@ -3827,7 +3845,14 @@ impl SkeletonBuilder {
                     }
                 }
             }
-            self.emit_top_level_let(senv, name, ty, init, v.span);
+            self.emit_top_level_let(
+                senv,
+                name,
+                ty,
+                init,
+                v.span,
+                declarator.type_annotation.is_none(),
+            );
         }
     }
 
@@ -3838,6 +3863,7 @@ impl SkeletonBuilder {
         ty: TypeId,
         init: Option<HirExpr>,
         span: oxc_span::Span,
+        inferred: bool,
     ) {
         let mut ty = ty;
         let mut init = init;
@@ -3876,12 +3902,14 @@ impl SkeletonBuilder {
                     name,
                     ty,
                     init: Some(init_expr),
+                    inferred,
                 });
             } else if self.module {
                 senv.program.push_decl(HirDecl::Global {
                     name: name.clone(),
                     ty,
                     init: None,
+                    inferred,
                 });
                 let span = core_span_from_oxc(span);
                 let assign = HirExpr::Assignment {
@@ -3908,6 +3936,7 @@ impl SkeletonBuilder {
                 name,
                 ty,
                 init: None,
+                inferred,
             });
         }
     }
@@ -4044,10 +4073,11 @@ impl SkeletonBuilder {
         ann: Option<&oxc_ast::ast::TSTypeAnnotation<'_>>,
         scope: Option<&BodyScope>,
     ) -> TypeId {
+        let type_params = self.merged_type_params();
         self.resolve_ts_type_with_params_in_scope(
             senv,
             ann.map(|a| &a.type_annotation),
-            None,
+            type_params.as_ref(),
             scope,
             true,
         )
@@ -6214,7 +6244,7 @@ fn is_scalar_literal(element: &HirExpr) -> bool {
             | HirExpr::Int(..)
             | HirExpr::Float(..)
             | HirExpr::String(..)
-            | HirExpr::Template { .. }
+            | HirExpr::Template { tag: None, .. }
             | HirExpr::BigInt { .. }
             | HirExpr::Null(_)
             | HirExpr::Undefined(_)

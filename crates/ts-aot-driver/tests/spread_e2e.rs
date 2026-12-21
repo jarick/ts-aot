@@ -32,6 +32,25 @@ fn e2e_array_spread_emits_concat_call() {
     );
 }
 
+fn split_top_level_operands(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(inner[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(inner[start..].trim());
+    out
+}
+
 #[test]
 fn e2e_array_spread_with_multiple_sources_preserves_operand_sequence() {
     let out = compile(
@@ -54,11 +73,15 @@ fn e2e_array_spread_with_multiple_sources_preserves_operand_sequence() {
     let inner_end = after.find(']').expect("concat call must terminate with ]");
     let inner = &after[..inner_end];
     let inner = inner.trim_start();
-    let operands: Vec<&str> = inner.split(", ").collect();
+    let operands = split_top_level_operands(inner);
     let named_temps: Vec<&str> = operands
         .iter()
         .map(|op| {
             let op = op.strip_suffix(" . clone ()").unwrap_or(op);
+            let op = op
+                .strip_prefix("ts_aot_runtime::__ts_aot_array_copy (__ctx, & ")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .unwrap_or(op);
             if op.starts_with("__tmp") { "__tmp" } else { op }
         })
         .collect();

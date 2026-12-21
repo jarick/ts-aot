@@ -123,9 +123,10 @@ impl ExprConverter {
         full_args.push(receiver_mir);
         full_args.extend(converted_args);
         if op == RuntimeOp::StringIndexOf && full_args.len() == 2 {
+            let i64_ty = types.intern(&ts_aot_core::Type::I64);
             full_args.push(MirExpr::Int {
                 value: 0,
-                ty: TypeId::from_raw(0),
+                ty: i64_ty,
             });
         }
         let dest = self.fresh_local();

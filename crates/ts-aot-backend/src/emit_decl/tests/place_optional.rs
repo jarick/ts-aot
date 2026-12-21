@@ -1,5 +1,5 @@
 use super::super::{emit_decls, emit_function};
-use super::empty_func;
+use super::{empty_func, norm};
 use ts_aot_core::{Atom, FieldId, LocalId, ModuleId, StructId, Type, TypeTable, Visibility};
 use ts_aot_ir_mir::{
     MirBlock, MirBody, MirDecl, MirExpr, MirFieldDecl, MirLocalDecl, MirProgram, MirStmt,
@@ -267,7 +267,7 @@ fn optional_chain_index_with_optional_element_emits_and_then() {
     assert!(
         s.contains(
             "arr . as_ref () . and_then (| o | o . get (ts_aot_runtime :: \
-             __ts_aot_array_index_or_absent ((i) as f64) as usize) . copied () . flatten ())"
+             __ts_aot_array_index_or_absent ((i) as f64) as i64) . flatten ())"
         ),
         "an optional array element must be read through the checked `get` accessor (an \
          out-of-range index yields `undefined`) and must flatten to one `Option` via `and_then` \
@@ -327,9 +327,9 @@ fn optional_chain_index_with_optional_base_emits_as_ref_and_then() {
     assert!(
         s.contains(
             "arr . as_ref () . and_then (| o | o . get (ts_aot_runtime :: \
-             __ts_aot_array_index_or_absent ((i) as f64) as usize) . copied ())"
+             __ts_aot_array_index_or_absent ((i) as f64) as i64))"
         ),
-        "Optional base + Index must emit `arr.as_ref().and_then(|o| o.get(i as usize).copied())` \
+        "Optional base + Index must emit `arr.as_ref().and_then(|o| o.get(i as i64))` \
          — the index must be inside the closure, not on Option<&T> directly (which doesn't \
          compile), and the checked `get` accessor must turn an out-of-range index into `undefined` \
          instead of panicking while still flattening to a single `Option`. Got: {s}"
@@ -390,9 +390,9 @@ fn optional_chain_index_with_non_copy_element_clones_through_the_checked_accesso
     assert!(
         s.contains(
             "arr . as_ref () . and_then (| o | o . get (ts_aot_runtime :: \
-             __ts_aot_array_index_or_absent ((i) as f64) as usize) . cloned () . flatten ())"
+             __ts_aot_array_index_or_absent ((i) as f64) as i64) . flatten ())"
         ),
-        "a non-Copy optional element must be read through the checked `get` accessor, cloned and \
+        "a non-Copy optional element must be read through the checked `get` accessor and \
          flattened; got: {s}"
     );
 }
@@ -437,10 +437,12 @@ fn optional_chain_index_with_non_optional_base_falls_back_to_mvp() {
     };
     prog.push_decl(MirDecl::Function(f));
     let tokens = emit_decls(&prog, &types).expect("MVP fallback must emit");
-    let s = tokens.to_string();
+    let s = norm(&tokens.to_string());
     assert!(
-        s.contains("arr [ts_aot_runtime :: __ts_aot_array_index ((i) as f64) as usize]")
-            && !s.contains("as_ref"),
-        "Non-Optional base + Index must fall back to MVP rr[i] (no Option machinery). Got: {s}"
+        s.contains(
+            "__ts_aot_array_read::<i64>(&(arr),ts_aot_runtime::__ts_aot_array_index((i)asf64)asi64)"
+        ) && !s.contains("as_ref"),
+        "Non-Optional base + Index must fall back to the checked `arr[i]` read (no Option \
+         machinery). Got: {s}"
     );
 }

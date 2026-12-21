@@ -236,7 +236,7 @@ fn an_owned_global_array_getter_observes_element_writes_done_by_the_index_expres
 fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_may_rebind_it() {
     let norm = run_and_normalize("rv5_global_rebind", GLOBAL_INDEX_REBINDS_THE_GLOBAL, "1");
     let array_at = norm
-        .find("from_iter_in((*::core::ptr::addr_of!(a)).iter().cloned(),__ctx.arena)")
+        .find("ts_aot_runtime::__ts_aot_array_from(__ctx,&*::core::ptr::addr_of!(a))")
         .expect("a rebinding index forces the global to be copied before the index runs");
     let index_at = norm
         .find("let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((swap(__ctx))asf64)asi64;")
@@ -257,7 +257,7 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_rebind
         "1",
     );
     let array_at = norm
-        .find("from_iter_in((*::core::ptr::addr_of!(a)).iter().cloned(),__ctx.arena)")
+        .find("ts_aot_runtime::__ts_aot_array_from(__ctx,&*::core::ptr::addr_of!(a))")
         .expect("a rebinding reached through a call chain still forces the earlier copy");
     let index_at = norm
         .find("let__ts_index=ts_aot_runtime::__ts_aot_array_index_or_absent((outer(__ctx))asf64)asi64;")
@@ -277,7 +277,7 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_rebind
         "1",
     );
     let array_at = norm
-        .find("from_iter_in((*::core::ptr::addr_of!(a)).iter().cloned(),__ctx.arena)")
+        .find("ts_aot_runtime::__ts_aot_array_from(__ctx,&*::core::ptr::addr_of!(a))")
         .expect(
             "the index expression writes an element of another array, so it can reassign the \
                  global and must force the earlier copy",
@@ -313,7 +313,7 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_rebind
         );
     }
     assert_eq!(
-        norm.matches("from_iter_in((*::core::ptr::addr_of!(a)).iter().cloned(),__ctx.arena)")
+        norm.matches("ts_aot_runtime::__ts_aot_array_from(__ctx,&*::core::ptr::addr_of!(a))")
             .count(),
         5,
         "every one of the five assignment-target shapes rebinds `a`, so all five reads must copy \
@@ -325,7 +325,7 @@ fn an_owned_global_array_getter_snapshots_the_global_before_an_index_that_rebind
 fn a_plain_index_read_of_an_owned_global_keeps_evaluating_the_index_before_the_array() {
     let norm = run_and_normalize("rv5_global_sequence", GLOBAL_SEQUENCE_INDEX, "3");
     let index_at = norm
-        .find("__ts_index=ts_aot_runtime::__ts_aot_array_index((i)asf64)asusize")
+        .find("__ts_index=ts_aot_runtime::__ts_aot_array_index((i)asf64)asi64")
         .expect("the sequence index must be evaluated");
     let array_at = norm
         .find("addr_of!(g)")

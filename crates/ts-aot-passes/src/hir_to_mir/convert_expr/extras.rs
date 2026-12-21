@@ -512,20 +512,52 @@ impl ExprConverter {
         let ctor_args: Option<Vec<MirExpr>> = if ctor.is_some() {
             let param_tys = self.method_param_tys.get(&ctor_key).cloned();
             let param_optional = self.method_param_optional.get(&ctor_key).cloned();
+            let ctor_rest = self
+                .method_param_rest
+                .get(&ctor_key)
+                .copied()
+                .unwrap_or(false);
             let offset = 1;
+            let declared_all = param_optional.as_ref().map_or(0, Vec::len);
+            let fixed = if ctor_rest {
+                declared_all.saturating_sub(1)
+            } else {
+                declared_all
+            };
+            let declared = fixed.saturating_sub(offset);
+            let rest_element = if ctor_rest {
+                param_tys
+                    .as_ref()
+                    .and_then(|tys| tys.get(fixed).copied())
+                    .and_then(|ty| super::call::rest_element_ty(ty, types))
+            } else {
+                None
+            };
+            let expected_at = |i: usize| -> Option<TypeId> {
+                let index = i.saturating_add(offset);
+                if index < fixed {
+                    return param_tys.as_ref().and_then(|tys| tys.get(index).copied());
+                }
+                rest_element
+            };
             if let Some(optional) = &param_optional {
-                let declared = optional.len().saturating_sub(offset);
                 let required = optional
                     .iter()
                     .skip(offset)
+                    .take(declared)
                     .rposition(|optional| !*optional)
                     .map_or(0, |last| last.saturating_add(1));
-                if args.len() < required || args.len() > declared {
+                if args.len() < required || (!ctor_rest && args.len() > declared) {
+                    let declares = if ctor_rest {
+                        format!("at least {declared} plus a rest parameter")
+                    } else {
+                        format!("{declared}")
+                    };
                     ctx.error(
                         "P0004",
                         format!(
                             "`new` passes {passed} argument(s) to the constructor of `{}`, \
-                             which requires {required} and declares {declared} parameter(s)",
+                             which requires {required} and declares {declares} parameter(s)",
                             class_name.as_deref().unwrap_or("<anonymous class>"),
                             passed = args.len(),
                         ),
@@ -535,9 +567,7 @@ impl ExprConverter {
             }
             let mut materialized: Vec<MirExpr> = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
-                let expected = param_tys
-                    .as_ref()
-                    .and_then(|tys| tys.get(i + offset).copied());
+                let expected = expected_at(i);
                 if let Some(param_ty) = expected {
                     crate::hir_to_mir::nullish::check_argument_nullish_write(
                         a,
@@ -586,11 +616,16 @@ impl ExprConverter {
                     materialized.push(value);
                 }
             }
-            if let Some(optional) = &param_optional {
-                let declared = optional.len().saturating_sub(offset);
-                while materialized.len() < declared {
-                    materialized.push(MirExpr::Unit);
-                }
+            while materialized.len() < declared {
+                materialized.push(MirExpr::Unit);
+            }
+            if ctor_rest
+                && let Some(tys) = &param_tys
+                && let Some(rest_ty) = tys.get(fixed).copied()
+            {
+                let extras = materialized.split_off(declared);
+                let packed = self.pack_rest_values(extras, &[], rest_ty, out);
+                materialized.push(packed);
             }
             Some(materialized)
         } else {
@@ -807,7 +842,7 @@ impl ExprConverter {
                     ctx,
                 )
             };
-            let (owner_mir, _) = self.snapshot_receiver_before_index(
+            let (owner_mir, _, _) = self.snapshot_receiver_before_index(
                 owner_mir, owner, index, checkpoint, out, types, ctx,
             );
             let dest = self.fresh_local();
@@ -992,6 +1027,29 @@ impl ExprConverter {
             super::control::report_array_element_mismatch(ctx, expr.span());
             return MirExpr::Unit;
         }
+        if matches!(value_ty.and_then(|ty| types.resolve(ty)), Some(Type::Error))
+            && matches!(
+                types.resolve(target),
+                Some(
+                    Type::Bool
+                        | Type::I8
+                        | Type::I16
+                        | Type::I32
+                        | Type::I64
+                        | Type::U8
+                        | Type::U16
+                        | Type::U32
+                        | Type::U64
+                        | Type::F32
+                        | Type::F64
+                )
+            )
+        {
+            return MirExpr::Cast {
+                expr: Box::new(value),
+                ty: target,
+            };
+        }
         let value_is_optional = matches!(
             value_ty.and_then(|t| types.resolve(t)),
             Some(Type::Optional { .. })
@@ -1099,6 +1157,7 @@ impl ExprConverter {
                 id: new_id,
                 name,
                 ty: p.ty,
+                rest: p.rest,
             });
         }
         let saved_return_ty = self.current_return_ty;

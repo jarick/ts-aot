@@ -73,6 +73,7 @@ impl SkeletonBuilder {
                     ty: inner_ty,
                     init: Some(init_expr),
                     narrowed: false,
+                    inferred: item.type_annotation.is_none(),
                 });
             } else if param.name.as_str() == "_" {
                 let mut names: Vec<Atom> = Vec::new();
@@ -93,6 +94,7 @@ impl SkeletonBuilder {
                         ty,
                         init: Some(init),
                         narrowed: false,
+                        inferred: true,
                     });
                 }
             }
@@ -106,6 +108,7 @@ impl SkeletonBuilder {
                 ty,
                 init: Some(init),
                 narrowed: false,
+                inferred: true,
             });
         }
         prelude
@@ -163,8 +166,13 @@ impl SkeletonBuilder {
         self.is_generator_stack.push(is_generator);
         self.narrowed_stack.push(std::collections::HashMap::new());
         self.captured_stack.push(std::collections::HashSet::new());
-        self.declared_names_stack
-            .push(collect_declared_names(&body.statements, input.items));
+        self.declared_names_stack.push({
+            let mut declared = collect_declared_names(&body.statements, input.items);
+            for param in params.iter().filter(|param| param.rest) {
+                declared.insert(param.name.as_str().to_owned());
+            }
+            declared
+        });
         let mut scope = BodyScope::new(base);
         if let Some(outer) = input.outer_classes {
             scope.inherit_classes(outer);

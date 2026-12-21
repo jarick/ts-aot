@@ -4,8 +4,79 @@ use std::cmp::Ordering;
 use ts_aot_core::{MAX_DENSE_ARRAY_LEN, canonical_integer_index};
 
 use crate::arena::Ctx;
+use crate::array_handle::Array;
 use crate::host::__ts_aot_throw;
 use crate::string::JsString;
+
+pub trait ArrayLen {
+    fn view_len(&self) -> usize;
+}
+
+pub trait ArrayView: ArrayLen {
+    type Item: Clone;
+
+    fn view_get(&self, index: usize) -> Option<Self::Item>;
+
+    fn view_clone_to<'a>(&self, arena: &'a bumpalo::Bump) -> BumpVec<'a, Self::Item> {
+        BumpVec::from_iter_in((0..self.view_len()).filter_map(|i| self.view_get(i)), arena)
+    }
+}
+
+impl<T> ArrayLen for [T] {
+    fn view_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T, const N: usize> ArrayLen for [T; N] {
+    fn view_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T> ArrayLen for BumpVec<'_, T> {
+    fn view_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T> ArrayLen for Vec<T> {
+    fn view_len(&self) -> usize {
+        self.len()
+    }
+}
+
+impl<T: Clone> ArrayView for [T] {
+    type Item = T;
+
+    fn view_get(&self, index: usize) -> Option<T> {
+        self.get(index).cloned()
+    }
+}
+
+impl<T: Clone, const N: usize> ArrayView for [T; N] {
+    type Item = T;
+
+    fn view_get(&self, index: usize) -> Option<T> {
+        self.get(index).cloned()
+    }
+}
+
+impl<T: Clone> ArrayView for BumpVec<'_, T> {
+    type Item = T;
+
+    fn view_get(&self, index: usize) -> Option<T> {
+        self.get(index).cloned()
+    }
+}
+
+impl<T: Clone> ArrayView for Vec<T> {
+    type Item = T;
+
+    fn view_get(&self, index: usize) -> Option<T> {
+        self.get(index).cloned()
+    }
+}
 
 fn validate_dense_len(len: i64, fn_name: &str) {
     if len < 0 || len >= i64::from(MAX_DENSE_ARRAY_LEN) {
@@ -18,28 +89,28 @@ fn validate_dense_len(len: i64, fn_name: &str) {
 }
 
 #[must_use]
-pub fn __ts_aot_array_create<'a, T>(_ctx: &Ctx<'a>, elements: BumpVec<'a, T>) -> BumpVec<'a, T> {
-    elements
+pub fn __ts_aot_array_create<'a, T>(ctx: &Ctx<'a>, elements: BumpVec<'a, T>) -> Array<'a, T> {
+    Array::new(ctx, elements)
 }
 
 #[must_use]
 pub fn __ts_aot_array_create_with_len<'a, T: Default + Clone>(
     ctx: &Ctx<'a>,
     len: i64,
-) -> BumpVec<'a, T> {
+) -> Array<'a, T> {
     validate_dense_len(len, "__ts_aot_array_create_with_len");
     let n = usize::try_from(len).expect("checked above");
     let mut out = BumpVec::with_capacity_in(n, ctx.arena);
     out.resize(n, T::default());
-    out
+    Array::new(ctx, out)
 }
 
 #[must_use]
 pub fn __ts_aot_array_concat<'a, T: Clone>(
     ctx: &Ctx<'a>,
-    parts: BumpVec<'a, BumpVec<'a, T>>,
-) -> BumpVec<'a, T> {
-    let total: usize = parts.iter().map(BumpVec::len).sum();
+    parts: BumpVec<'a, Array<'a, T>>,
+) -> Array<'a, T> {
+    let total: usize = parts.iter().map(Array::len).sum();
     let cap = usize::try_from(MAX_DENSE_ARRAY_LEN).unwrap_or(usize::MAX);
     if total >= cap {
         __ts_aot_throw(format!(
@@ -48,58 +119,63 @@ pub fn __ts_aot_array_concat<'a, T: Clone>(
     }
     let mut out = BumpVec::with_capacity_in(total, ctx.arena);
     for part in parts {
-        out.extend_from_slice(&part);
+        out.extend_from_slice(&part.contents());
     }
-    out
+    Array::new(ctx, out)
 }
 
 #[must_use]
-pub fn __ts_aot_array_hole<'a, T: Default>(ctx: &Ctx<'a>) -> BumpVec<'a, T> {
+pub fn __ts_aot_array_hole<'a, T: Default>(ctx: &Ctx<'a>) -> Array<'a, T> {
     let mut out = BumpVec::with_capacity_in(1, ctx.arena);
     out.push(T::default());
-    out
+    Array::new(ctx, out)
 }
 
-pub fn __ts_aot_array_push<T>(arr: &mut BumpVec<'_, T>, item: T) -> i64 {
-    arr.push(item);
-    i64::try_from(arr.len()).unwrap_or(0)
-}
-
-#[must_use]
-pub fn __ts_aot_array_from<'a, T: Clone>(ctx: &Ctx<'a>, arr: &[T]) -> BumpVec<'a, T> {
-    BumpVec::from_iter_in(arr.iter().cloned(), ctx.arena)
+pub fn __ts_aot_array_push<A: ArraySetLen>(arr: &mut A, item: A::Item) -> i64 {
+    arr.push_item(item);
+    i64::try_from(arr.current_len()).unwrap_or(0)
 }
 
 #[must_use]
-pub fn __ts_aot_array_from_string<'a>(
+pub fn __ts_aot_array_from<'a, T: Clone>(
     ctx: &Ctx<'a>,
-    s: &JsString<'_>,
-) -> BumpVec<'a, JsString<'a>> {
-    BumpVec::from_iter_in(
-        char::decode_utf16(s.units_iter()).map(|result| match result {
-            Ok(c) => JsString::Valid(ctx.arena.alloc_str(&c.to_string())),
-            Err(e) => JsString::Raw(ctx.arena.alloc_slice_copy(&[e.unpaired_surrogate()])),
-        }),
-        ctx.arena,
+    arr: &(impl ArrayView<Item = T> + ?Sized),
+) -> Array<'a, T> {
+    Array::new(ctx, arr.view_clone_to(ctx.arena))
+}
+
+#[must_use]
+pub fn __ts_aot_array_from_string<'a>(ctx: &Ctx<'a>, s: &JsString<'_>) -> Array<'a, JsString<'a>> {
+    Array::new(
+        ctx,
+        BumpVec::from_iter_in(
+            char::decode_utf16(s.units_iter()).map(|result| match result {
+                Ok(c) => JsString::Valid(ctx.arena.alloc_str(&c.to_string())),
+                Err(e) => JsString::Raw(ctx.arena.alloc_slice_copy(&[e.unpaired_surrogate()])),
+            }),
+            ctx.arena,
+        ),
     )
 }
 
 #[must_use]
 pub fn __ts_aot_array_from_mapped<'a, T, R, F>(
     ctx: &Ctx<'a>,
-    arr: &[T],
+    arr: &(impl ArrayView<Item = T> + ?Sized),
     mut mapfn: F,
-) -> BumpVec<'a, R>
+) -> Array<'a, R>
 where
     T: Clone,
     F: FnMut(T, i64) -> R,
 {
-    BumpVec::from_iter_in(
-        arr.iter()
-            .enumerate()
-            .map(|(i, x)| mapfn(x.clone(), i64::try_from(i).unwrap_or(0))),
-        ctx.arena,
-    )
+    let mut out = BumpVec::with_capacity_in(arr.view_len(), ctx.arena);
+    for i in 0..arr.view_len() {
+        let item = arr
+            .view_get(i)
+            .expect("view_get is never None below view_len");
+        out.push(mapfn(item, i64::try_from(i).unwrap_or(0)));
+    }
+    Array::new(ctx, out)
 }
 
 #[must_use]
@@ -107,31 +183,52 @@ pub fn __ts_aot_array_from_length_mapped<'a, T, R, F>(
     ctx: &Ctx<'a>,
     len: i64,
     mut mapfn: F,
-) -> BumpVec<'a, R>
+) -> Array<'a, R>
 where
     T: Default,
     F: FnMut(T, i64) -> R,
 {
     validate_dense_len(len, "__ts_aot_array_from_length_mapped");
     let n = usize::try_from(len).expect("checked above");
-    BumpVec::from_iter_in(
-        (0..n).map(|i| mapfn(T::default(), i64::try_from(i).unwrap_or(0))),
-        ctx.arena,
-    )
+    let mut out = BumpVec::with_capacity_in(n, ctx.arena);
+    for i in 0..n {
+        out.push(mapfn(T::default(), i64::try_from(i).unwrap_or(0)));
+    }
+    Array::new(ctx, out)
 }
 
 #[must_use]
-pub fn __ts_aot_array_get<T: Clone>(arr: &[T], idx: i64) -> Option<T> {
+pub fn __ts_aot_array_get<T: Clone>(
+    arr: &(impl ArrayView<Item = T> + ?Sized),
+    idx: i64,
+) -> Option<T> {
     let i = usize::try_from(idx).ok()?;
-    arr.get(i).cloned()
+    arr.view_get(i)
 }
 
 #[must_use]
-pub fn __ts_aot_array_get_or_default<T: Clone + Default>(arr: &[T], idx: i64) -> T {
+pub fn __ts_aot_array_read<T: Clone>(arr: &(impl ArrayView<Item = T> + ?Sized), idx: i64) -> T {
+    match __ts_aot_array_get(arr, idx) {
+        Some(value) => value,
+        None => __ts_aot_throw(format!(
+            "RangeError: the AOT array cannot read index {idx} while its length is {}: JavaScript \
+             answers `undefined` for an index the array does not hold, and the dense element type \
+             cannot represent that absence; declare the element type as `T | undefined`, or read \
+             through `arr[i] ?? fallback`",
+            arr.view_len()
+        )),
+    }
+}
+
+#[must_use]
+pub fn __ts_aot_array_get_or_default<T: Clone + Default>(
+    arr: &(impl ArrayView<Item = T> + ?Sized),
+    idx: i64,
+) -> T {
     let Ok(i) = usize::try_from(idx) else {
         return T::default();
     };
-    arr.get(i).cloned().unwrap_or_default()
+    arr.view_get(i).unwrap_or_default()
 }
 
 #[must_use]
@@ -169,8 +266,8 @@ where
 }
 
 #[must_use]
-pub fn __ts_aot_array_len<T>(arr: &[T]) -> f64 {
-    f64::from(u32::try_from(arr.len()).unwrap_or(u32::MAX))
+pub fn __ts_aot_array_len(arr: &(impl ArrayLen + ?Sized)) -> f64 {
+    f64::from(u32::try_from(arr.view_len()).unwrap_or(u32::MAX))
 }
 
 pub const MAX_ARRAY_INDEX_EXCLUSIVE: f64 = 4_294_967_295.0;
@@ -211,8 +308,34 @@ pub fn __ts_aot_array_index_or_absent(index: f64) -> i64 {
 }
 
 #[must_use]
-pub fn __ts_aot_array_has_index<T>(arr: &[T], index: i64) -> bool {
-    usize::try_from(index).is_ok_and(|index| index < arr.len())
+pub fn __ts_aot_array_has_index(arr: &(impl ArrayLen + ?Sized), index: i64) -> bool {
+    usize::try_from(index).is_ok_and(|index| index < arr.view_len())
+}
+
+#[must_use]
+pub fn __ts_aot_array_index_of<T: PartialEq>(
+    arr: &(impl ArrayView<Item = T> + ?Sized),
+    needle: &T,
+    from: i64,
+) -> f64 {
+    let len = arr.view_len();
+    let start = if from < 0 {
+        i64::try_from(len)
+            .unwrap_or(i64::MAX)
+            .saturating_add(from)
+            .max(0)
+    } else {
+        from
+    };
+    let Ok(start) = usize::try_from(start) else {
+        return -1.0;
+    };
+    for index in start..len {
+        if arr.view_get(index).is_some_and(|value| value == *needle) {
+            return f64::from(u32::try_from(index).unwrap_or(u32::MAX));
+        }
+    }
+    -1.0
 }
 
 const ARRAY_PROTOTYPE_MEMBERS: &[&str] = &[
@@ -267,13 +390,13 @@ const ARRAY_PROTOTYPE_MEMBERS: &[&str] = &[
 ];
 
 #[must_use]
-pub fn __ts_aot_array_has_key<T>(arr: &[T], key: &JsString<'_>) -> bool {
+pub fn __ts_aot_array_has_key(arr: &(impl ArrayLen + ?Sized), key: &JsString<'_>) -> bool {
     let text = key.to_string_lossy();
     if text == "length" || ARRAY_PROTOTYPE_MEMBERS.contains(&text.as_str()) {
         return true;
     }
     match canonical_integer_index(&text) {
-        Some(index) => usize::try_from(index).is_ok_and(|index| index < arr.len()),
+        Some(index) => usize::try_from(index).is_ok_and(|index| index < arr.view_len()),
         None => false,
     }
 }
@@ -405,6 +528,14 @@ macro_rules! impl_array_integer_element {
     ($ty:ty, $low:expr, $high:expr, $convert:ident) => {
         impl ArrayIntegerElement for $ty {
             fn from_array_f64(value: f64) -> Self {
+                if value == 0.0 && value.is_sign_negative() {
+                    __ts_aot_throw(
+                        "RangeError: -0 cannot be stored in an integer array element: JavaScript \
+                         numbers keep the sign of a zero and an integer type has no negative zero, \
+                         so the sign would be silently lost"
+                            .to_owned(),
+                    );
+                }
                 let in_range =
                     value.is_finite() && value.fract() == 0.0 && ($low..$high).contains(&value);
                 if !in_range {
@@ -449,19 +580,19 @@ pub fn __ts_aot_array_truncate<A: ArraySetLen>(arr: &mut A, len: f64) -> f64 {
 }
 
 #[must_use]
-pub fn __ts_aot_array_own_keys<'a, T>(
+pub fn __ts_aot_array_own_keys<'a>(
     ctx: &Ctx<'a>,
-    arr: &[T],
+    arr: &(impl ArrayLen + ?Sized),
     include_length: bool,
-) -> BumpVec<'a, JsString<'a>> {
+) -> Array<'a, JsString<'a>> {
     let mut keys: BumpVec<'a, JsString<'a>> = BumpVec::from_iter_in(
-        (0..arr.len()).map(|i| JsString::Valid(ctx.arena.alloc_str(&i.to_string()))),
+        (0..arr.view_len()).map(|i| JsString::Valid(ctx.arena.alloc_str(&i.to_string()))),
         ctx.arena,
     );
     if include_length {
         keys.push(JsString::Valid("length"));
     }
-    keys
+    Array::new(ctx, keys)
 }
 
 pub struct TsArrayMarker;
@@ -495,7 +626,7 @@ pub fn __ts_aot_array_is_array_false() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        __ts_aot_array_index_or_absent, __ts_aot_array_integer_element,
+        __ts_aot_array_index_or_absent, __ts_aot_array_integer_element, __ts_aot_array_read,
         __ts_aot_unsigned_difference, MAX_ARRAY_INDEX_EXCLUSIVE,
     };
 
@@ -532,15 +663,54 @@ mod tests {
     }
 
     #[test]
-    fn a_negative_zero_is_stored_as_zero_in_every_integer_element_type() {
-        assert_eq!(__ts_aot_array_integer_element::<i8>(-0.0), 0);
-        assert_eq!(__ts_aot_array_integer_element::<i16>(-0.0), 0);
-        assert_eq!(__ts_aot_array_integer_element::<i32>(-0.0), 0);
-        assert_eq!(__ts_aot_array_integer_element::<i64>(-0.0), 0);
-        assert_eq!(__ts_aot_array_integer_element::<u8>(-0.0), 0);
-        assert_eq!(__ts_aot_array_integer_element::<u16>(-0.0), 0);
-        assert_eq!(__ts_aot_array_integer_element::<u32>(-0.0), 0);
-        assert_eq!(__ts_aot_array_integer_element::<u64>(-0.0), 0);
+    fn a_negative_zero_throws_a_range_error_in_every_integer_element_type() {
+        fn assert_negative_zero_throws<T: super::ArrayIntegerElement + core::fmt::Debug>() {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(|_| {}));
+            let result = std::panic::catch_unwind(|| __ts_aot_array_integer_element::<T>(-0.0));
+            std::panic::set_hook(previous);
+            let payload = result.expect_err("storing -0 in an integer element must throw");
+            let message = payload
+                .downcast_ref::<String>()
+                .expect("the thrown RangeError payload is a String");
+            assert!(
+                message.starts_with("RangeError:") && message.contains("-0"),
+                "the throw must be a RangeError naming -0, got {message}"
+            );
+        }
+        assert_negative_zero_throws::<i8>();
+        assert_negative_zero_throws::<i16>();
+        assert_negative_zero_throws::<i32>();
+        assert_negative_zero_throws::<i64>();
+        assert_negative_zero_throws::<u8>();
+        assert_negative_zero_throws::<u16>();
+        assert_negative_zero_throws::<u32>();
+        assert_negative_zero_throws::<u64>();
+    }
+
+    #[test]
+    fn an_in_range_array_read_returns_the_element() {
+        let arr = [10_i64, 20, 30];
+        assert_eq!(__ts_aot_array_read(&arr, 0), 10);
+        assert_eq!(__ts_aot_array_read(&arr, 2), 30);
+    }
+
+    #[test]
+    fn an_out_of_range_array_read_throws_a_range_error_naming_the_index_and_length() {
+        let arr = [10_i64, 20, 30];
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let result = std::panic::catch_unwind(|| __ts_aot_array_read(&arr, 5));
+        std::panic::set_hook(previous);
+        let payload = result.expect_err("an out-of-range array read must throw");
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("the thrown RangeError payload is a String");
+        assert!(
+            message
+                .starts_with("RangeError: the AOT array cannot read index 5 while its length is 3"),
+            "the throw must name the index and the length, got {message}"
+        );
     }
 
     #[test]

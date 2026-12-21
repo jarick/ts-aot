@@ -694,9 +694,15 @@ fn typed_catch_lowers_to_typed_downcast() {
     assert!(!out.has_errors(), "got: {:?}", out.diagnostics);
     let r = rust(&out);
     assert!(
-        r.contains("__ts_aot_catch_typed") && !r.contains("__ts_aot_catch_bind"),
-        "an annotated `catch (e: i64)` must recover the payload as `i64` via \
-         `__ts_aot_catch_typed`, got:\n{r}"
+        r.contains("let e : i64 = match ts_aot_runtime::__ts_aot_catch_typed::<i64>")
+            || r.contains("let e : i64 = match ts_aot_runtime :: __ts_aot_catch_typed :: < i64 >"),
+        "an annotated `catch (e: i64)` must bind the value returned by `__ts_aot_catch_typed`, \
+         got:\n{r}"
+    );
+    assert!(
+        !r.contains("let e : ts_aot_runtime::CaughtValue")
+            && !r.contains("let e : ts_aot_runtime :: CaughtValue"),
+        "an annotated `catch (e: i64)` must not bind the untyped `CaughtValue`, got:\n{r}"
     );
 }
 

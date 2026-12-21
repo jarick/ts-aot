@@ -399,15 +399,18 @@ fn collect_class_keys(
     }
 }
 
+pub(super) type FnParamSig = (TypeId, bool, bool);
+
 pub struct ExprConverter {
     pub(super) local_map: HashMap<LocalId, LocalId>,
     pub(super) param_locals: HashSet<LocalId>,
     pub(super) local_names: HashMap<LocalId, Atom>,
+    pub(super) local_tys: HashMap<LocalId, TypeId>,
     pub(super) function_remap: HashMap<FunctionId, FunctionId>,
     pub(super) name_to_function: Arc<HashMap<Atom, FunctionId>>,
     pub(super) function_globals: Arc<HashMap<FunctionId, GlobalWriteSummary>>,
     pub(super) rebind_facts: RebindFacts,
-    pub(super) function_params: Arc<HashMap<FunctionId, Vec<(TypeId, bool)>>>,
+    pub(super) function_params: Arc<HashMap<FunctionId, Vec<FnParamSig>>>,
     pub(super) program: Arc<HirProgram>,
     pub(super) namespace_path: Vec<String>,
     pub(super) next_local: u32,
@@ -418,6 +421,7 @@ pub struct ExprConverter {
     pub(super) method_ret: HashMap<(StructId, Atom, bool), TypeId>,
     pub(super) method_param_tys: HashMap<(StructId, Atom, bool), Vec<TypeId>>,
     pub(super) method_param_optional: HashMap<(StructId, Atom, bool), Vec<bool>>,
+    pub(super) method_param_rest: HashMap<(StructId, Atom, bool), bool>,
     pub(super) class_struct_by_name: HashMap<Atom, StructId>,
     pub(super) current_call_type_args: Vec<TypeId>,
     pub(super) current_return_ty: Option<TypeId>,
@@ -458,6 +462,7 @@ impl ExprConverter {
             local_map: HashMap::new(),
             param_locals: HashSet::new(),
             local_names: HashMap::new(),
+            local_tys: HashMap::new(),
             function_remap: remap,
             name_to_function: Arc::new(HashMap::new()),
             function_globals: Arc::new(HashMap::new()),
@@ -473,6 +478,7 @@ impl ExprConverter {
             method_ret: HashMap::new(),
             method_param_tys: HashMap::new(),
             method_param_optional: HashMap::new(),
+            method_param_rest: HashMap::new(),
             class_struct_by_name: HashMap::new(),
             current_call_type_args: Vec::new(),
             current_return_ty: None,
@@ -502,6 +508,7 @@ impl ExprConverter {
         method_ret: HashMap<(StructId, Atom, bool), TypeId>,
         method_param_tys: HashMap<(StructId, Atom, bool), Vec<TypeId>>,
         method_param_optional: HashMap<(StructId, Atom, bool), Vec<bool>>,
+        method_param_rest: HashMap<(StructId, Atom, bool), bool>,
         class_struct_by_name: HashMap<Atom, StructId>,
     ) {
         self.field_id_lookup = field_id_lookup;
@@ -509,6 +516,7 @@ impl ExprConverter {
         self.method_ret = method_ret;
         self.method_param_tys = method_param_tys;
         self.method_param_optional = method_param_optional;
+        self.method_param_rest = method_param_rest;
         self.class_struct_by_name = class_struct_by_name;
     }
 
@@ -750,6 +758,7 @@ impl ExprConverter {
         self.local_map.clear();
         self.param_locals.clear();
         self.local_names.clear();
+        self.local_tys.clear();
         self.function_remap = function_remap;
         self.namespace_path.clear();
         self.namespace_path.extend_from_slice(namespace_path);

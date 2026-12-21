@@ -123,8 +123,7 @@ fn main() {
     let rust = rust_of(SOURCE);
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("__ts_aot_array_index_or_absent((i)asf64)")
-            && norm.contains("asusize).copied()"),
+        norm.contains("o.get(ts_aot_runtime::__ts_aot_array_index_or_absent((i)asf64)asi64)"),
         "`?.[i]` must map a non-canonical `number` index to the absent index through \
          `__ts_aot_array_index_or_absent` and then read a Copy element through the checked `get` \
          accessor; got:\n{rust}"

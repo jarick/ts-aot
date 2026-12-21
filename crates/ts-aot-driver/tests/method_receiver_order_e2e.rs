@@ -226,9 +226,15 @@ fn main() {
         "the index of a place receiver must be materialized ahead of the argument's statements; \
          got:\n{body}"
     );
+    let flat: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        body.contains("&(arr[") && !body.contains("&mut(arr["),
-        "the receiver must stay a shared place of the original element; got:\n{body}"
+        flat.contains("let__ts_recv=&(arr.read("),
+        "the receiver must be captured into a local as a shared borrow of the element read from \
+         the original array, not passed as an exclusive borrow; got:\n{body}"
+    );
+    assert!(
+        !flat.contains("&mut(arr.read("),
+        "the receiver must not take an exclusive borrow of the array element read; got:\n{body}"
     );
     let stdout = run_generated_crate("index_order", &rust, MAIN);
     assert!(stdout.contains("ok"), "got stdout:\n{stdout}");

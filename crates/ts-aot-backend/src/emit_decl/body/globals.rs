@@ -223,9 +223,9 @@ pub(super) fn emit_global_access(
         }
     } else if is_owned_global(name, ctx, emit_env) {
         if owned {
-            quote!(ts_aot_runtime::bumpalo::collections::Vec::from_iter_in(
-                (*::core::ptr::addr_of!(#ident)).iter().cloned(),
-                __ctx.arena
+            quote!(ts_aot_runtime::__ts_aot_array_from(
+                __ctx,
+                &*::core::ptr::addr_of!(#ident)
             ))
         } else {
             quote!(&*::core::ptr::addr_of!(#ident))

@@ -24,7 +24,7 @@ fn convert(source: &str) -> (String, Vec<String>) {
 
 #[test]
 fn template_strings_array_cooked_with_double_quote() {
-    let src = r#"function tag(s: string[], ...x: any[]): i64 { return 0; } function f(): i64 { return tag`a"b ${42}!`; }"#;
+    let src = r#"function tag(s: string[], ...x: i64[]): i64 { return 0; } function f(): i64 { return tag`a"b ${42}!`; }"#;
     let (mir, diags) = convert(src);
     assert!(diags.is_empty(), "diags: {diags:?}");
     assert!(
@@ -39,7 +39,7 @@ fn template_strings_array_cooked_with_double_quote() {
 
 #[test]
 fn template_strings_array_cooked_with_backslash_preserved() {
-    let src = r#"function tag(s: string[], ...x: any[]): i64 { return 0; } function f(): i64 { return tag`a\r\nb ${42}!`; }"#;
+    let src = r#"function tag(s: string[], ...x: i64[]): i64 { return 0; } function f(): i64 { return tag`a\r\nb ${42}!`; }"#;
     let (mir, diags) = convert(src);
     assert!(diags.is_empty(), "diags: {diags:?}");
     assert!(
@@ -50,7 +50,7 @@ fn template_strings_array_cooked_with_backslash_preserved() {
 
 #[test]
 fn template_strings_array_with_null_byte_cooked() {
-    let src = "function tag(s: string[], ...x: any[]): i64 { return 0; } function f(): i64 { return tag`a\0b ${42}!`; }";
+    let src = "function tag(s: string[], ...x: i64[]): i64 { return 0; } function f(): i64 { return tag`a\0b ${42}!`; }";
     let (mir, diags) = convert(src);
     assert!(diags.is_empty(), "diags: {diags:?}");
     assert!(

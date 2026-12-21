@@ -7,6 +7,7 @@ fn convert_global_with_int_init_lowers_to_int() {
         name: Atom::new_inline("MAX"),
         ty: unit_ty(),
         init: Some(int_lit(42)),
+        inferred: false,
     });
     let mut cx = ctx();
     let mir = convert_program(&prog, &mut empty_types(), &mut cx);
@@ -22,6 +23,7 @@ fn convert_global_with_string_init_lowers_to_string() {
         name: Atom::new_inline("GREETING"),
         ty: unit_ty(),
         init: Some(HirExpr::String(Atom::new_inline("hi"), Span::default())),
+        inferred: false,
     });
     let mut cx = ctx();
     let mir = convert_program(&prog, &mut empty_types(), &mut cx);
@@ -43,6 +45,7 @@ fn convert_global_with_complex_init_emits_warning_and_drops_init() {
 
             span: Span::default(),
         }),
+        inferred: false,
     });
     let mut cx = ctx();
     let mir = convert_program(&prog, &mut empty_types(), &mut cx);
@@ -66,6 +69,7 @@ fn convert_global_does_not_consume_function_id() {
         name: Atom::new_inline("X"),
         ty: unit_ty(),
         init: Some(int_lit(0)),
+        inferred: false,
     });
     prog.push_decl(HirDecl::Function(HirFunction {
         name: Atom::new_inline("main"),
@@ -96,6 +100,7 @@ fn convert_global_visibility_defaults_to_public() {
         name: Atom::new_inline("X"),
         ty: unit_ty(),
         init: Some(int_lit(0)),
+        inferred: false,
     });
     let mut cx = ctx();
     let mir = convert_program(&prog, &mut empty_types(), &mut cx);

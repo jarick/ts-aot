@@ -233,6 +233,7 @@ mod tests {
             name: Atom::new_inline("g1"),
             ty: TypeId::from_raw(0),
             init: None,
+            inferred: false,
         });
         let text = prog.dump_text();
         assert!(text.contains("global g1"));
@@ -307,6 +308,7 @@ mod tests {
                 name: Atom::new_inline("x"),
                 ty: TypeId::from_raw(3),
                 declare: false,
+                inferred: true,
             }],
             methods: vec![empty_func("m")],
             extends: Some(Atom::new_inline("Parent")),
@@ -365,6 +367,7 @@ mod tests {
                 name: Atom::new_inline("name"),
                 ty: TypeId::from_raw(1),
                 optional: false,
+                rest: false,
             }],
             ret: TypeId::from_raw(2),
             throws: None,
@@ -396,6 +399,7 @@ mod tests {
                 name: Atom::new_inline("title"),
                 ty: TypeId::from_raw(1),
                 declare: false,
+                inferred: true,
             }],
             methods: Vec::new(),
             extends: None,

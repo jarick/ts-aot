@@ -2,11 +2,12 @@ use std::collections::HashMap;
 
 use ts_aot_core::{Atom, NullishKinds, Span, StructId, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{HirBinaryOp, HirCallee, HirExpr, HirUnaryOp};
-use ts_aot_ir_mir::{BinaryOp, MirBlock, MirExpr, MirPlace, MirStmt, RuntimeOp};
+use ts_aot_ir_mir::{BinaryOp, MirBlock, MirExpr, MirPlace, MirPlaceBase, MirStmt, RuntimeOp};
 
 use crate::PassContext;
 use crate::hir_to_mir::convert_expr::call::is_numeric_type;
 use crate::hir_to_mir::convert_expr::extras::optional_index_read;
+use crate::hir_to_mir::convert_expr::place::mir_expr_to_place;
 use crate::hir_to_mir::convert_expr::util::{
     has_potential_side_effects, hir_expr_type_id, is_place, mir_expr_ty,
 };
@@ -187,6 +188,8 @@ fn comparison_op_name(op: HirBinaryOp) -> &'static str {
         HirBinaryOp::BitXor => "^",
         HirBinaryOp::Shl => "<<",
         HirBinaryOp::Shr => ">>",
+        HirBinaryOp::Usr => ">>>",
+        HirBinaryOp::Exp => "**",
         _ => "?",
     }
 }
@@ -422,6 +425,8 @@ fn is_arithmetic_op(op: HirBinaryOp) -> bool {
             | HirBinaryOp::BitXor
             | HirBinaryOp::Shl
             | HirBinaryOp::Shr
+            | HirBinaryOp::Usr
+            | HirBinaryOp::Exp
     )
 }
 
@@ -457,6 +462,8 @@ fn op_name_for_bigint(op: HirBinaryOp) -> &'static str {
         HirBinaryOp::BitXor => "^",
         HirBinaryOp::Shl => "<<",
         HirBinaryOp::Shr => ">>",
+        HirBinaryOp::Usr => ">>>",
+        HirBinaryOp::Exp => "**",
         _ => "?",
     }
 }
@@ -627,27 +634,177 @@ fn mir_contains_borrow_read(value: &MirExpr) -> bool {
     }
 }
 
-fn is_string_operand(expr: &HirExpr, types: &TypeTable) -> bool {
-    match expr {
-        HirExpr::String(..) | HirExpr::Template { .. } => true,
-        HirExpr::Binary {
-            op: HirBinaryOp::Add,
-            lhs,
-            rhs,
-            ..
-        } => is_string_operand(lhs, types) || is_string_operand(rhs, types),
-        HirExpr::Ternary {
-            then_branch,
-            else_branch,
-            ..
-        } => is_string_operand(then_branch, types) && is_string_operand(else_branch, types),
-        _ => hir_expr_type_id(expr)
-            .and_then(|t| types.resolve(t))
-            .is_some_and(|t| matches!(t, Type::String)),
+impl ExprConverter {
+    fn is_string_operand(&self, expr: &HirExpr, types: &TypeTable) -> bool {
+        match expr {
+            HirExpr::String(..) => true,
+            HirExpr::Template { tag: None, .. } => true,
+            HirExpr::Template {
+                tag: Some(tag), ty, ..
+            } => self
+                .tagged_template_result_ty(tag, *ty, types)
+                .is_some_and(|result| matches!(types.resolve(result), Some(Type::String))),
+            HirExpr::Binary {
+                op: HirBinaryOp::Add,
+                lhs,
+                rhs,
+                ..
+            } => self.is_string_operand(lhs, types) || self.is_string_operand(rhs, types),
+            HirExpr::Ternary {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.is_string_operand(then_branch, types)
+                    && self.is_string_operand(else_branch, types)
+            }
+            _ => hir_expr_type_id(expr)
+                .and_then(|t| types.resolve(t))
+                .is_some_and(|t| matches!(t, Type::String)),
+        }
+    }
+
+    fn tagged_template_arithmetic_defect<'a>(
+        &self,
+        op: HirBinaryOp,
+        lhs: &'a HirExpr,
+        rhs: &'a HirExpr,
+        types: &TypeTable,
+    ) -> Option<&'a HirExpr> {
+        [lhs, rhs].into_iter().find(|operand| {
+            let HirExpr::Template {
+                tag: Some(tag), ty, ..
+            } = operand
+            else {
+                return false;
+            };
+            match self.tagged_template_result_ty(tag, *ty, types) {
+                Some(result) if is_numeric_type(result, types) => false,
+                Some(result) => {
+                    !(op == HirBinaryOp::Add && matches!(types.resolve(result), Some(Type::String)))
+                }
+                None => true,
+            }
+        })
     }
 }
 
 impl ExprConverter {
+    fn deletable_field_ty(
+        &self,
+        owner: &HirExpr,
+        field_name: &Atom,
+        ty: TypeId,
+        types: &mut TypeTable,
+    ) -> Option<TypeId> {
+        let declared = self
+            .declared_field_value_ty(owner, field_name, types)
+            .or_else(|| {
+                (!matches!(
+                    types.resolve(ty),
+                    None | Some(Type::Error) | Some(Type::Void)
+                ))
+                .then_some(ty)
+            })?;
+        kinds_of_ty(declared, types).undefined.then_some(declared)
+    }
+
+    fn convert_delete(
+        &mut self,
+        expr: &HirExpr,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        let HirExpr::Field {
+            owner,
+            field,
+            field_name,
+            ty,
+            ..
+        } = expr
+        else {
+            return None;
+        };
+        let lookup_owner = match owner.as_ref() {
+            HirExpr::OptionalChain { base, .. } => base.as_ref(),
+            other => other,
+        };
+        let field_ty = self.deletable_field_ty(lookup_owner, field_name, *ty, types)?;
+        let resolved = self.resolve_field_id(
+            lookup_owner,
+            field_name,
+            *field,
+            shared_struct_ids,
+            types,
+            ctx,
+        );
+        let optional_receiver = match owner.as_ref() {
+            HirExpr::OptionalChain { base, .. } => {
+                let base_ty = self.operand_static_ty(base, types);
+                match base_ty.map(|base_ty| types.resolve(base_ty).cloned()) {
+                    Some(Some(Type::Optional { inner, .. })) => Some((base.as_ref(), inner)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((base, inner)) = optional_receiver {
+            let base_ty = self
+                .operand_static_ty(base, types)
+                .expect("an optional receiver has a static type");
+            let receiver =
+                self.convert_expr(base, out, shared_struct_ids, shared_next_struct, types, ctx);
+            let slot = self.fresh_local();
+            self.push_temp_local(slot, base_ty);
+            out.push(MirStmt::Let {
+                local: slot,
+                ty: base_ty,
+                init: Some(receiver),
+                mutable: true,
+            });
+            out.push(MirStmt::Assign {
+                target: MirPlace::Field {
+                    base: Box::new(MirPlaceBase::Chain {
+                        base: Box::new(MirExpr::OptionalChain {
+                            base: Box::new(MirExpr::Local(slot)),
+                            ty: base_ty,
+                        }),
+                        ty: inner,
+                    }),
+                    field: resolved,
+                    ty: field_ty,
+                },
+                value: MirExpr::Unit,
+            });
+            return Some(MirExpr::Bool(true));
+        }
+        let owner_mir = self.convert_expr(
+            owner,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        );
+        let target = mir_expr_to_place(
+            MirExpr::Field {
+                base: Box::new(owner_mir),
+                field: resolved,
+                ty: field_ty,
+            },
+            ctx,
+            |non_place| self.materialize_non_place(non_place, out),
+        )?;
+        out.push(MirStmt::Assign {
+            target,
+            value: MirExpr::Unit,
+        });
+        Some(MirExpr::Bool(true))
+    }
+
     pub(super) fn convert_binary(
         &mut self,
         op: HirBinaryOp,
@@ -710,8 +867,25 @@ impl ExprConverter {
                 ctx,
             );
         }
+        if is_arithmetic_op(op)
+            && let Some(operand) = self.tagged_template_arithmetic_defect(op, lhs, rhs, types)
+        {
+            ctx.error(
+                "E0406",
+                format!(
+                    "the result of this tagged template is neither a statically known number nor \
+                     a string, so `{}` cannot be lowered: the AOT target would have to guess the \
+                     tag's result type and the generated crate would not compile. Give the tag a \
+                     return type this target can resolve (a named function, or a method with an \
+                     annotated return type), or convert the template's result explicitly",
+                    comparison_op_name(op)
+                ),
+                operand.span(),
+            );
+            return MirExpr::Unit;
+        }
         if op == HirBinaryOp::Add
-            && (is_string_operand(lhs, types) || is_string_operand(rhs, types))
+            && (self.is_string_operand(lhs, types) || self.is_string_operand(rhs, types))
         {
             let string_ty = types.intern(&Type::String);
             let lhs_mir = match lhs {
@@ -729,7 +903,7 @@ impl ExprConverter {
             let lhs_snapshot_ty = if rhs_may_change_lhs {
                 hir_expr_type_id(lhs)
                     .filter(|t| !matches!(types.resolve(*t), None | Some(Type::Error)))
-                    .or_else(|| is_string_operand(lhs, types).then_some(string_ty))
+                    .or_else(|| self.is_string_operand(lhs, types).then_some(string_ty))
             } else {
                 None
             };
@@ -777,6 +951,17 @@ impl ExprConverter {
                 target_ty: None,
             });
             return MirExpr::Local(dest);
+        }
+        if op == HirBinaryOp::Exp {
+            return self.convert_exponentiation(
+                lhs,
+                rhs,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            );
         }
         if let Some(bigint_op) = bigint_op_for_binary(op)
             && expr_yields_bigint(lhs, types)
@@ -878,9 +1063,13 @@ impl ExprConverter {
                     ctx,
                 );
                 let target_type_id: u32 = match rhs {
-                    HirExpr::Global { ty, .. } => {
-                        shared_struct_ids.get(ty).map(|sid| sid.raw()).unwrap_or(0)
-                    }
+                    HirExpr::Global { name, ty, .. } => self
+                        .lookup_class_struct_by_name(name)
+                        .or_else(|| types.struct_id(*ty))
+                        .or_else(|| self.struct_ids.get(ty).copied())
+                        .or_else(|| shared_struct_ids.get(ty).copied())
+                        .map(|sid| sid.raw())
+                        .unwrap_or(0),
                     _ => {
                         ctx.warning(
                             "P0005",
@@ -895,7 +1084,8 @@ impl ExprConverter {
                     }
                 };
                 let dest = self.fresh_local();
-                self.push_temp_local(dest, ty);
+                let bool_ty = types.intern(&Type::Bool);
+                self.push_temp_local(dest, bool_ty);
                 out.push(MirStmt::Runtime {
                     op: RuntimeOp::OpInstanceof,
                     args: vec![
@@ -907,7 +1097,7 @@ impl ExprConverter {
                         },
                     ],
                     dest: Some(dest),
-                    ty,
+                    ty: bool_ty,
                     target_ty: None,
                 });
                 MirExpr::Local(dest)
@@ -1342,7 +1532,7 @@ impl ExprConverter {
                 types,
                 ctx,
             );
-            let (owner_mir, _) = self.snapshot_receiver_before_index(
+            let (owner_mir, _, _) = self.snapshot_receiver_before_index(
                 owner_mir, owner, index, checkpoint, out, types, ctx,
             );
             self.expected_ty = saved_expected;
@@ -2419,6 +2609,123 @@ impl ExprConverter {
             }],
         )
     }
+    pub(super) fn convert_compound_pow(
+        &mut self,
+        lhs: MirExpr,
+        lhs_ty: TypeId,
+        rhs: &HirExpr,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        let lhs_bigint = matches!(types.resolve(lhs_ty), Some(Type::BigInt));
+        let rhs_bigint = expr_yields_bigint(rhs, types);
+        if lhs_bigint && rhs_bigint {
+            let bigint_ty = types.intern(&Type::BigInt);
+            let rhs_mir =
+                self.convert_expr(rhs, out, shared_struct_ids, shared_next_struct, types, ctx);
+            let dest = self.fresh_local();
+            self.push_temp_local(dest, bigint_ty);
+            out.push(MirStmt::Runtime {
+                op: RuntimeOp::BigIntPow,
+                args: vec![lhs, rhs_mir],
+                dest: Some(dest),
+                ty: bigint_ty,
+                target_ty: None,
+            });
+            return Some(MirExpr::Local(dest));
+        }
+        if lhs_bigint || rhs_bigint {
+            ctx.error(
+                "E0406",
+                "`**=` cannot combine a BigInt operand with a number operand: JavaScript throws a \
+                 TypeError instead of converting either operand, so this AOT target refuses the \
+                 expression rather than guessing a result",
+                rhs.span(),
+            );
+            return None;
+        }
+        let f64_ty = types.intern(&Type::F64);
+        let rhs_mir =
+            self.convert_expr(rhs, out, shared_struct_ids, shared_next_struct, types, ctx);
+        let dest = self.fresh_local();
+        self.push_temp_local(dest, f64_ty);
+        out.push(MirStmt::Let {
+            local: dest,
+            ty: f64_ty,
+            init: Some(MirExpr::Binary {
+                op: BinaryOp::Pow,
+                left: Box::new(MirExpr::Cast {
+                    expr: Box::new(lhs),
+                    ty: f64_ty,
+                }),
+                right: Box::new(MirExpr::Cast {
+                    expr: Box::new(rhs_mir),
+                    ty: f64_ty,
+                }),
+                ty: f64_ty,
+            }),
+            mutable: false,
+        });
+        Some(MirExpr::Local(dest))
+    }
+
+    fn convert_exponentiation(
+        &mut self,
+        lhs: &HirExpr,
+        rhs: &HirExpr,
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> MirExpr {
+        let lhs_bigint = expr_yields_bigint(lhs, types);
+        let rhs_bigint = expr_yields_bigint(rhs, types);
+        if lhs_bigint && rhs_bigint {
+            return self.convert_bigint_binary(
+                RuntimeOp::BigIntPow,
+                HirBinaryOp::Exp,
+                lhs,
+                rhs,
+                types.intern(&Type::BigInt),
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            );
+        }
+        if lhs_bigint || rhs_bigint {
+            ctx.error(
+                "E0406",
+                "`**` cannot combine a BigInt operand with a number operand: JavaScript throws a \
+                 TypeError instead of converting either operand, so this AOT target refuses the \
+                 expression rather than guessing a result",
+                lhs.span(),
+            );
+            return MirExpr::Unit;
+        }
+        let lhs_mir =
+            self.convert_expr(lhs, out, shared_struct_ids, shared_next_struct, types, ctx);
+        let Some(lhs_mir) = self.coerce_math_arg_to_f64(lhs, lhs_mir, "`**`", 0, types, ctx) else {
+            return MirExpr::Unit;
+        };
+        let rhs_mir =
+            self.convert_expr(rhs, out, shared_struct_ids, shared_next_struct, types, ctx);
+        let Some(rhs_mir) = self.coerce_math_arg_to_f64(rhs, rhs_mir, "`**`", 1, types, ctx) else {
+            return MirExpr::Unit;
+        };
+        MirExpr::Binary {
+            op: BinaryOp::Pow,
+            left: Box::new(lhs_mir),
+            right: Box::new(rhs_mir),
+            ty: types.intern(&Type::F64),
+        }
+    }
+
     fn convert_bigint_binary(
         &mut self,
         bigint_op: RuntimeOp,
@@ -2517,18 +2824,30 @@ impl ExprConverter {
                 MirExpr::Unit
             }
             HirUnaryOp::Delete => {
+                if let Some(mir) = self.convert_delete(
+                    expr,
+                    out,
+                    shared_struct_ids,
+                    shared_next_struct,
+                    types,
+                    ctx,
+                ) {
+                    return mir;
+                }
                 if is_undeletable_place(expr) {
                     ctx.error(
                         DELETE_DIAG,
-                        "`delete` on a property, an indexed element, or a binding cannot be \
-                         represented in this AOT target: JavaScript removes the key and leaves a \
-                         hole, but the AOT array is a dense vector that cannot hold a hole, and an \
-                         AOT struct always owns every declared field, so the value would stay \
-                         readable and `Object.keys` and `in` would still report the key; the target \
-                         refuses instead of returning a result it cannot produce. An optional chain \
-                         is refused for the same reason: a nullish receiver answers `true` without \
-                         removing anything, but a present receiver still needs the removal, and the \
-                         two cases cannot be told apart before the receiver is read"
+                        "`delete` on this place cannot be represented in this AOT target: \
+                         JavaScript removes the key and leaves a hole, but the AOT array is a dense \
+                         vector that cannot hold a hole, and an AOT struct always owns every \
+                         declared field, so the value would stay readable and `Object.keys` and \
+                         `in` would still report the key; only a property whose declared type can \
+                         hold `undefined` (a class field declared `x?: T` or `x: T | undefined`, or \
+                         an object-literal field whose value has type `T | undefined`) can be \
+                         deleted, because for it the removal is the `Option` field becoming `None`; \
+                         deleting an array index, a binding, a computed key, or a non-optional \
+                         property is refused instead of returning a result the target cannot \
+                         produce"
                             .to_owned(),
                         expr.span(),
                     );

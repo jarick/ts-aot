@@ -5,9 +5,10 @@ use super::super::literals::{
 };
 use super::super::types::emit_type_id_with_ctx;
 use super::coerce::{
-    bitwise_operand_ty, common_numeric_target, division_value_ty, existing_f64_id,
-    integer_arithmetic_in_float, is_js_bitwise_expr, numeric_coerce_exact, numeric_expr_ty,
-    unsigned_negation_in_wide_integer, unsigned_operand_negation_in_wide_integer,
+    bitwise_operand_ty, common_numeric_target, division_value_ty, emit_owned_value,
+    existing_f64_id, integer_arithmetic_in_float, is_js_bitwise_expr, numeric_coerce_exact,
+    numeric_expr_ty, optional_coerce, unsigned_negation_in_wide_integer,
+    unsigned_operand_negation_in_wide_integer,
 };
 use super::equality::emit_nullish_literal_equality;
 use super::equality_optional::{
@@ -16,8 +17,8 @@ use super::equality_optional::{
 };
 use super::expr::emit_expr;
 use super::helpers::{
-    is_float_type, is_function_value, is_integer_type, is_numeric_primitive_target,
-    is_numeric_type, value_ty,
+    is_dynamic_expr, is_float_type, is_function_value, is_integer_type,
+    is_numeric_primitive_target, is_numeric_type, struct_field_decl_ty, value_ty,
 };
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
@@ -80,25 +81,35 @@ pub(super) fn emit_optional_chain_assign(
             ));
         }
     };
-    let field_ident = match types.resolve(inner_ty) {
-        Some(_) => {
-            let struct_id = types
-                .struct_id(inner_ty)
-                .ok_or(BackendError::NotImplemented(
-                    "optional field assign: base is not a struct",
-                ))?;
-            ctx.struct_field_ident(struct_id, *field)
-        }
+    let struct_id = match types.resolve(inner_ty) {
+        Some(_) => types
+            .struct_id(inner_ty)
+            .ok_or(BackendError::NotImplemented(
+                "optional field assign: base is not a struct",
+            ))?,
         None => {
             return Err(BackendError::NotImplemented(
                 "optional field assign: inner type unresolved",
             ));
         }
     };
-    let value = emit_expr(value, ctx, emit_env, body_ctx)?;
+    let field_ident = ctx.struct_field_ident(struct_id, *field);
+    let value_tokens = emit_owned_value(value, ctx, emit_env, body_ctx)?;
+    let value_tokens = match struct_field_decl_ty(emit_env, struct_id, *field) {
+        Some(field_ty) => optional_coerce(
+            value,
+            value_tokens,
+            field_ty,
+            ctx,
+            emit_env,
+            body_ctx,
+            false,
+        )?,
+        None => value_tokens,
+    };
     Ok(Some(quote! {
         if #inner_tokens.is_some() {
-            (*#inner_tokens.as_mut().unwrap().#field_ident.borrow_mut()) = #value;
+            (*#inner_tokens.as_mut().unwrap().#field_ident.borrow_mut()) = #value_tokens;
         }
     }))
 }
@@ -106,7 +117,12 @@ pub(super) fn emit_optional_chain_assign(
 fn is_bitwise_op(op: BinaryOp) -> bool {
     matches!(
         op,
-        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr
+        BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::BitXor
+            | BinaryOp::Shl
+            | BinaryOp::Shr
+            | BinaryOp::Usr
     )
 }
 
@@ -156,6 +172,15 @@ fn js_int32_operand(
         }));
     }
     if is_js_bitwise_expr(expr) {
+        if matches!(
+            expr,
+            MirExpr::Binary {
+                op: BinaryOp::Usr,
+                ..
+            }
+        ) {
+            return Ok(quote!((#tokens) as i32));
+        }
         return Ok(tokens);
     }
     let declared = value_ty(expr, ctx, emit_env, body_ctx)
@@ -375,6 +400,13 @@ pub(super) fn emit_binary_expr_in(
         BinaryOp::BitXor => quote!(#left_tokens ^ #right_tokens),
         BinaryOp::Shl => quote!((#left_tokens).wrapping_shl((#right_tokens) as u32)),
         BinaryOp::Shr => quote!((#left_tokens).wrapping_shr((#right_tokens) as u32)),
+        BinaryOp::Usr => {
+            quote!(((#left_tokens as u32) >> (((#right_tokens) as u32) & 31)))
+        }
+        BinaryOp::Pow => {
+            ctx.mark_runtime_used();
+            quote!(__ts_aot_math_pow((#left_tokens) as f64, (#right_tokens) as f64))
+        }
     })
 }
 
@@ -420,6 +452,10 @@ pub(super) fn emit_cast_expr(
         return Ok(tokens);
     }
     let inner = emit_expr(expr, ctx, emit_env, body_ctx)?;
+    if is_dynamic_expr(expr, body_ctx) {
+        let cast_ty = emit_type_id_with_ctx(ty, emit_env, ctx);
+        return Ok(quote!(ts_aot_runtime::__ts_aot_caught_to::<#cast_ty>(&#inner)));
+    }
     if !is_numeric_primitive_target(types.resolve(ty)) {
         return Err(BackendError::Internal(format!(
             "MirExpr::Cast target TypeId({}) is not a numeric primitive; \

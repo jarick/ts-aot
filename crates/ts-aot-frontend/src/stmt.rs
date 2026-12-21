@@ -81,6 +81,7 @@ impl SkeletonEnv<'_> {
             ty: init_ty_id,
             init: Some(init),
             narrowed: false,
+            inferred: true,
         });
         let temp_ref = HirExpr::Local {
             id: temp_id,
@@ -164,6 +165,7 @@ impl SkeletonEnv<'_> {
                 ty: binding_ty,
                 init: Some(init_call),
                 narrowed: false,
+                inferred: true,
             });
         }
         declared
@@ -2011,6 +2013,23 @@ impl SkeletonBuilder {
                     Declaration::FunctionDeclaration(f) => {
                         self.walk_local_function_decl(senv, f, out, scope);
                     }
+                    Declaration::TSModuleDeclaration(ns) => {
+                        senv.report_unsupported(
+                            crate::namespace::UNSUPPORTED_NAMESPACE_CODE,
+                            "a namespace declared inside a function body is not supported in this \
+                             AOT target; hoist it to the module scope, or use a plain object \
+                             literal for a local value",
+                            ns.span,
+                        );
+                    }
+                    Declaration::TSGlobalDeclaration(global) => {
+                        senv.report_unsupported(
+                            crate::namespace::UNSUPPORTED_NAMESPACE_CODE,
+                            "a `declare global` block inside a function body is not supported in \
+                             this AOT target",
+                            global.span,
+                        );
+                    }
                     other => {
                         senv.report_unwalked(
                             "statement form is not supported by the body walker",
@@ -2378,6 +2397,7 @@ impl SkeletonBuilder {
             ty,
             init: Some(closure),
             narrowed: false,
+            inferred: true,
         };
         let forwardable = matches!(&stmt, HirStmt::Let { init: Some(closure), .. }
             if matches!(closure, HirExpr::Closure { captures, .. } if captures.is_empty()));
@@ -2522,7 +2542,8 @@ impl SkeletonBuilder {
     ) {
         let iter = self.walk_expr(senv, &f.right, scope);
         scope.push();
-        let binding = self.for_binding(senv, &f.left, scope, None);
+        let key_ty = senv.types.intern(&ts_aot_core::Type::String);
+        let binding = self.for_binding(senv, &f.left, scope, Some(key_ty));
         let body = self.walk_child(senv, &f.body, scope);
         scope.pop();
         out.push(HirStmt::ForIn {
@@ -2941,6 +2962,7 @@ impl SkeletonBuilder {
             ty: init_ty_id,
             init: Some(rhs),
             narrowed: false,
+            inferred: true,
         });
         let temp_ref = HirExpr::Local {
             id: temp_id,
@@ -3394,6 +3416,7 @@ impl SkeletonBuilder {
                 ty,
                 init,
                 narrowed: false,
+                inferred: d.type_annotation.is_none(),
             });
             if let Some(presence) = provable_presence
                 && self.conditional_depth == 0
@@ -3520,6 +3543,14 @@ fn for_of_element_ty(senv: &mut SkeletonEnv<'_>, iter: &HirExpr) -> Option<TypeI
         Some(Type::Array { element }) => Some(element),
         Some(Type::Generator { inner, .. }) => Some(inner),
         Some(Type::String) => Some(senv.types.intern(&Type::String)),
+        Some(Type::Optional { inner, .. }) => {
+            let present = senv.types.resolve(inner).cloned();
+            match present {
+                Some(Type::Array { element }) => Some(element),
+                Some(Type::Generator { inner: element, .. }) => Some(element),
+                _ => generator_call_element_ty(senv, iter),
+            }
+        }
         _ => generator_call_element_ty(senv, iter),
     }
 }

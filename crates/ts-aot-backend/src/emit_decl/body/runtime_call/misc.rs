@@ -174,6 +174,7 @@ pub(super) fn emit_misc_runtime_call(
             ))?;
             let identity_field =
                 struct_identity_field(&args[0], &args[1], &a_ty, &b_ty, ctx, emit_env, body_ctx);
+            ctx.mark_runtime_used();
             let comparison = emit_same_value(
                 types,
                 &a_ty,

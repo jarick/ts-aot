@@ -77,6 +77,16 @@ pub(super) fn for_header_fragment<'a>(s: &'a str, fn_name: &str) -> &'a str {
         .unwrap_or("")
 }
 
+pub(super) fn for_body_fragment<'a>(s: &'a str, fn_name: &str) -> &'a str {
+    let after_fn = s.split(&format!("fn {fn_name}")).nth(1).unwrap_or("");
+    let after_loop = after_fn.split("loop {").nth(1).unwrap_or("");
+    let body = after_loop
+        .split_once("break ;")
+        .map_or(after_loop, |(_, body)| body);
+    let end = body.find("} }").unwrap_or(body.len());
+    &body[..end]
+}
+
 pub(super) fn extract_dispatch_table(s: &str) -> String {
     let after_table = s.find("__TS_AOT_DISPATCH_TABLE").unwrap_or(0);
     let from = s[after_table..]
@@ -96,6 +106,7 @@ pub(super) fn optional_binary_func(
         id: LocalId::from_raw(0),
         name: Atom::from("x"),
         ty: param_ty,
+        rest: false,
     }];
     f.ret = ret_ty;
     f

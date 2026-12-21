@@ -133,13 +133,13 @@ fn const_default_array_in_function_context_uses_arena_vec() {
         .filter(|c| !c.is_whitespace())
         .collect();
     assert!(
-        norm.contains("ts_aot_runtime::bumpalo::collections::Vec::new_in(__ctx.arena)"),
+        norm.contains("ts_aot_runtime::Array::new(__ctx,ts_aot_runtime::bumpalo::collections::Vec::new_in(__ctx.arena))"),
         "an array const default in a function context must allocate in the arena \
-         (`ts_aot_runtime::bumpalo::collections::Vec::new_in(__ctx.arena)`), not a std Vec; got: {norm}"
+         (`ts_aot_runtime::Array::new` over `ts_aot_runtime::bumpalo::collections::Vec::new_in(__ctx.arena)`), not a std Vec; got: {norm}"
     );
     let source = format!(
         "pub fn array_default<'a>(__ctx: &ts_aot_runtime::Ctx<'a>) \
-         -> ts_aot_runtime::bumpalo::collections::Vec<'a, i64> {{ {tokens} }}"
+         -> ts_aot_runtime::Array<'a, i64> {{ {tokens} }}"
     );
     check_generated_crate("generated_check_const_default", &source);
 }
@@ -181,6 +181,7 @@ fn string_index_passes_ctx_to_char_at() {
         id: param,
         name: Atom::from("s"),
         ty: string_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -251,6 +252,7 @@ fn object_keys_struct_literal_emits_arena_array_with_ctx() {
         id: param,
         name: Atom::from("p"),
         ty: struct_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -335,6 +337,7 @@ fn object_keys_orders_canonical_integer_keys_before_string_keys() {
         id: param,
         name: Atom::from("bag"),
         ty: struct_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -423,11 +426,13 @@ fn weak_map_set_evaluates_a_call_valued_receiver_once() {
             id: key_param,
             name: Atom::from("k"),
             ty: key_ty,
+            rest: false,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: i64_ty,
+            rest: false,
         },
     ];
     store.body = MirBody {
@@ -519,6 +524,7 @@ fn weak_map_set_refreshes_liveness_after_a_shared_key_reassignment() {
         optional: Vec::new(),
         ret: void_ty,
         err: None,
+        variadic: false,
     });
     let wm_param = LocalId::from_raw(0);
     let new_key_param = LocalId::from_raw(1);
@@ -532,11 +538,13 @@ fn weak_map_set_refreshes_liveness_after_a_shared_key_reassignment() {
             id: wm_param,
             name: Atom::from("wm"),
             ty: weak_map_ty,
+            rest: false,
         },
         MirParam {
             id: new_key_param,
             name: Atom::from("new_k"),
             ty: key_ty,
+            rest: false,
         },
     ];
     f.body = MirBody {
@@ -756,11 +764,13 @@ fn array_set_stages_the_index_whenever_the_value_is_staged() {
             id: arr_param,
             name: Atom::from("arr"),
             ty: arr_ty,
+            rest: false,
         },
         MirParam {
             id: idx_param,
             name: Atom::from("i"),
             ty: i64_ty,
+            rest: false,
         },
     ];
     f.body = MirBody {

@@ -440,11 +440,13 @@ fn weakmap_liveness_refresh_on_reassignment_is_guarded_by_key_identity() {
             id: wm_param,
             name: Atom::from("wm"),
             ty: wm_handle_ty,
+            rest: false,
         },
         MirParam {
             id: key_param,
             name: Atom::from("new_k"),
             ty: key_struct_ty,
+            rest: false,
         },
     ];
     let key_local = LocalId::from_raw(2);
@@ -594,11 +596,13 @@ fn weakmap_liveness_keeps_a_self_assigned_field_less_key() {
             id: wm_param,
             name: Atom::from("wm"),
             ty: wm_handle_ty,
+            rest: false,
         },
         MirParam {
             id: key_param,
             name: Atom::from("new_k"),
             ty: key_struct_ty,
+            rest: false,
         },
     ];
     let key_local = LocalId::from_raw(2);
@@ -749,6 +753,7 @@ fn weakmap_liveness_unaffected_by_field_assignment_on_key_local() {
         id: wm_param,
         name: Atom::from("wm"),
         ty: wm_handle_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -1038,6 +1043,7 @@ fn array_from_mapped_mapper_returning_self_capture_taints_the_destination() {
         optional: vec![false],
         ret: i32_ty,
         err: None,
+        variadic: false,
     });
     let result_ty = types.intern(&Type::Array { element: fn_ty });
     let prog = MirProgram::new(ModuleId::from_raw(0));

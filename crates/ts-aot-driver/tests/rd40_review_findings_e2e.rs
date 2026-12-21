@@ -280,7 +280,7 @@ fn a_nested_integer_expression_emits_the_wide_checked_form() {
     let normalized: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         normalized.contains(
-            "__ts_aot_array_integer_element_from::<i64,i128>((((arr[0asusize])asi128)-((7)asi128))*((2)asi128))"
+            "__ts_aot_array_integer_element_from::<i64,i128>((((__ts_aot_array_read::<u64>(&(arr),0asi64))asi128)-((7)asi128))*((2)asi128))"
         ),
         "a nested integer expression must keep the exact i128 form, got:\n{rust}"
     );

@@ -15,6 +15,7 @@ pub fn substitute_param(
         name: param.name.clone(),
         ty: substitute_type(param.ty, mapping, types, result),
         optional: param.optional,
+        rest: param.rest,
     }
 }
 
@@ -28,6 +29,7 @@ pub fn substitute_field(
         name: field.name.clone(),
         ty: substitute_type(field.ty, mapping, types, result),
         declare: field.declare,
+        inferred: field.inferred,
     }
 }
 
@@ -114,6 +116,7 @@ pub fn substitute_type(
             optional,
             ret,
             err,
+            variadic,
         } => {
             let new_params: Vec<TypeId> = params
                 .iter()
@@ -130,6 +133,7 @@ pub fn substitute_type(
                     optional: optional.clone(),
                     ret: new_ret,
                     err: new_err,
+                    variadic,
                 },
             )
         }
