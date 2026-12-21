@@ -170,6 +170,7 @@ fn type_resolved_recurses_through_composites() {
             optional: vec![false],
             ret: gp,
             err: None,
+            variadic: false,
         }),
         types.intern(&Type::Promise { ok: gp, err: None }),
         types.intern(&Type::Result { ok: i32, err: gp }),
@@ -192,6 +193,7 @@ fn type_resolved_recurses_through_composites() {
             optional: vec![false],
             ret: i32,
             err: None,
+            variadic: false,
         }),
         types.intern(&Type::Promise {
             ok: i32,
@@ -353,12 +355,14 @@ fn bind_param_ty_resolved_peels_fn_params_and_ret() {
         optional: vec![false],
         ret: types.intern(&Type::GenericParam { id: gp1 }),
         err: None,
+        variadic: false,
     };
     let arg = types.intern(&Type::Fn {
         params: vec![i32],
         optional: vec![false],
         ret: bool_ty,
         err: None,
+        variadic: false,
     });
     bind_param_ty_resolved(param, Some(arg), &mut found, &mut HashSet::new(), &types);
     assert_eq!(found.get(&gp0), Some(&i32));
@@ -458,12 +462,14 @@ fn infer_type_args_with_multiple_type_params() {
                 id: ts_aot_core::LocalId::from_raw(0),
                 name: Atom::from("a"),
                 ty: types.intern(&Type::GenericParam { id: gp0 }),
+                rest: false,
             },
             HirParam {
                 optional: false,
                 id: ts_aot_core::LocalId::from_raw(1),
                 name: Atom::from("b"),
                 ty: types.intern(&Type::GenericParam { id: gp1 }),
+                rest: false,
             },
         ],
         ret_ty,
@@ -539,12 +545,14 @@ fn infer_type_args_conflict_blocks_single_param_arg_fallback() {
                 id: ts_aot_core::LocalId::from_raw(0),
                 name: Atom::from("a"),
                 ty: types.intern(&Type::GenericParam { id: gp }),
+                rest: false,
             },
             HirParam {
                 optional: false,
                 id: ts_aot_core::LocalId::from_raw(1),
                 name: Atom::from("b"),
                 ty: types.intern(&Type::GenericParam { id: gp }),
+                rest: false,
             },
         ],
         i32,

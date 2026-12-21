@@ -520,6 +520,8 @@ fn fmt_bin_op(op: BinaryOp) -> &'static str {
         BinaryOp::BitXor => "^",
         BinaryOp::Shl => "<<",
         BinaryOp::Shr => ">>",
+        BinaryOp::Usr => ">>>",
+        BinaryOp::Pow => "**",
     }
 }
 
@@ -653,6 +655,7 @@ fn fmt_op(op: RuntimeOp) -> &'static str {
         RuntimeOp::BigIntXor => "bigint_xor",
         RuntimeOp::BigIntShl => "bigint_shl",
         RuntimeOp::BigIntShr => "bigint_shr",
+        RuntimeOp::BigIntPow => "bigint_pow",
         RuntimeOp::BigIntLt => "bigint_lt",
         RuntimeOp::BigIntLe => "bigint_le",
         RuntimeOp::BigIntGt => "bigint_gt",

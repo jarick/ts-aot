@@ -82,12 +82,18 @@ pub fn substitute_decl(
                 .collect(),
         },
         HirDecl::Interface { name } => HirDecl::Interface { name: name.clone() },
-        HirDecl::Global { name, ty, init } => HirDecl::Global {
+        HirDecl::Global {
+            name,
+            ty,
+            init,
+            inferred,
+        } => HirDecl::Global {
             name: name.clone(),
             ty: substitute_type(*ty, mapping, types, result),
             init: init
                 .as_ref()
                 .map(|e| substitute_expr(e, mapping, types, result)),
+            inferred: *inferred,
         },
     }
 }

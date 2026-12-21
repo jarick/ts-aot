@@ -26,6 +26,7 @@ fn promise_combinator_is_rejected() {
         id: promises,
         name: Atom::from("promises"),
         ty: array_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -72,6 +73,7 @@ fn promise_resolving_to_arena_array_is_rejected() {
         id: arr,
         name: Atom::from("arr"),
         ty: array_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -104,6 +106,7 @@ fn promise_passthrough_of_arena_array_is_allowed() {
         id: p,
         name: Atom::from("p"),
         ty: promise_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -116,7 +119,7 @@ fn promise_passthrough_of_arena_array_is_allowed() {
         .to_string();
     let normalized: String = s.split_whitespace().collect();
     assert!(
-        normalized.contains("Promise<ts_aot_runtime::bumpalo::collections::Vec<'a,i64>>"),
+        normalized.contains("Promise<ts_aot_runtime::Array<'a,i64>>"),
         "the promise type must keep the arena-backed element type in the signature, got:\n{s}"
     );
     assert!(
@@ -239,6 +242,7 @@ fn promise_instances_of_arena_promise_are_rejected() {
         id: p,
         name: Atom::from("p"),
         ty: promise_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -290,6 +294,7 @@ fn promise_resolve_widens_integer_width_to_target() {
         id: src,
         name: Atom::from("src"),
         ty: i64_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {

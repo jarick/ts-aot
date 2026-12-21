@@ -27,6 +27,7 @@ fn class_with_fields_and_methods(
                 name: Atom::new_inline(n),
                 ty: TypeId::from_raw(t),
                 declare: false,
+                inferred: true,
             })
             .collect(),
         methods: methods
@@ -38,6 +39,7 @@ fn class_with_fields_and_methods(
                     id: ts_aot_core::LocalId::from_raw(0),
                     name: Atom::new_inline("self"),
                     ty: TypeId::from_raw(p),
+                    rest: false,
                 }],
                 ret: TypeId::from_raw(0),
                 throws: None,

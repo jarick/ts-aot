@@ -54,6 +54,8 @@ fn binary_op_variants_are_distinct() {
         BinaryOp::BitXor,
         BinaryOp::Shl,
         BinaryOp::Shr,
+        BinaryOp::Usr,
+        BinaryOp::Pow,
     ];
     for (i, a) in ops.iter().enumerate() {
         for (j, b) in ops.iter().enumerate() {

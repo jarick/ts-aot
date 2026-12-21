@@ -140,7 +140,7 @@ fn emit_type(ty: &Type, emit_env: &EmitEnv, ctx: &EmitCtx, mode: LifetimeMode) -
         Type::Array { element } => {
             let element_tokens = rec(*element);
             let lt = mode.lifetime();
-            quote!(ts_aot_runtime::bumpalo::collections::Vec<#lt, #element_tokens>)
+            quote!(ts_aot_runtime::Array<#lt, #element_tokens>)
         }
         Type::Struct { id } => {
             let ident = ctx.struct_ident(*id);

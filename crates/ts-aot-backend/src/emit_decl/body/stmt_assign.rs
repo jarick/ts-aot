@@ -261,7 +261,11 @@ pub(super) fn emit_assign_stmt(
                 value_tokens
             };
             if is_owned_global(name, ctx, emit_env) {
-                quote!(#coerced.iter().cloned().collect::<::std::vec::Vec<_>>())
+                quote!(ts_aot_runtime::__ts_aot_array_from(__ctx, &#coerced)
+                    .contents()
+                    .iter()
+                    .cloned()
+                    .collect::<::std::vec::Vec<_>>())
             } else if ctx.is_struct_global(name) {
                 quote!(::core::option::Option::Some(#coerced))
             } else {

@@ -1610,6 +1610,7 @@ fn convert_expr_indirect_call_with_function_typed_callee_emits_indirect_call() {
         optional: vec![false],
         ret: i64_ty,
         err: None,
+        variadic: false,
     });
     let cb = HirExpr::Global {
         name: Atom::from("cb"),
@@ -4508,6 +4509,7 @@ fn convert_expr_call_to_promise_then_with_mismatched_handler_emits_e0509_via_set
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: bool_ty,
+            rest: false,
         }],
         ret: i64_ty,
         throws: None,
@@ -4644,6 +4646,7 @@ fn unknown_closure_return_does_not_inherit_enclosing_promise_type() {
         optional: vec![],
         ret: error,
         err: None,
+        variadic: false,
     });
     for closure_ty in [error, unknown_fn] {
         let mut c = ExprConverter::new();

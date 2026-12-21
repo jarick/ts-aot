@@ -201,6 +201,7 @@ fn features_for(op: RuntimeOp) -> &'static [RuntimeFeature] {
         | RuntimeOp::BigIntXor
         | RuntimeOp::BigIntShl
         | RuntimeOp::BigIntShr
+        | RuntimeOp::BigIntPow
         | RuntimeOp::BigIntLt
         | RuntimeOp::BigIntLe
         | RuntimeOp::BigIntGt

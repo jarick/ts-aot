@@ -326,14 +326,14 @@ fn main() {
     let ctx = Ctx { arena: &bump, host: &host };
     let nested = review_batch_stmt_nested::nested(&ctx);
     assert_eq!(nested.len(), 1, "node returns one row");
-    assert_eq!(&nested[0][..], &[1.0, 2.0][..], "node returns [[1, 2]]");
+    assert_eq!(&nested.read(0).contents()[..], &[1.0, 2.0][..], "node returns [[1, 2]]");
     let empty = review_batch_stmt_nested::emptyNested(&ctx);
     assert_eq!(empty.len(), 1, "node returns one empty row");
-    assert!(empty[0].is_empty(), "node returns [[]]");
+    assert!(empty.read(0).is_empty(), "node returns [[]]");
     let two = review_batch_stmt_nested::twoRows(&ctx);
     assert_eq!(two.len(), 2, "node returns two rows");
-    assert_eq!(&two[0][..], &[1.0][..], "node returns the row [1]");
-    assert_eq!(&two[1][..], &[2.0, 3.0][..], "node returns the row [2, 3]");
+    assert_eq!(&two.read(0).contents()[..], &[1.0][..], "node returns the row [1]");
+    assert_eq!(&two.read(1).contents()[..], &[2.0, 3.0][..], "node returns the row [2, 3]");
     println!("ok");
 }
 "#;

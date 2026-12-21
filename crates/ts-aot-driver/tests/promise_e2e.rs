@@ -377,7 +377,7 @@ fn e2e_promise_passthrough_of_arena_array_is_allowed() {
         .expect("emit-rust must populate rust_source");
     let rust = common::normalize_rust(&rust);
     assert!(
-        rust.contains("Promise<ts_aot_runtime::bumpalo::collections::Vec<'a, f64>>"),
+        rust.contains("Promise<ts_aot_runtime::Array<'a, f64>>"),
         "the promise signature must keep the arena-backed element type; got:\n{rust}"
     );
     assert!(

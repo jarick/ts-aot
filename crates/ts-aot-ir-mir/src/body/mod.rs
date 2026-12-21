@@ -220,6 +220,8 @@ pub enum BinaryOp {
     BitXor,
     Shl,
     Shr,
+    Usr,
+    Pow,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -518,6 +520,7 @@ pub enum RuntimeOp {
     BigIntXor,
     BigIntShl,
     BigIntShr,
+    BigIntPow,
     BigIntLt,
     BigIntLe,
     BigIntGt,

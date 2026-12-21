@@ -4,6 +4,7 @@ use serde::ser::Serialize;
 use bumpalo::collections::Vec as BumpVec;
 
 use crate::arena::Ctx;
+use crate::array_handle::Array;
 use crate::host::__ts_aot_throw;
 use crate::string::JsString;
 
@@ -23,17 +24,20 @@ pub fn __ts_aot_json_parse_string<'a>(ctx: &Ctx<'a>, text: &JsString<'_>) -> JsS
 pub fn __ts_aot_json_parse_vec_string<'a>(
     ctx: &Ctx<'a>,
     text: &JsString<'_>,
-) -> BumpVec<'a, JsString<'a>> {
+) -> Array<'a, JsString<'a>> {
     let json_source: String = match text {
         JsString::Valid(s) => (*s).to_owned(),
         JsString::Raw(units) => String::from_utf16_lossy(units),
     };
     match serde_json::from_str::<Vec<String>>(&json_source) {
-        Ok(values) => BumpVec::from_iter_in(
-            values
-                .iter()
-                .map(|s| JsString::Valid(ctx.arena.alloc_str(s))),
-            ctx.arena,
+        Ok(values) => Array::new(
+            ctx,
+            BumpVec::from_iter_in(
+                values
+                    .iter()
+                    .map(|s| JsString::Valid(ctx.arena.alloc_str(s))),
+                ctx.arena,
+            ),
         ),
         Err(err) => __ts_aot_throw(format!("JSON.parse failed: {err}")),
     }

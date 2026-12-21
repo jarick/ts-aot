@@ -238,8 +238,8 @@ fn a_declared_array_return_type_reaches_both_ternary_arms() {
     let main = format!(
         "use ts_aot_runtime::{{Bump, Ctx, Host}};\n\n\
          struct NoHost;\nimpl Host for NoHost {{}}\n\n\
-         fn join(values: &[f64]) -> String {{\n    \
-         values.iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(\",\")\n}}\n\n\
+         fn join(values: &ts_aot_runtime::Array<'_, f64>) -> String {{\n    \
+         values.contents().iter().map(std::string::ToString::to_string).collect::<Vec<_>>().join(\",\")\n}}\n\n\
          fn main() {{\n    let host = NoHost;\n    let bump = Bump::new();\n    \
          let ctx = Ctx {{ arena: &bump, host: &host }};\n    \
          assert_eq!(join(&cr_flow_ternary::pick(&ctx, true)), \"{yes}\");\n    \

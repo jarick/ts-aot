@@ -152,6 +152,7 @@ mod tests {
             name: Atom::new_inline("1"),
             ty: TypeId::from_raw(2),
             init: None,
+            inferred: false,
         });
         prog.push_decl(HirDecl::Class(HirClass {
             name: Atom::new_inline("3"),
@@ -161,6 +162,7 @@ mod tests {
                 name: Atom::new_inline("4"),
                 ty: TypeId::from_raw(5),
                 declare: false,
+                inferred: true,
             }],
             methods: vec![],
             extends: None,

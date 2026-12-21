@@ -1,7 +1,7 @@
 use super::super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use super::super::super::types::emit_type_id_with_ctx;
 use super::super::call::emit_array_slice_arg;
-use super::super::coerce::{emit_owned_value, numeric_coerce, optional_coerce};
+use super::super::coerce::{emit_owned_value, existing_f64_id, numeric_coerce, optional_coerce};
 use super::super::equality::index_of_element_is_comparable;
 use super::super::expr::emit_expr;
 use super::super::helpers::{is_float_type, is_integer_type, value_ty};
@@ -81,13 +81,38 @@ pub(super) fn emit_array_index_of_runtime_call(
             let from = match args.get(2) {
                 None | Some(MirExpr::Unit | MirExpr::Null { .. }) => quote!(0_i64),
                 Some(from) => {
-                    let tokens = emit_expr(from, ctx, emit_env, body_ctx)?;
-                    let optional = value_ty(from, ctx, emit_env, body_ctx)
-                        .is_some_and(|ty| matches!(types.resolve(ty), Some(Type::Optional { .. })));
-                    if optional {
-                        quote!((#tokens).map_or(0_i64, |from| from as i64))
+                    let literal = match from {
+                        MirExpr::Int { value, .. } => Some(*value as f64),
+                        MirExpr::Float { value, .. } => Some(*value),
+                        _ => None,
+                    }
+                    .filter(|value| value.is_finite());
+                    if let Some(value) = literal {
+                        let value = if value.fract() == 0.0 {
+                            match value.to_string().parse::<i64>() {
+                                Ok(integer) => proc_macro2::Literal::i64_unsuffixed(integer),
+                                Err(_) => proc_macro2::Literal::f64_unsuffixed(value),
+                            }
+                        } else {
+                            proc_macro2::Literal::f64_unsuffixed(value)
+                        };
+                        quote!((#value) as i64)
                     } else {
-                        quote!((#tokens) as i64)
+                        let tokens = emit_expr(from, ctx, emit_env, body_ctx)?;
+                        let optional = value_ty(from, ctx, emit_env, body_ctx).is_some_and(|ty| {
+                            matches!(types.resolve(ty), Some(Type::Optional { .. }))
+                        });
+                        if optional {
+                            quote!((#tokens).map_or(0_i64, |from| (from as f64) as i64))
+                        } else {
+                            let float = match existing_f64_id(types) {
+                                Some(float_ty) => {
+                                    numeric_coerce(from, tokens, float_ty, ctx, emit_env, body_ctx)
+                                }
+                                None => tokens,
+                            };
+                            quote!((#float) as i64)
+                        }
                     }
                 }
             };
@@ -128,7 +153,7 @@ pub(super) fn emit_array_index_of_runtime_call(
                     };
                     let none_arm = if element_is_optional {
                         quote!(__ts_aot_array_index_of::<#element_ty>(
-                            #arr_binding,
+                            &#arr_binding,
                             &::core::option::Option::None,
                             #from_binding,
                         ))
@@ -136,7 +161,7 @@ pub(super) fn emit_array_index_of_runtime_call(
                         quote!(-1.0_f64)
                     };
                     return Ok(quote!({
-                        let #arr_binding = #arr;
+                        let #arr_binding = *#arr;
                         let #needle_binding = #needle;
                         let #from_binding = #from;
                         match #needle_binding {
@@ -146,7 +171,7 @@ pub(super) fn emit_array_index_of_runtime_call(
                                     && ((#value_binding) as f64) < <#integer_ty>::MAX as f64 + 1.0
                                 {
                                     __ts_aot_array_index_of::<#element_ty>(
-                                        #arr_binding,
+                                        &#arr_binding,
                                         &(#converted),
                                         #from_binding,
                                     )
@@ -164,7 +189,7 @@ pub(super) fn emit_array_index_of_runtime_call(
                     quote!((#needle_binding) as #integer_ty)
                 };
                 return Ok(quote!({
-                    let #arr_binding = #arr;
+                    let #arr_binding = *#arr;
                     let #needle_binding = (#raw_needle) as f64;
                     let #from_binding = #from;
                     if (#needle_binding).fract() == 0.0
@@ -172,7 +197,7 @@ pub(super) fn emit_array_index_of_runtime_call(
                         && ((#needle_binding) as f64) < <#integer_ty>::MAX as f64 + 1.0
                     {
                         __ts_aot_array_index_of::<#element_ty>(
-                            #arr_binding,
+                            &#arr_binding,
                             &(#needle_value),
                             #from_binding,
                         )
@@ -186,13 +211,13 @@ pub(super) fn emit_array_index_of_runtime_call(
                 let needle_binding = body_ctx.alloc_hoist_ident("__ts_index_needle");
                 let from_binding = body_ctx.alloc_hoist_ident("__ts_index_from");
                 return Ok(quote!({
-                    let #arr_binding = #arr;
+                    let #arr_binding = *#arr;
                     let #needle_binding = #needle;
                     let #from_binding = #from;
                     match #needle_binding {
                         ::core::option::Option::Some(__ts_needle) =>
                             __ts_aot_array_index_of::<#element_ty>(
-                                #arr_binding,
+                                &#arr_binding,
                                 &__ts_needle,
                                 #from_binding,
                             ),
@@ -200,9 +225,19 @@ pub(super) fn emit_array_index_of_runtime_call(
                     }
                 }));
             }
-            Ok(quote!(__ts_aot_array_index_of::<#element_ty>(
-                #arr, &#needle, #from
-            )))
+            let arr_binding = body_ctx.alloc_hoist_ident("__ts_index_arr");
+            let needle_binding = body_ctx.alloc_hoist_ident("__ts_index_needle");
+            let from_binding = body_ctx.alloc_hoist_ident("__ts_index_from");
+            Ok(quote!({
+                let #arr_binding = *#arr;
+                let #needle_binding = #needle;
+                let #from_binding = #from;
+                __ts_aot_array_index_of::<#element_ty>(
+                    &#arr_binding,
+                    &#needle_binding,
+                    #from_binding,
+                )
+            }))
         }
         _ => super::emit_default_runtime_call(op, args, ctx, emit_env, body_ctx),
     }

@@ -39,8 +39,36 @@ pub(super) fn resolve_type_reference(
                 None => types.intern(&Type::Error),
             }
         }
-        oxc_ast::ast::TSTypeName::QualifiedName(_)
-        | oxc_ast::ast::TSTypeName::ThisExpression(_) => types.intern(&Type::Error),
+        oxc_ast::ast::TSTypeName::QualifiedName(qualified) => {
+            let mut segments: Vec<String> = Vec::new();
+            if !flatten_qualified_name(&qualified.left, &mut segments) {
+                return types.intern(&Type::Error);
+            }
+            segments.push(qualified.right.name.as_str().to_owned());
+            let name = segments.join("::");
+            lookup
+                .aliases
+                .and_then(|m| m.get(&name).copied())
+                .or_else(|| lookup.class_types.and_then(|m| m.get(&name).copied()))
+                .unwrap_or_else(|| types.intern(&Type::Error))
+        }
+        oxc_ast::ast::TSTypeName::ThisExpression(_) => types.intern(&Type::Error),
+    }
+}
+
+fn flatten_qualified_name(name: &oxc_ast::ast::TSTypeName<'_>, out: &mut Vec<String>) -> bool {
+    match name {
+        oxc_ast::ast::TSTypeName::IdentifierReference(id) => {
+            out.push(id.name.as_str().to_owned());
+            true
+        }
+        oxc_ast::ast::TSTypeName::QualifiedName(qualified) => {
+            flatten_qualified_name(&qualified.left, out) && {
+                out.push(qualified.right.name.as_str().to_owned());
+                true
+            }
+        }
+        oxc_ast::ast::TSTypeName::ThisExpression(_) => false,
     }
 }
 

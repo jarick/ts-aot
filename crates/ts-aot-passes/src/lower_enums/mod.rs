@@ -56,6 +56,7 @@ pub fn lower_enums(program: &mut HirProgram, types: &mut TypeTable, ctx: &mut Pa
                         name: namespaced_sym,
                         ty: i64_ty,
                         init: Some(HirExpr::Int(value, init_span)),
+                        inferred: false,
                     });
                 }
             }

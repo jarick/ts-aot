@@ -349,6 +349,8 @@ pub(crate) fn __ts_aot_panic_message(payload: &(dyn Any + Send)) -> String {
         n.to_string()
     } else if let Some(n) = payload.downcast_ref::<f64>() {
         n.to_string()
+    } else if let Some(n) = payload.downcast_ref::<crate::bigint::BigIntHandle>() {
+        crate::bigint::__ts_aot_bigint_to_string(n, None)
     } else if let Some(b) = payload.downcast_ref::<bool>() {
         b.to_string()
     } else {

@@ -56,6 +56,7 @@ fn assignment_to_string_global_converts_to_owned_string() {
         id: LocalId::from_raw(0),
         name: Atom::from("s"),
         ty: string_ty,
+        rest: false,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -176,6 +177,7 @@ fn assignment_to_optional_string_global_converts_to_owned_string() {
         id: LocalId::from_raw(0),
         name: Atom::from("s"),
         ty: opt_ty,
+        rest: false,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -223,6 +225,7 @@ fn assignment_of_string_to_optional_string_global_wraps_in_some_owned() {
         id: LocalId::from_raw(0),
         name: Atom::from("s"),
         ty: string_ty,
+        rest: false,
     }];
     f.ret = void_ty;
     f.body = MirBody {

@@ -4,6 +4,7 @@ mod dump;
 mod expr;
 mod frontend;
 mod module;
+mod namespace;
 mod ops;
 mod param_infer;
 mod scope;

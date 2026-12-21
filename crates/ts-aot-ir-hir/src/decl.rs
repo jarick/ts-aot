@@ -17,6 +17,7 @@ pub struct HirParam {
     pub name: Atom,
     pub ty: TypeId,
     pub optional: bool,
+    pub rest: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -24,6 +25,7 @@ pub struct HirField {
     pub name: Atom,
     pub ty: TypeId,
     pub declare: bool,
+    pub inferred: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -90,6 +92,7 @@ pub enum HirDecl {
         name: Atom,
         ty: TypeId,
         init: Option<HirExpr>,
+        inferred: bool,
     },
     Interface {
         name: Atom,

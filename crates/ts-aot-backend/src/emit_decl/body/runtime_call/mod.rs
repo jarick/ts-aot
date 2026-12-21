@@ -92,6 +92,7 @@ pub(super) fn emit_runtime_call(
         | RuntimeOp::BigIntXor
         | RuntimeOp::BigIntShl
         | RuntimeOp::BigIntShr
+        | RuntimeOp::BigIntPow
         | RuntimeOp::BigIntLt
         | RuntimeOp::BigIntLe
         | RuntimeOp::BigIntGt

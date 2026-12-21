@@ -359,6 +359,7 @@ fn generic_class_method_with_call_is_monomorphized() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: t_ty,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -447,7 +448,7 @@ fn empty_param_generic_class_method_is_indexed_and_monomorphized() {
 }
 
 #[test]
-fn generic_function_inside_namespace_is_not_classified() {
+fn generic_function_inside_namespace_is_classified() {
     let (mut program, mut types, mut ctx) = setup();
     let inner = generic_fn(
         "ns_identity",
@@ -472,14 +473,14 @@ fn generic_function_inside_namespace_is_not_classified() {
     let stats = monomorphize(&mut program, &mut types, &mut ctx);
 
     assert_eq!(
-        stats.generic_functions, 0,
-        "namespace fns are invisible to monomorphize (convert_program skips them too)"
+        stats.generic_functions, 1,
+        "a namespace member function is classified like a top-level one"
     );
-    assert_eq!(stats.monomorphized, 0);
-    assert_eq!(stats.calls_rewritten, 0);
+    assert_eq!(stats.monomorphized, 1);
+    assert_eq!(stats.calls_rewritten, 1);
     assert!(
-        find_mono_for(&program, "ns_identity").is_none(),
-        "no mono copy created for skipped namespace fn"
+        find_mono_for(&program, "ns_identity").is_some(),
+        "a generic namespace function must get a specialized copy"
     );
 }
 
@@ -600,8 +601,14 @@ fn monomorphize_namespace_emits_function_inside_namespace() {
     );
     assert_eq!(
         names.len(),
-        2,
-        "monomorphize must preserve namespace-qualified functions in the emitted MIR (caller + outer::ns_identity), got: {:?}",
+        3,
+        "monomorphize must keep the namespace-qualified function, the caller and the \
+         specialization of the namespace function, got: {:?}",
+        names
+    );
+    assert!(
+        find_mono_for(&program, "ns_identity").is_some(),
+        "the namespace function's specialization must be emitted, got: {:?}",
         names
     );
 }
@@ -623,12 +630,14 @@ fn inference_with_concrete_param_before_generic_binds_to_generic() {
                 id: ts_aot_core::LocalId::from_raw(0),
                 name: Atom::from("prefix"),
                 ty: i64_ty,
+                rest: false,
             },
             HirParam {
                 optional: false,
                 id: ts_aot_core::LocalId::from_raw(1),
                 name: Atom::from("value"),
                 ty: t_ty,
+                rest: false,
             },
         ],
         ret: t_ty,
@@ -690,6 +699,7 @@ fn inference_with_array_param_binds_to_element_not_whole_array() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("arr"),
             ty: array_t,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -755,6 +765,7 @@ fn fallback_does_not_bind_unrelated_concrete_param_to_generic() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: i64_ty,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -808,6 +819,7 @@ fn composite_type_with_generic_param_inside_is_not_resolved() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: t_ty,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -826,6 +838,7 @@ fn composite_type_with_generic_param_inside_is_not_resolved() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("arr"),
             ty: array_t,
+            rest: false,
         }],
         ret: array_t,
         throws: None,
@@ -900,6 +913,7 @@ fn worklist_creates_transitive_specialization_for_generic_calling_generic() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: t_ty,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -918,6 +932,7 @@ fn worklist_creates_transitive_specialization_for_generic_calling_generic() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: t_ty,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -1004,6 +1019,7 @@ fn indirect_callee_with_nested_generic_call_is_monomorphized() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: t_ty,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -1062,6 +1078,7 @@ fn closure_params_in_mono_copy_are_type_substituted() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("y"),
             ty: t_ty,
+            rest: false,
         }],
         captures: vec![],
         body: vec![HirStmt::Return { value: None }],
@@ -1077,6 +1094,7 @@ fn closure_params_in_mono_copy_are_type_substituted() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: t_ty,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -1255,6 +1273,7 @@ fn class_method_body_types_are_substituted_in_mono_copy() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: t_ty,
+            rest: false,
         }],
         ret: t_ty,
         throws: None,
@@ -1344,6 +1363,7 @@ fn global_init_with_call_is_visited() {
         name: Atom::from("CACHE"),
         ty: TypeId::from_raw(0),
         init: Some(init_expr),
+        inferred: false,
     });
 
     let stats = monomorphize(&mut program, &mut types, &mut ctx);
@@ -1400,6 +1420,7 @@ fn explicit_type_args_create_mono_copy_without_inference() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::from("x"),
             ty: types.intern(&Type::I32),
+            rest: false,
         }],
         ret: fn_ret,
         throws: None,

@@ -181,6 +181,7 @@ fn build_params(params: &[ts_aot_ir_hir::HirParam]) -> Vec<MirParam> {
             id: p.id,
             name: p.name.clone(),
             ty: p.ty,
+            rest: p.rest,
         })
         .collect()
 }
@@ -188,12 +189,13 @@ fn build_params(params: &[ts_aot_ir_hir::HirParam]) -> Vec<MirParam> {
 struct PreAssignState<'a> {
     pre_id: u32,
     name_to_function: HashMap<Atom, FunctionId>,
-    function_params: HashMap<FunctionId, Vec<(TypeId, bool)>>,
+    function_params: HashMap<FunctionId, Vec<(TypeId, bool, bool)>>,
     struct_id_map: HashMap<TypeId, StructId>,
     method_map: HashMap<(StructId, Atom, bool), FunctionId>,
     method_ret: HashMap<(StructId, Atom, bool), TypeId>,
     method_param_tys: HashMap<(StructId, Atom, bool), Vec<TypeId>>,
     method_param_optional: HashMap<(StructId, Atom, bool), Vec<bool>>,
+    method_param_rest: HashMap<(StructId, Atom, bool), bool>,
     class_struct_by_name: HashMap<Atom, StructId>,
     next_struct_id: u32,
     seen_names: HashSet<Atom>,
@@ -264,6 +266,7 @@ pub fn convert_program(
         method_ret: HashMap::new(),
         method_param_tys: HashMap::new(),
         method_param_optional: HashMap::new(),
+        method_param_rest: HashMap::new(),
         class_struct_by_name: HashMap::new(),
         next_struct_id: hir.next_class_struct_id.max(1),
         seen_names: HashSet::new(),
@@ -286,6 +289,7 @@ pub fn convert_program(
         method_ret,
         method_param_tys,
         method_param_optional,
+        method_param_rest,
         class_struct_by_name,
         next_struct_id,
         seen_names: _,
@@ -315,6 +319,7 @@ pub fn convert_program(
         method_ret,
         method_param_tys,
         method_param_optional,
+        method_param_rest,
         class_struct_by_name,
     );
     let mut convert_state = ConvertState {
@@ -504,9 +509,13 @@ fn pre_assign_ids_recursive(
                     state.seen_names.insert(key.clone());
                     state.seen_sanitized_names.insert(key_sanitized);
                     state.name_to_function.insert(key, id);
-                    state
-                        .function_params
-                        .insert(id, f.params.iter().map(|p| (p.ty, p.optional)).collect());
+                    state.function_params.insert(
+                        id,
+                        f.params
+                            .iter()
+                            .map(|p| (p.ty, p.optional, p.rest))
+                            .collect(),
+                    );
                 }
             }
             HirDecl::Class(c) => {
@@ -559,7 +568,11 @@ fn pre_assign_ids_recursive(
                     state.name_to_function.insert(method_key, id);
                     state.function_params.insert(
                         id,
-                        method.params.iter().map(|p| (p.ty, p.optional)).collect(),
+                        method
+                            .params
+                            .iter()
+                            .map(|p| (p.ty, p.optional, p.rest))
+                            .collect(),
                     );
                     state
                         .method_map
@@ -574,6 +587,10 @@ fn pre_assign_ids_recursive(
                     state.method_param_optional.insert(
                         (sid, method.name.clone(), is_static),
                         method.params.iter().map(|p| p.optional).collect(),
+                    );
+                    state.method_param_rest.insert(
+                        (sid, method.name.clone(), is_static),
+                        method.params.last().is_some_and(|p| p.rest),
                     );
                 }
             }
@@ -749,7 +766,7 @@ fn convert_decl(
         }
         HirDecl::TypeAlias { .. } | HirDecl::Interface { .. } => None,
         HirDecl::Enum { .. } => None,
-        HirDecl::Global { name, ty, init } => {
+        HirDecl::Global { name, ty, init, .. } => {
             let mir_name = qualified_name(namespace_path, name.as_str());
             if state.converted_names.contains(&mir_name) {
                 return None;
@@ -771,7 +788,8 @@ fn convert_decl(
             Some(MirDecl::Global(MirGlobalDecl {
                 name: final_mir_name,
                 ty: *ty,
-                mutable: state.mutated_globals.contains(name),
+                mutable: state.mutated_globals.contains(&mir_name)
+                    || state.mutated_globals.contains(name),
                 visibility: Visibility::Public,
                 export_name: None,
                 init: mir_init,

@@ -19,6 +19,7 @@ fn reassigned_param_emits_mut_in_signature() {
         id: param,
         name: Atom::from("p"),
         ty: i32_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -60,6 +61,7 @@ fn generator_next_consumes_param_emits_mut_in_signature() {
         id: g_param,
         name: Atom::from("g"),
         ty: gen_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -119,6 +121,7 @@ fn indirect_generator_next_consumes_param_emits_mut() {
         id: obj_param,
         name: Atom::from("obj"),
         ty: box_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -182,6 +185,7 @@ fn param_used_in_nested_place_assign_emits_mut() {
         id: param,
         name: Atom::from("obj"),
         ty: obj_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -242,6 +246,7 @@ fn param_used_in_optional_chain_place_assign_emits_mut() {
         id: param,
         name: Atom::from("obj"),
         ty: obj_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -287,6 +292,7 @@ fn non_reassigned_param_omits_mut_in_signature() {
         id: param,
         name: Atom::from("p"),
         ty: i32_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),

@@ -217,6 +217,87 @@ pub(crate) fn report_integer_element_mismatch(ctx: &mut PassContext, span: Span)
     )
 }
 
+pub(crate) fn constant_f64(expr: &HirExpr) -> Option<f64> {
+    match expr {
+        HirExpr::Int(value, _) => Some(*value as f64),
+        HirExpr::Float(bits, _) => Some(f64::from_bits(*bits)),
+        HirExpr::Unary {
+            op: HirUnaryOp::Neg,
+            expr,
+            ..
+        } => Some(-constant_f64(expr)?),
+        HirExpr::Binary { op, lhs, rhs, .. } => {
+            let left = constant_f64(lhs)?;
+            let right = constant_f64(rhs)?;
+            Some(match op {
+                HirBinaryOp::Add => left + right,
+                HirBinaryOp::Sub => left - right,
+                HirBinaryOp::Mul => left * right,
+                HirBinaryOp::Div => left / right,
+                HirBinaryOp::Mod => left % right,
+                HirBinaryOp::Exp => left.powf(right),
+                _ => return None,
+            })
+        }
+        HirExpr::TypeAssertion { expr, .. } => constant_f64(expr),
+        _ => None,
+    }
+}
+
+pub(crate) fn provable_negative_zero(value: &HirExpr) -> bool {
+    constant_f64(value).is_some_and(|value| value == 0.0 && value.is_sign_negative())
+}
+
+pub(crate) fn integer_negation_operand<'a>(
+    value: &'a HirExpr,
+    types: &TypeTable,
+) -> Option<&'a HirExpr> {
+    let HirExpr::Unary {
+        op: HirUnaryOp::Neg,
+        expr,
+        ..
+    } = value
+    else {
+        return None;
+    };
+    match types.resolve(expr.ty()) {
+        Some(
+            Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64,
+        ) => Some(expr),
+        _ => None,
+    }
+}
+
+pub(crate) fn negative_zero_sink_refused(
+    value: &HirExpr,
+    element_ty: TypeId,
+    types: &TypeTable,
+) -> bool {
+    types
+        .resolve(element_ty)
+        .is_some_and(is_integer_element_type)
+        && provable_negative_zero(value)
+}
+
+pub(crate) fn report_negative_zero_sink(ctx: &mut PassContext, span: Span) -> bool {
+    report_compat_error(
+        ctx,
+        "E0430",
+        "this value is negative zero, which the array's integer element type cannot represent: \
+         JavaScript numbers keep the sign of a zero, an AOT integer element does not, and the \
+         generated crate would silently store +0. Store the value in a `number[]` element, or \
+         rewrite the value so its sign is explicit",
+        span,
+    )
+}
+
 fn condition_is_already_boolean(ty: TypeId, types: &TypeTable) -> bool {
     matches!(
         types.resolve(ty),
@@ -557,7 +638,21 @@ impl ExprConverter {
         {
             return decl_ty;
         }
-        hir_expr_type_id(target).unwrap_or(fallback)
+        let declared = hir_expr_type_id(target).unwrap_or(fallback);
+        if !matches!(types.resolve(declared), None | Some(Type::Error)) {
+            return declared;
+        }
+        if let HirExpr::Local { id, .. } = target
+            && let Some(local_ty) = self
+                .local_map
+                .get(id)
+                .and_then(|mapped| self.local_tys.get(mapped))
+                .copied()
+            && !matches!(types.resolve(local_ty), None | Some(Type::Error))
+        {
+            return local_ty;
+        }
+        declared
     }
 
     pub(super) fn convert_assignment(
@@ -652,12 +747,30 @@ impl ExprConverter {
             report_integer_element_mismatch(ctx, value.span());
             return MirExpr::Unit;
         }
+        if let Some(element_ty) = self.array_element_target_ty(target, types)
+            && negative_zero_sink_refused(value, element_ty, types)
+        {
+            report_negative_zero_sink(ctx, value.span());
+            return MirExpr::Unit;
+        }
         if !check_assignment_value(value, rhs_ty, target_ty, types, target.span(), ctx, self) {
             return MirExpr::Unit;
         }
         let value_ty = match types.resolve(rhs_ty) {
             Some(Type::Error) => arithmetic_value_ty(value, types).unwrap_or(target_ty),
             _ => rhs_ty,
+        };
+        let integer_element_target = self
+            .array_element_target_ty(target, types)
+            .filter(|element| types.resolve(*element).is_some_and(is_integer_element_type))
+            .is_some();
+        let negated_integer_operand = integer_element_target
+            .then(|| integer_negation_operand(value, types))
+            .flatten();
+        let value_ty = if negated_integer_operand.is_some() {
+            types.intern(&Type::F64)
+        } else {
+            value_ty
         };
         let target_mir = self.convert_expr(
             target,
@@ -670,14 +783,34 @@ impl ExprConverter {
         let target_place = mir_expr_to_place(target_mir, ctx, |non_place_mir| {
             self.materialize_non_place(non_place_mir, out)
         });
-        let mut value_mir = self.convert_expr(
-            value,
-            out,
-            shared_struct_ids,
-            shared_next_struct,
-            types,
-            ctx,
-        );
+        let mut value_mir = match negated_integer_operand {
+            Some(operand) => {
+                let operand_mir = self.convert_expr(
+                    operand,
+                    out,
+                    shared_struct_ids,
+                    shared_next_struct,
+                    types,
+                    ctx,
+                );
+                MirExpr::Unary {
+                    op: ts_aot_ir_mir::UnaryOp::Neg,
+                    expr: Box::new(MirExpr::Cast {
+                        expr: Box::new(operand_mir),
+                        ty: value_ty,
+                    }),
+                    ty: value_ty,
+                }
+            }
+            None => self.convert_expr(
+                value,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            ),
+        };
         if matches!(value_mir, MirExpr::Null { .. }) && is_nullable(types.resolve(target_ty), types)
         {
             value_mir = MirExpr::Null { ty: target_ty };
@@ -1077,6 +1210,31 @@ impl ExprConverter {
             init: Some(load_expr),
             mutable: false,
         });
+
+        if op == HirBinaryOp::Exp
+            && matches!(
+                types.resolve(target_ty),
+                Some(t) if is_primitive_cast_target(t) || matches!(t, Type::BigInt)
+            )
+        {
+            let Some(new_value) = self.convert_compound_pow(
+                MirExpr::Local(old_temp),
+                target_ty,
+                rhs,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            ) else {
+                return MirExpr::Unit;
+            };
+            out.push(MirStmt::Assign {
+                target: place,
+                value: new_value.clone(),
+            });
+            return new_value;
+        }
 
         if !post
             && matches!(

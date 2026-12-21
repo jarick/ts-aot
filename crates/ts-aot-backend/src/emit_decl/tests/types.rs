@@ -43,7 +43,7 @@ fn emit_type_array_resolves_element_via_table() {
     let tokens = emit_type_id(arr_id, &types);
     assert_eq!(
         tokens.to_string(),
-        "ts_aot_runtime :: bumpalo :: collections :: Vec < 'a , ts_aot_runtime :: JsString < 'a > >"
+        "ts_aot_runtime :: Array < 'a , ts_aot_runtime :: JsString < 'a > >"
     );
 }
 

@@ -17,7 +17,7 @@ pub(crate) fn dump_decl(decl: &HirDecl, d: &mut Dumper) {
             target.raw()
         )),
         HirDecl::Enum { name, variants } => dump_enum(name, variants, d),
-        HirDecl::Global { name, ty, init } => dump_global(name, *ty, init.as_ref(), d),
+        HirDecl::Global { name, ty, init, .. } => dump_global(name, *ty, init.as_ref(), d),
         HirDecl::Interface { name } => d.line(&format!("interface {}", dump_sym(name, d))),
         HirDecl::Namespace { name, members } => dump_namespace(name, members, d),
     }
@@ -175,6 +175,7 @@ mod tests {
             name: Atom::new_inline("a"),
             ty: TypeId::from_raw(1),
             optional: false,
+            rest: false,
         }];
         let mut d = Dumper::new();
         dump_function(&f, &mut d);
@@ -214,6 +215,7 @@ mod tests {
             name: Atom::new_inline("p"),
             ty: TypeId::from_raw(9),
             optional: false,
+            rest: false,
         }];
         let class = HirClass {
             name: Atom::new_inline("K"),
@@ -223,6 +225,7 @@ mod tests {
                 name: Atom::new_inline("n"),
                 ty: TypeId::from_raw(3),
                 declare: false,
+                inferred: true,
             }],
             methods: vec![method],
             extends: Some(Atom::new_inline("Base")),
@@ -379,6 +382,7 @@ mod tests {
                 name: Atom::new_inline("gx"),
                 ty: TypeId::from_raw(0),
                 init: None,
+                inferred: false,
             },
             &mut d,
         );
@@ -430,6 +434,7 @@ mod tests {
             name: Atom::new_inline("a"),
             ty: TypeId::from_raw(2),
             optional: false,
+            rest: false,
         };
         assert_eq!(dump_param(&p), "a: 2");
     }
@@ -440,6 +445,7 @@ mod tests {
             name: Atom::new_inline("f"),
             ty: TypeId::from_raw(5),
             declare: false,
+            inferred: true,
         };
         assert_eq!(dump_field(&f), "f: 5");
     }

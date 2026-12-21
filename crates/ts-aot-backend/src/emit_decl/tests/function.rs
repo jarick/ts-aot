@@ -210,6 +210,7 @@ fn underscore_param_uses_consistent_ident_in_signature_and_body() {
         id: param,
         name: Atom::from("_"),
         ty: i32_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -255,6 +256,7 @@ fn dispatch_wrapper_renames_underscore_param_to_usable_ident() {
         id: param,
         name: Atom::from("_"),
         ty: i32_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),

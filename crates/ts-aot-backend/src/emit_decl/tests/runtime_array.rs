@@ -19,6 +19,7 @@ fn array_len_borrows_plain_array_receiver() {
         id: arr_param,
         name: Atom::from("a"),
         ty: arr_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -69,6 +70,7 @@ fn array_len_maps_over_optional_chain_receiver() {
         id: arr_param,
         name: Atom::from("a"),
         ty: opt_arr_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -116,6 +118,7 @@ fn array_push_runtime_marks_array_param_mut() {
         id: array_param,
         name: Atom::from("arr"),
         ty: arr_ty,
+        rest: false,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -163,6 +166,7 @@ fn array_push_runtime_clones_noncopy_item() {
         id: array_param,
         name: Atom::from("arr"),
         ty: arr_ty,
+        rest: false,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -210,6 +214,7 @@ fn array_set_runtime_marks_array_param_mut() {
         id: array_param,
         name: Atom::from("arr"),
         ty: arr_ty,
+        rest: false,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -261,6 +266,7 @@ fn array_set_runtime_call_emits_mut_borrow() {
         id: array_param,
         name: Atom::from("arr"),
         ty: arr_ty,
+        rest: false,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -329,11 +335,13 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
             id: grid_param,
             name: Atom::from("grid"),
             ty: grid_ty,
+            rest: false,
         },
         MirParam {
             id: which_param,
             name: Atom::from("which"),
             ty: i64_ty,
+            rest: false,
         },
     ];
     f.body = MirBody {
@@ -371,7 +379,7 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
     let tokens = emit_decls(&prog, &types).expect("decls should emit");
     let s = norm(&tokens.to_string());
     let receiver_at = s
-        .find("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
+        .find("&(grid),ts_aot_runtime::__ts_aot_array_index((which)asf64)asi64)")
         .expect("the receiver must select the row before the index runs");
     let index_at = s
         .find("advance(__ctx)")
@@ -380,7 +388,7 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
         .find("__ts_aot_array_get_or_default")
         .expect("the lookup must use the bound receiver and index");
     assert_eq!(
-        s.matches("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
+        s.matches("&(grid),ts_aot_runtime::__ts_aot_array_index((which)asf64)asi64)")
             .count(),
         1,
         "the receiver must be selected exactly once, before the index can change the selection; \
@@ -432,11 +440,13 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
             id: grid_param,
             name: Atom::from("grid"),
             ty: grid_ty,
+            rest: false,
         },
         MirParam {
             id: which_param,
             name: Atom::from("which"),
             ty: i64_ty,
+            rest: false,
         },
     ];
     f.body = MirBody {
@@ -478,7 +488,7 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
     let rust = tokens.to_string();
     let s = norm(&rust);
     let receiver_at = s
-        .find("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
+        .find("&(grid),ts_aot_runtime::__ts_aot_array_index((which)asf64)asi64)")
         .expect("the receiver must select the row before the index runs");
     let index_at = s
         .find("advance(__ctx)")
@@ -494,7 +504,7 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
          got: {s}"
     );
     assert_eq!(
-        s.matches("grid[ts_aot_runtime::__ts_aot_array_index((which)asf64)asusize]")
+        s.matches("&(grid),ts_aot_runtime::__ts_aot_array_index((which)asf64)asi64)")
             .count(),
         1,
         "the receiver must be selected exactly once, before the index can change the selection; \
@@ -523,6 +533,7 @@ fn map_set_runtime_marks_map_param_mut() {
         id: map_param,
         name: Atom::from("m"),
         ty: map_ty_placeholder,
+        rest: false,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -574,11 +585,13 @@ fn array_index_of_float_needle_rejects_the_first_integer_past_max() {
             id: array_param,
             name: Atom::from("arr"),
             ty: arr_ty,
+            rest: false,
         },
         MirParam {
             id: needle_param,
             name: Atom::from("needle"),
             ty: f64_ty,
+            rest: false,
         },
     ];
     f.body = MirBody {
@@ -641,11 +654,13 @@ fn array_index_of_undefined_needle_searches_optional_elements() {
             id: array_param,
             name: Atom::from("arr"),
             ty: arr_ty,
+            rest: false,
         },
         MirParam {
             id: needle_param,
             name: Atom::from("needle"),
             ty: needle_ty,
+            rest: false,
         },
     ];
     f.body = MirBody {
@@ -696,6 +711,7 @@ fn array_push_from_a_wider_integer_uses_the_exported_checked_conversion() {
         id: array_param,
         name: Atom::from("arr"),
         ty: arr_ty,
+        rest: false,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {

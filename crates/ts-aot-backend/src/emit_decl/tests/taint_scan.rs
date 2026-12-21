@@ -1,5 +1,5 @@
 use super::super::emit_decls;
-use super::{empty_func, for_header_fragment, signature_fragment};
+use super::{empty_func, for_body_fragment, for_header_fragment, signature_fragment};
 use ts_aot_core::{Atom, LocalId, ModuleId, Type, TypeId, TypeTable};
 use ts_aot_ir_mir::{
     MirBlock, MirBody, MirDecl, MirExpr, MirLocalDecl, MirParam, MirProgram, MirStmt, RuntimeOp,
@@ -18,6 +18,7 @@ fn for_of_item_consumed_by_array_push_marks_item_mut() {
         id: source_param,
         name: Atom::from("sources"),
         ty: arr_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -54,13 +55,13 @@ fn for_of_item_consumed_by_array_push_marks_item_mut() {
     prog.push_decl(MirDecl::Function(f));
     let tokens = emit_decls(&prog, &types).expect("decls should emit");
     let s = tokens.to_string();
-    let for_header = for_header_fragment(&s, "push_each");
+    let for_body = for_body_fragment(&s, "push_each");
     assert!(
-        for_header.contains("mut arr"),
-        "for-of item consumed by RuntimeOp::ArrayPush (as args[0]) must emit `mut arr` in the \
-         for-of header (locals_mut must OR local.mutable with collect_written_locals so the for-of \
-         binding gets a `mut` qualifier; array push needs &mut Vec). Got for-of header: \
-         `{for_header}`"
+        for_body.contains("let mut arr"),
+        "for-of item consumed by RuntimeOp::ArrayPush (as args[0]) must emit `mut arr` on the \
+         item binding inside the loop body (locals_mut must OR local.mutable with \
+         collect_written_locals so the for-of binding gets a `mut` qualifier; array push needs \
+         &mut Vec). Got loop body: `{for_body}`"
     );
 }
 
@@ -77,6 +78,7 @@ fn for_of_item_consumed_by_array_set_marks_item_mut() {
         id: source_param,
         name: Atom::from("sources"),
         ty: arr_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -117,13 +119,13 @@ fn for_of_item_consumed_by_array_set_marks_item_mut() {
     prog.push_decl(MirDecl::Function(f));
     let tokens = emit_decls(&prog, &types).expect("decls should emit");
     let s = tokens.to_string();
-    let for_header = for_header_fragment(&s, "poke_each");
+    let for_body = for_body_fragment(&s, "poke_each");
     assert!(
-        for_header.contains("mut arr"),
-        "for-of item consumed by RuntimeOp::ArraySet (as args[0]) must emit `mut arr` in the \
-         for-of header (locals_mut must OR local.mutable with collect_written_locals so the for-of \
-         binding gets a `mut` qualifier; array indexed-set needs &mut [T]). Got for-of header: \
-         `{for_header}`"
+        for_body.contains("let mut arr"),
+        "for-of item consumed by RuntimeOp::ArraySet (as args[0]) must emit `mut arr` on the \
+         item binding inside the loop body (locals_mut must OR local.mutable with \
+         collect_written_locals so the for-of binding gets a `mut` qualifier; array indexed-set \
+         needs &mut [T]). Got loop body: `{for_body}`"
     );
 }
 
@@ -140,6 +142,7 @@ fn for_of_item_consumed_by_map_set_marks_item_mut() {
         id: source_param,
         name: Atom::from("sources"),
         ty: map_ty_placeholder,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -206,6 +209,7 @@ fn for_of_generator_iterable_marks_iterable_param_mut() {
         id: gen_param,
         name: Atom::from("g"),
         ty: gen_ty,
+        rest: false,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {

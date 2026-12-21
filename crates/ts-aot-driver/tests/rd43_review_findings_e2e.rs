@@ -540,7 +540,9 @@ fn a_tagged_template_call_emits_the_context_argument() {
     let rust = rust_of(TAGGED_TEMPLATE_CALL_SOURCE);
     let flat = normalized(&rust);
     assert!(
-        flat.contains("tag2(__ctx,ts_aot_runtime::bumpalo::vec!"),
+        flat.contains(
+            "tag2(__ctx,ts_aot_runtime::__ts_aot_array_create(__ctx,ts_aot_runtime::bumpalo::vec!"
+        ),
         "a tagged template must pass `__ctx` to the tag, got:\n{rust}"
     );
     assert!(

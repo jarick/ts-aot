@@ -485,7 +485,10 @@ fn emit_dispatch_entry(
     if !is_dispatchable(f) {
         return None;
     }
-    if f.params.iter().any(|p| !is_u64_arg_packable(p.ty, types)) {
+    if is_monomorphized_name(f.name.as_str()) {
+        return None;
+    }
+    if f.params.iter().any(|p| !is_packable_param(p, types)) {
         return None;
     }
     if !is_u64_ret_packable(f.ret, types) {
@@ -510,6 +513,22 @@ fn emit_dispatch_entry(
     Some((wrapper, entry))
 }
 
+fn is_monomorphized_name(name: &str) -> bool {
+    let Some((prefix, suffix)) = name.rsplit_once("_mono_") else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return false;
+    }
+    let Some(rest) = suffix.strip_prefix('_') else {
+        return false;
+    };
+    rest.split('_').all(|part| {
+        part.strip_prefix('t')
+            .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
 fn is_dispatchable(f: &MirFunctionDecl) -> bool {
     if f.effects.is_async {
         return false;
@@ -518,6 +537,16 @@ fn is_dispatchable(f: &MirFunctionDecl) -> bool {
         f.kind,
         FunctionKind::Plain | FunctionKind::Closure | FunctionKind::RuntimeShim
     )
+}
+
+fn is_packable_param(param: &ts_aot_ir_mir::MirParam, types: &TypeTable) -> bool {
+    if param.rest {
+        return match types.resolve(param.ty) {
+            Some(Type::Array { element }) => is_u64_arg_packable(*element, types),
+            _ => false,
+        };
+    }
+    is_u64_arg_packable(param.ty, types)
 }
 
 fn is_u64_arg_packable(ty: TypeId, types: &TypeTable) -> bool {
@@ -582,6 +611,39 @@ fn build_dispatch_wrapper(
     let mut call_args: Vec<TokenStream> = Vec::new();
     for (idx, p) in f.params.iter().enumerate() {
         let pname = body_ctx.local_ident(p.id);
+        if p.rest {
+            let Some(Type::Array { element }) = types.resolve(p.ty) else {
+                return Err(BackendError::NotImplemented(
+                    "a rest parameter must be declared with an array type",
+                ));
+            };
+            let element = *element;
+            let pty = emit_type_id_with_ctx(p.ty, emit_env, ctx);
+            let index = format_ident!("__ts_rest_index");
+            let slot = format_ident!("__ts_rest_slot");
+            let item = format_ident!("__ts_rest_item");
+            let Some(cast) = unpack_slot_expr(&slot, element, ctx, emit_env)? else {
+                return Err(BackendError::NotImplemented(
+                    "dispatch rest element type not u64-packable",
+                ));
+            };
+            let elem_ty = emit_type_id_with_ctx(element, emit_env, ctx);
+            unpack_stmts.push(quote! {
+                let mut #pname: #pty = ts_aot_runtime::Array::new(
+                    __ctx,
+                    ts_aot_runtime::bumpalo::collections::Vec::new_in(__ctx.arena),
+                );
+                let mut #index = #idx;
+                while #index < _args.len() {
+                    let #slot = _args[#index];
+                    let #item: #elem_ty = #cast;
+                    #pname.push(#item);
+                    #index += 1;
+                }
+            });
+            call_args.push(quote!(#pname));
+            continue;
+        }
         let unpacked = unpack_arg_stmt(&pname, idx, p.ty, ctx, emit_env)?;
         unpack_stmts.push(unpacked);
         call_args.push(quote!(#pname));
@@ -597,22 +659,17 @@ fn build_dispatch_wrapper(
     })
 }
 
-fn unpack_arg_stmt(
-    pname: &Ident,
-    idx: usize,
+fn unpack_slot_expr(
+    slot: &Ident,
     ty: TypeId,
     ctx: &EmitCtx,
     emit_env: &EmitEnv,
-) -> Result<TokenStream, BackendError> {
+) -> Result<Option<TokenStream>, BackendError> {
     let EmitEnv { types, .. } = emit_env;
     let resolved = types.resolve(ty).expect("is_u64_packable checked");
     let pty = emit_type_id_with_ctx(ty, emit_env, ctx);
-    let slot = format_ident!("__slot_{}", idx);
-    let get = quote!(let #slot = _args[#idx];);
-    let cast = match resolved {
-        Type::Bool => {
-            quote!(let #pname: #pty = #slot != 0;)
-        }
+    Ok(match resolved {
+        Type::Bool => Some(quote!(#slot != 0)),
         Type::I8
         | Type::I16
         | Type::I32
@@ -622,25 +679,35 @@ fn unpack_arg_stmt(
         | Type::U8
         | Type::U16
         | Type::U32
-        | Type::U64 => {
-            quote!(let #pname: #pty = #slot as #pty;)
-        }
-        Type::F32 => {
-            quote!(let #pname: #pty = <#pty>::from_bits(#slot as u32);)
-        }
-        Type::F64 => {
-            quote!(let #pname: #pty = <#pty>::from_bits(#slot);)
-        }
-        Type::Void => quote!(),
+        | Type::U64 => Some(quote!(#slot as #pty)),
+        Type::F32 => Some(quote!(<#pty>::from_bits(#slot as u32))),
+        Type::F64 => Some(quote!(<#pty>::from_bits(#slot))),
+        Type::Void => None,
         _ => {
             return Err(BackendError::NotImplemented(
                 "dispatch arg type not u64-packable",
             ));
         }
+    })
+}
+
+fn unpack_arg_stmt(
+    pname: &Ident,
+    idx: usize,
+    ty: TypeId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+) -> Result<TokenStream, BackendError> {
+    let EmitEnv { .. } = emit_env;
+    let pty = emit_type_id_with_ctx(ty, emit_env, ctx);
+    let slot = format_ident!("__slot_{}", idx);
+    let get = quote!(let #slot = _args[#idx];);
+    let Some(cast) = unpack_slot_expr(&slot, ty, ctx, emit_env)? else {
+        return Ok(get);
     };
     Ok(quote! {
         #get
-        #cast
+        let #pname: #pty = #cast;
     })
 }
 
@@ -858,8 +925,9 @@ fn emit_const_default(
         Some(Type::F32 | Type::F64) => Ok(quote!(0.0)),
         Some(Type::String) => Ok(quote!(ts_aot_runtime::JsString::Valid(""))),
         Some(Type::Array { .. }) => match mode {
-            LifetimeMode::Full => Ok(quote!(ts_aot_runtime::bumpalo::collections::Vec::new_in(
-                __ctx.arena
+            LifetimeMode::Full => Ok(quote!(ts_aot_runtime::Array::new(
+                __ctx,
+                ts_aot_runtime::bumpalo::collections::Vec::new_in(__ctx.arena)
             ))),
             LifetimeMode::Static => Err(BackendError::NotImplemented(
                 "global/static initializer: an array-typed value cannot live in a `static` \

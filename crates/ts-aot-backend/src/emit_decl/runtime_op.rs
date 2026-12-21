@@ -147,6 +147,7 @@ pub(super) fn runtime_op_ident(op: RuntimeOp) -> Result<Ident, BackendError> {
         RuntimeOp::BigIntXor => format_ident!("__ts_aot_bigint_xor"),
         RuntimeOp::BigIntShl => format_ident!("__ts_aot_bigint_shl"),
         RuntimeOp::BigIntShr => format_ident!("__ts_aot_bigint_shr"),
+        RuntimeOp::BigIntPow => format_ident!("__ts_aot_bigint_pow"),
         RuntimeOp::BigIntLt => format_ident!("__ts_aot_bigint_lt"),
         RuntimeOp::BigIntLe => format_ident!("__ts_aot_bigint_le"),
         RuntimeOp::BigIntGt => format_ident!("__ts_aot_bigint_gt"),

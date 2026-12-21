@@ -8,7 +8,7 @@ use ts_aot_core::{
 };
 use ts_aot_ir_hir::{
     Completion, HirBinaryOp, HirCallee, HirDecl, HirExport, HirExpr, HirFunction, HirParam,
-    HirProgram, HirStmt, Visitor, walk_expr, walk_stmt,
+    HirProgram, HirStmt, HirUnaryOp, Visitor, walk_expr, walk_stmt,
 };
 
 use crate::decl::report_calls_of_values_that_are_not_callable;
@@ -476,6 +476,17 @@ pub(crate) struct SkeletonBuilder {
     pub(super) this_local_stack: Vec<Option<LocalId>>,
     pub(super) this_capture_locals: Vec<HashSet<LocalId>>,
     pub(super) rust_scope_depth: u32,
+    pub(crate) namespace_scopes: HashMap<String, HashMap<String, NamespaceBinding>>,
+    pub(crate) namespace_aliases: HashMap<String, TypeId>,
+    pub(crate) namespace_stack: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NamespaceBinding {
+    pub(crate) global: Atom,
+    pub(crate) ty: TypeId,
+    pub(crate) class_ty: Option<TypeId>,
+    pub(crate) exported: bool,
 }
 
 pub(crate) struct SkeletonEnv<'b> {
@@ -1449,6 +1460,9 @@ impl SkeletonBuilder {
             this_local_stack: Vec::new(),
             this_capture_locals: Vec::new(),
             rust_scope_depth: 0,
+            namespace_scopes: HashMap::new(),
+            namespace_aliases: HashMap::new(),
+            namespace_stack: Vec::new(),
         }
     }
 
@@ -1459,6 +1473,7 @@ impl SkeletonBuilder {
         Self::pre_register_hoisted_functions(senv, program);
         self.pre_resolve_all_aliases(senv, program);
         self.pre_register_class_fields(senv, program);
+        self.pre_register_namespaces(senv, program);
         self.module_static_class_types = self.static_field_globals.keys().copied().collect();
         for (index, stmt) in program.body.iter().enumerate() {
             self.walk_top_level(senv, stmt, index);
@@ -1468,6 +1483,7 @@ impl SkeletonBuilder {
         self.verify_class_value_field_reads(senv);
         self.check_reserved_names(senv);
         self.finalize_tla_main(senv);
+        self.recover_global_types(senv);
         coerce_declared_array_returns(senv.program, senv.types);
         align_contextual_fn_values(senv);
         crate::decl::report_array_literals_that_do_not_fit_their_declared_type(senv);
@@ -2331,6 +2347,37 @@ impl SkeletonBuilder {
         senv.program.tla_main_name = Some(self.tla_main_name.clone());
     }
 
+    fn recover_global_types(&self, senv: &mut SkeletonEnv<'_>) {
+        let mut function_rets: HashMap<String, TypeId> = HashMap::new();
+        collect_function_returns(
+            &senv.program.declarations,
+            &mut Vec::new(),
+            &mut function_rets,
+        );
+        let tla_body = senv
+            .program
+            .find_function_by_name(&self.tla_main_name)
+            .map(|f| f.body.clone());
+        let mut assignment_tys: HashMap<String, TypeId> = HashMap::new();
+        if let Some(body) = &tla_body {
+            let mut collector = AssignmentTypeCollector {
+                types: &mut *senv.types,
+                function_rets: &function_rets,
+                out: &mut assignment_tys,
+            };
+            collector.visit_block(body);
+        }
+        let program = &mut *senv.program;
+        let types = &mut *senv.types;
+        recover_decl_types(
+            &mut program.declarations,
+            &mut Vec::new(),
+            types,
+            &function_rets,
+            &assignment_tys,
+        );
+    }
+
     fn pre_resolve_all_aliases(&mut self, senv: &mut SkeletonEnv, program: &Program<'_>) {
         let names = Self::collect_alias_names(&program.body);
         let alias_set: HashSet<String> = names.iter().cloned().collect();
@@ -2497,7 +2544,11 @@ impl SkeletonBuilder {
             let end = self.source_len;
             CoreSpan::new(0, end)
         });
-        senv.diagnostics.push(Diagnostic::warning(
+        Self::report_alias_cycle_span(senv, name, span);
+    }
+
+    pub(crate) fn report_alias_cycle_span(senv: &mut SkeletonEnv, name: &str, span: CoreSpan) {
+        senv.diagnostics.push(Diagnostic::error(
             ALIAS_CYCLE_CODE,
             format!("type alias `{name}` participates in a recursive cycle"),
             span,
@@ -2702,6 +2753,270 @@ impl SkeletonBuilder {
             }
         }
     }
+}
+
+struct AssignmentTypeCollector<'a, 'b> {
+    types: &'a mut TypeTable,
+    function_rets: &'b HashMap<String, TypeId>,
+    out: &'a mut HashMap<String, TypeId>,
+}
+
+impl Visitor for AssignmentTypeCollector<'_, '_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if let HirExpr::Assignment { target, value, .. } = expr
+            && let HirExpr::Global { name, .. } = target.as_ref()
+            && let Some(recovered) = recover_expr_ty(value, self.types, self.function_rets)
+        {
+            self.out
+                .entry(name.as_str().to_owned())
+                .or_insert(recovered);
+        }
+        walk_expr(self, expr);
+    }
+}
+
+fn collect_function_returns(
+    decls: &[HirDecl],
+    path: &mut Vec<String>,
+    out: &mut HashMap<String, TypeId>,
+) {
+    for decl in decls {
+        match decl {
+            HirDecl::Function(f) => {
+                let qualified = ts_aot_ir_hir::qualified_name(path, f.name.as_str());
+                out.entry(qualified.as_str().to_owned()).or_insert(f.ret);
+                out.entry(f.name.as_str().to_owned()).or_insert(f.ret);
+            }
+            HirDecl::Namespace { name, members } => {
+                path.push(name.as_str().to_owned());
+                collect_function_returns(members, path, out);
+                path.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn recover_decl_types(
+    decls: &mut [HirDecl],
+    path: &mut Vec<String>,
+    types: &mut TypeTable,
+    function_rets: &HashMap<String, TypeId>,
+    assignment_tys: &HashMap<String, TypeId>,
+) {
+    for decl in decls.iter_mut() {
+        match decl {
+            HirDecl::Global {
+                name,
+                ty,
+                init,
+                inferred: _,
+            } => {
+                if !matches!(types.resolve(*ty), None | Some(Type::Error)) {
+                    continue;
+                }
+                let recovered = init
+                    .as_ref()
+                    .and_then(|expr| recover_expr_ty(expr, types, function_rets))
+                    .or_else(|| {
+                        let qualified = ts_aot_ir_hir::qualified_name(path, name.as_str());
+                        assignment_tys
+                            .get(qualified.as_str())
+                            .or_else(|| assignment_tys.get(name.as_str()))
+                            .copied()
+                    });
+                if let Some(recovered) = recovered {
+                    *ty = recovered;
+                }
+            }
+            HirDecl::Namespace { name, members } => {
+                path.push(name.as_str().to_owned());
+                recover_decl_types(members, path, types, function_rets, assignment_tys);
+                path.pop();
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn recover_init_ty(
+    program: &HirProgram,
+    types: &mut TypeTable,
+    init: &HirExpr,
+) -> Option<TypeId> {
+    let mut function_rets: HashMap<String, TypeId> = HashMap::new();
+    collect_function_returns(&program.declarations, &mut Vec::new(), &mut function_rets);
+    recover_expr_ty(init, types, &function_rets)
+}
+
+fn recover_expr_ty(
+    expr: &HirExpr,
+    types: &mut TypeTable,
+    function_rets: &HashMap<String, TypeId>,
+) -> Option<TypeId> {
+    if let Some(ty) = crate::expr::literal_hir_ty(types, expr) {
+        return Some(ty);
+    }
+    if expr.has_static_type() {
+        let ty = expr.ty();
+        if !matches!(types.resolve(ty), None | Some(Type::Error)) {
+            return Some(ty);
+        }
+    }
+    match expr {
+        HirExpr::Binary { op, lhs, rhs, .. } => {
+            recover_binary_ty(*op, lhs, rhs, types, function_rets)
+        }
+        HirExpr::Unary { op, expr, .. } => match op {
+            HirUnaryOp::Not => Some(types.intern(&Type::Bool)),
+            HirUnaryOp::TypeOf => Some(types.intern(&Type::String)),
+            HirUnaryOp::Neg | HirUnaryOp::BitNot => {
+                let inner = recover_expr_ty(expr, types, function_rets)?;
+                match types.resolve(inner) {
+                    Some(Type::BigInt) => Some(inner),
+                    Some(Type::F32 | Type::F64) => Some(types.intern(&Type::F64)),
+                    _ => Some(types.intern(&Type::I64)),
+                }
+            }
+            _ => None,
+        },
+        HirExpr::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let then_ty = recover_expr_ty(then_branch, types, function_rets)?;
+            let else_ty = recover_expr_ty(else_branch, types, function_rets)?;
+            if then_ty == else_ty {
+                Some(then_ty)
+            } else {
+                join_numeric_ty(then_ty, else_ty, types)
+            }
+        }
+        HirExpr::Call { callee, .. } => match callee {
+            HirCallee::Runtime { ty, .. } => Some(*ty),
+            HirCallee::Indirect(inner) => match inner.as_ref() {
+                HirExpr::Global { name, .. } => function_rets.get(name.as_str()).copied(),
+                _ => None,
+            },
+            _ => None,
+        },
+        HirExpr::TypeAssertion { target, .. } => Some(*target),
+        _ => None,
+    }
+}
+
+fn recover_binary_ty(
+    op: HirBinaryOp,
+    lhs: &HirExpr,
+    rhs: &HirExpr,
+    types: &mut TypeTable,
+    function_rets: &HashMap<String, TypeId>,
+) -> Option<TypeId> {
+    match op {
+        HirBinaryOp::Eq
+        | HirBinaryOp::Ne
+        | HirBinaryOp::StrictEq
+        | HirBinaryOp::StrictNe
+        | HirBinaryOp::Lt
+        | HirBinaryOp::Le
+        | HirBinaryOp::Gt
+        | HirBinaryOp::Ge
+        | HirBinaryOp::In
+        | HirBinaryOp::InstanceOf => Some(types.intern(&Type::Bool)),
+        HirBinaryOp::And | HirBinaryOp::Or => recover_expr_ty(lhs, types, function_rets)
+            .or_else(|| recover_expr_ty(rhs, types, function_rets)),
+        HirBinaryOp::Coalesce => {
+            let recovered = recover_expr_ty(lhs, types, function_rets);
+            let inner = recovered.and_then(|ty| match types.resolve(ty) {
+                Some(Type::Optional { inner, .. }) => Some(*inner),
+                _ => None,
+            });
+            inner
+                .or(recovered)
+                .or_else(|| recover_expr_ty(rhs, types, function_rets))
+        }
+        HirBinaryOp::Add => {
+            let then_ty = recover_expr_ty(lhs, types, function_rets);
+            let else_ty = recover_expr_ty(rhs, types, function_rets);
+            if is_string_ty(then_ty, types) || is_string_ty(else_ty, types) {
+                Some(types.intern(&Type::String))
+            } else {
+                join_numeric_ty(then_ty?, else_ty?, types)
+            }
+        }
+        HirBinaryOp::Div => {
+            let then_ty = recover_expr_ty(lhs, types, function_rets)?;
+            let else_ty = recover_expr_ty(rhs, types, function_rets)?;
+            join_numeric_ty(then_ty, else_ty, types).map(|_| types.intern(&Type::F64))
+        }
+        HirBinaryOp::Sub
+        | HirBinaryOp::Mul
+        | HirBinaryOp::Mod
+        | HirBinaryOp::BitAnd
+        | HirBinaryOp::BitOr
+        | HirBinaryOp::BitXor
+        | HirBinaryOp::Shl
+        | HirBinaryOp::Shr
+        | HirBinaryOp::Usr
+        | HirBinaryOp::Exp => {
+            let then_ty = recover_expr_ty(lhs, types, function_rets)?;
+            let else_ty = recover_expr_ty(rhs, types, function_rets)?;
+            join_numeric_ty(then_ty, else_ty, types)
+        }
+    }
+}
+
+fn join_numeric_ty(a: TypeId, b: TypeId, types: &mut TypeTable) -> Option<TypeId> {
+    if a == b {
+        return Some(a);
+    }
+    let widen = |ty: TypeId| {
+        matches!(
+            types.resolve(ty),
+            Some(Type::F32 | Type::F64 | Type::BigInt)
+        )
+    };
+    if widen(a) || widen(b) {
+        if matches!(types.resolve(a), Some(Type::BigInt))
+            && matches!(types.resolve(b), Some(Type::BigInt))
+        {
+            return Some(a);
+        }
+        return Some(types.intern(&Type::F64));
+    }
+    if matches!(
+        types.resolve(a),
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+        )
+    ) && matches!(
+        types.resolve(b),
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+        )
+    ) {
+        return Some(types.intern(&Type::I64));
+    }
+    None
+}
+
+fn is_string_ty(ty: Option<TypeId>, types: &TypeTable) -> bool {
+    ty.is_some_and(|ty| matches!(types.resolve(ty), Some(Type::String)))
 }
 
 fn array_element_mismatch(ret: TypeId, value: &HirExpr, types: &TypeTable) -> bool {

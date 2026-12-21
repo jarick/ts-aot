@@ -139,7 +139,7 @@ fn uninitialized_shared_let_resets_env_to_none() {
 #[test]
 fn shared_array_element_read_does_not_clone_container() {
     let out = compile_rust(
-        "export function run(): i64 { const a: i64[] = [1, 2]; const f: () => i64 = (): i64 => a[0]; return f(); }",
+        "export function run(): string { const a: string[] = [\"x\", \"y\"]; const f: () => string = (): string => a[0]; return f(); }",
     );
     assert!(
         !out.has_errors(),
@@ -152,8 +152,32 @@ fn shared_array_element_read_does_not_clone_container() {
         "a shared array element read must index the borrow instead of cloning the whole container; got:\n{source}"
     );
     assert!(
-        source.contains("[0 as usize] . clone ()") || source.contains("[0 as usize].clone()"),
-        "expected the element to be cloned after indexing (with a usize cast); got:\n{source}"
+        source.contains("__ts_aot_array_read :: < ts_aot_runtime :: JsString")
+            || source.contains("__ts_aot_array_read::<ts_aot_runtime::JsString"),
+        "a non-Copy element must be cloned out of the borrow through the bounds-checked accessor; \
+         got:\n{source}"
+    );
+}
+
+#[test]
+fn shared_copy_array_element_read_does_not_clone_container() {
+    let out = compile_rust(
+        "export function run(): i64 { const a: i64[] = [7, 8]; const f: () => i64 = (): i64 => a[0]; return f(); }",
+    );
+    assert!(
+        !out.has_errors(),
+        "shared copy array element read must compile; got {:?}",
+        out.diagnostics
+    );
+    let source = out.rust_source.expect("rust_source");
+    assert!(
+        !source.contains(".clone () [0]") && !source.contains(".clone()[0]"),
+        "a shared array element read must index the borrow instead of cloning the whole container; got:\n{source}"
+    );
+    assert!(
+        source.contains("__ts_aot_array_read :: < i64 >")
+            || source.contains("__ts_aot_array_read::<i64>"),
+        "a Copy element must still be read through the bounds-checked accessor; got:\n{source}"
     );
 }
 
@@ -506,10 +530,9 @@ fn array_of_closures_compiles() {
     assert!(!out.has_errors(), "got {:?}", out.diagnostics);
     let source = out.rust_source.expect("rust_source");
     assert!(
-        source.contains(
-            "ts_aot_runtime :: bumpalo :: collections :: Vec < 'a , __TsFnValue0 < 'a > >"
-        ) || source.contains("ts_aot_runtime::bumpalo::collections::Vec<'a,__TsFnValue0<'a>>"),
-        "an annotated array of closures must be typed as Vec<FnValue>; got:\n{source}"
+        source.contains("ts_aot_runtime :: Array < 'a , __TsFnValue0 < 'a > >")
+            || source.contains("ts_aot_runtime::Array<'a,__TsFnValue0<'a>>"),
+        "an annotated array of closures must be typed as Array<FnValue>; got:\n{source}"
     );
 }
 
@@ -520,9 +543,9 @@ fn annotated_int_array_literal_is_typed() {
     assert!(!out.has_errors(), "got {:?}", out.diagnostics);
     let source = out.rust_source.expect("rust_source");
     assert!(
-        source.contains("ts_aot_runtime :: bumpalo :: collections :: Vec < 'a , i64 >")
-            || source.contains("ts_aot_runtime::bumpalo::collections::Vec<'a,i64>"),
-        "an annotated array literal must carry its element type; got:\n{source}"
+        source.contains("let xs : ts_aot_runtime :: Array < 'a , i64 >")
+            || source.contains("letxs:ts_aot_runtime::Array<'a,i64>"),
+        "an annotated array literal must carry its element type on its binding; got:\n{source}"
     );
 }
 
@@ -579,8 +602,8 @@ fn shared_array_capture_env_declares_lifetime() {
         "a scope env with a lifetime-bearing capture must declare the `'a` lifetime; got:\n{source}"
     );
     assert!(
-        norm.contains("RefCell<Option<ts_aot_runtime::bumpalo::collections::Vec<'a,i64>>>"),
-        "the captured array must be stored as Vec<'a, i64>; got:\n{source}"
+        norm.contains("RefCell<Option<ts_aot_runtime::Array<'a,i64>>>"),
+        "the captured array must be stored as Array<'a, i64>; got:\n{source}"
     );
     assert!(
         norm.contains("Rc<__ScopeEnv0<'a>>"),

@@ -116,6 +116,7 @@ pub enum HirBinaryOp {
     Shl,
     Shr,
     Usr,
+    Exp,
     In,
     InstanceOf,
 }

@@ -749,6 +749,7 @@ mod tests {
                 ty: TypeId::from_raw(0),
                 init: Some(int_lit(15)),
                 narrowed: false,
+                inferred: true,
             },
         ];
         let mut v = LocalTyAssigner { target };

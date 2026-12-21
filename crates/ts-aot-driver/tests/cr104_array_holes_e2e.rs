@@ -57,9 +57,9 @@ fn run_ok(package: &str, source: &str, expected: &str, tla: bool) -> String {
     compact(&rust)
 }
 
-fn run_throws(package: &str, source: &str, needle: &str) {
+fn run_throws(package: &str, source: &str, needle: &str, tla: bool) {
     let rust = rust_of(source);
-    let output = run_generated_crate_output(package, &rust, &main_that_prints(package, true));
+    let output = run_generated_crate_output(package, &rust, &main_that_prints(package, tla));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !output.status.success(),
@@ -105,6 +105,19 @@ const READ_PAST_END_PLAIN_ELEMENT: &str = "const g: number[] = [1, 2, 3]; \
 
 const READ_PAST_END_OPTIONAL_ELEMENT: &str = "const g: (number | undefined)[] = [1, 2, 3]; \
      export function got(): number { return g[7] ?? -1; }";
+
+const READ_PAST_END_LOCAL: &str = "export function got(): number { \
+     const a: number[] = [1, 2, 3]; return a[5]; }";
+
+const READ_EMPTY_GLOBAL: &str = "const g: number[] = []; \
+     export function got(): number { return g[0]; }";
+
+const READ_PAST_END_OPTIONAL_LOCAL: &str = "export function got(): number { \
+     const a: number[] = []; const x: number | undefined = a[0]; return x ?? -1; }";
+
+const READ_PAST_END_OPTIONAL_RETURN: &str = "function f(): number | undefined { \
+     const a: number[] = []; return a[0]; } \
+     export function got(): number { return f() ?? -1; }";
 
 const LENGTH_EXTENSION: &str = "const g: number[] = [1]; g.length = 3; \
      export function got(): number { return Object.keys(g).length * 100 + g.length; }";
@@ -162,6 +175,7 @@ fn an_index_write_past_the_end_is_refused_instead_of_panicking() {
         "cr104_write_past_end",
         WRITE_PAST_END,
         "RangeError: the AOT array cannot assign index 7",
+        true,
     );
 }
 
@@ -171,6 +185,7 @@ fn an_index_write_past_the_end_of_an_optional_element_array_is_refused() {
         "cr104_write_past_end_opt",
         WRITE_PAST_END_OPTIONAL,
         "RangeError: the AOT array cannot assign index 7",
+        true,
     );
 }
 
@@ -195,11 +210,52 @@ fn an_out_of_range_read_yields_undefined_for_an_optional_element() {
 }
 
 #[test]
+fn an_out_of_range_local_read_is_a_documented_range_error() {
+    run_throws(
+        "cr104_read_past_end_local",
+        READ_PAST_END_LOCAL,
+        "RangeError: the AOT array cannot read index 5 while its length is 3",
+        false,
+    );
+}
+
+#[test]
+fn an_out_of_range_global_read_is_a_documented_range_error() {
+    run_throws(
+        "cr104_read_past_end_global",
+        READ_EMPTY_GLOBAL,
+        "RangeError: the AOT array cannot read index 0 while its length is 0",
+        true,
+    );
+}
+
+#[test]
+fn an_out_of_range_read_assigned_to_an_optional_local_yields_undefined() {
+    run_ok(
+        "cr104_read_past_end_optional_local",
+        READ_PAST_END_OPTIONAL_LOCAL,
+        "-1",
+        false,
+    );
+}
+
+#[test]
+fn an_out_of_range_read_returned_as_an_optional_yields_undefined() {
+    run_ok(
+        "cr104_read_past_end_optional_return",
+        READ_PAST_END_OPTIONAL_RETURN,
+        "-1",
+        false,
+    );
+}
+
+#[test]
 fn a_length_extension_that_would_create_holes_is_refused() {
     run_throws(
         "cr104_length_extension",
         LENGTH_EXTENSION,
         "RangeError: the AOT array cannot extend to length 3",
+        true,
     );
 }
 
@@ -209,6 +265,7 @@ fn retruncating_and_then_extending_a_length_is_refused() {
         "cr104_length_retruncate",
         LENGTH_RETRUNCATE_EXTENSION,
         "RangeError: the AOT array cannot extend to length 3",
+        true,
     );
 }
 

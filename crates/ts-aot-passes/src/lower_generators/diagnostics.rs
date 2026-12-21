@@ -246,6 +246,7 @@ mod tests {
                 span: Span::new(span_offset, span_offset + 1),
             }),
             narrowed: false,
+            inferred: true,
         }
     }
 
@@ -608,6 +609,7 @@ mod tests {
                 id: ts_aot_core::LocalId::from_raw(0),
                 name: ts_aot_core::Atom::from("__closure_param__"),
                 ty: ts_aot_core::TypeId::from_raw(0),
+                rest: false,
             }],
             captures: Vec::new(),
             body: vec![HirStmt::Throw {

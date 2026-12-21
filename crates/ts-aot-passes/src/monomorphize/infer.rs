@@ -146,7 +146,7 @@ pub fn bind_param_ty_resolved(
             params: fn_params,
             ret,
             err,
-            optional: _,
+            ..
         } => {
             if let Some(Type::Fn {
                 params: arg_params,

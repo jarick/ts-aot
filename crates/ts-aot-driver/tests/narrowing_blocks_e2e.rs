@@ -399,7 +399,7 @@ fn main() {
     let host = NoHost;
     let bump = Bump::new();
     let ctx = Ctx { arena: &bump, host: &host };
-    let items = ts_aot_runtime::bumpalo::vec![in ctx.arena; 1.0, 2.0];
+    let items = ts_aot_runtime::Array::from_slice(&ctx, &[1.0, 2.0]);
     assert_eq!(
         array_iter::f(&ctx, items),
         ::core::option::Option::Some(1.0),

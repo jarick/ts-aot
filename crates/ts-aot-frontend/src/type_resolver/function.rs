@@ -22,6 +22,7 @@ pub(super) fn resolve_function(
         optional,
         ret,
         err: None,
+        variadic: false,
     }))
 }
 

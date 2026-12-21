@@ -42,7 +42,7 @@ impl ExprConverter {
         }
         let fid = self.name_to_function.get(fn_name).copied()?;
         if field == "bind" {
-            ctx.warning(
+            ctx.error(
                 "E0406",
                 format!(
                     "Function.prototype.bind on `{}` is not supported in this AOT target; the \
@@ -54,7 +54,7 @@ impl ExprConverter {
             return Some(MirExpr::Unit);
         }
         if args.is_empty() {
-            ctx.warning(
+            ctx.error(
                 "E0406",
                 format!(
                     "Function.prototype.{} requires at least the thisArg; got empty arg list",
@@ -68,7 +68,7 @@ impl ExprConverter {
             &args[0],
             HirExpr::Unit(_) | HirExpr::Null(_) | HirExpr::Undefined(_)
         ) {
-            ctx.warning(
+            ctx.error(
                 "E0406",
                 format!(
                     "Function.prototype.{} does not support non-nullish thisArg in AOT \
@@ -107,7 +107,7 @@ impl ExprConverter {
             }
             "apply" => {
                 if args.len() != 2 {
-                    ctx.warning(
+                    ctx.error(
                         "E0406",
                         format!(
                             "Function.prototype.apply in AOT requires exactly 2 args \
@@ -119,7 +119,7 @@ impl ExprConverter {
                     return Some(MirExpr::Unit);
                 }
                 let HirExpr::ArrayLiteral { elements, .. } = &args[1] else {
-                    ctx.warning(
+                    ctx.error(
                         "E0406",
                         "Function.prototype.apply in AOT requires a literal array argument; \
                          dynamic-array spread is not yet supported (synthesized closure would \

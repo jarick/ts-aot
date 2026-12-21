@@ -147,11 +147,13 @@ fn global_decl_type_resolves_through_namespace_paths() {
         name: Atom::new_inline("counter"),
         ty: root_ty,
         init: None,
+        inferred: false,
     });
     prog.push_decl(HirDecl::Global {
         name: Atom::new_inline("shared"),
         ty: shared_ty,
         init: None,
+        inferred: false,
     });
     prog.push_decl(HirDecl::Namespace {
         name: Atom::new_inline("ns"),
@@ -159,6 +161,7 @@ fn global_decl_type_resolves_through_namespace_paths() {
             name: Atom::new_inline("counter"),
             ty: ns_ty,
             init: None,
+            inferred: false,
         }],
     });
 
@@ -295,6 +298,7 @@ fn declared_call_result_ty_keeps_a_void_result_for_a_method() {
         HashMap::new(),
         HashMap::new(),
         HashMap::from([((sid, Atom::new_inline("m"), false), void_ty)]),
+        HashMap::new(),
         HashMap::new(),
         HashMap::new(),
         HashMap::from([(Atom::new_inline("C"), sid)]),
@@ -508,6 +512,7 @@ fn resolve_field_id_resolves_global_owner_from_declared_type() {
         name: Atom::new_inline("g"),
         ty: box_ty,
         init: None,
+        inferred: false,
     });
     let mut c = ExprConverter::new();
     c.set_program(Arc::new(prog));
@@ -563,6 +568,7 @@ fn resolve_field_id_carries_global_declared_type_through_chains() {
             name: Atom::new_inline("sub"),
             ty: inner_ty,
             declare: false,
+            inferred: true,
         }],
         methods: Vec::new(),
         extends: None,
@@ -573,6 +579,7 @@ fn resolve_field_id_carries_global_declared_type_through_chains() {
         name: Atom::new_inline("g"),
         ty: box_ty,
         init: None,
+        inferred: false,
     });
     let mut c = ExprConverter::new();
     c.set_program(Arc::new(prog));

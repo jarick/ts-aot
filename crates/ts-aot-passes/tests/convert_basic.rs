@@ -12,6 +12,7 @@ fn convert_program_preserves_global_with_int_init() {
         name: name_sym.clone(),
         ty: types.intern(&ts_aot_core::Type::I64),
         init: Some(HirExpr::Int(42, Span::default())),
+        inferred: false,
     });
 
     let mir = convert_program(&hir, &mut types, &mut ctx);

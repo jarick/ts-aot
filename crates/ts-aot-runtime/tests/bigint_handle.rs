@@ -4,9 +4,9 @@ use ts_aot_runtime::{
     __ts_aot_bigint_add, __ts_aot_bigint_div, __ts_aot_bigint_eq, __ts_aot_bigint_ge,
     __ts_aot_bigint_gt, __ts_aot_bigint_le, __ts_aot_bigint_lt, __ts_aot_bigint_mul,
     __ts_aot_bigint_neg, __ts_aot_bigint_neq, __ts_aot_bigint_new, __ts_aot_bigint_not,
-    __ts_aot_bigint_rem, __ts_aot_bigint_shl, __ts_aot_bigint_shr, __ts_aot_bigint_sub,
-    __ts_aot_bigint_to_number, __ts_aot_bigint_to_string, BigIntHandle, BigIntSyntaxError,
-    parse_string_integer_literal,
+    __ts_aot_bigint_pow, __ts_aot_bigint_rem, __ts_aot_bigint_shl, __ts_aot_bigint_shr,
+    __ts_aot_bigint_sub, __ts_aot_bigint_to_number, __ts_aot_bigint_to_string, BigIntHandle,
+    BigIntSyntaxError, parse_string_integer_literal,
 };
 
 fn b(s: &str) -> BigIntHandle {
@@ -459,6 +459,56 @@ fn bigint_neg_flips_sign() {
 fn bigint_not_bitwise_complement() {
     let r = __ts_aot_bigint_not(&b("0"));
     assert_eq!(*r.value(), BigInt::from(-1));
+}
+
+#[test]
+fn bigint_pow_raises_the_base() {
+    let r = __ts_aot_bigint_pow(&b("2"), &b("3"));
+    assert_eq!(*r.value(), bi("8"));
+    let negative = __ts_aot_bigint_pow(&b("-2"), &b("3"));
+    assert_eq!(*negative.value(), bi("-8"));
+    let even = __ts_aot_bigint_pow(&b("-2"), &b("2"));
+    assert_eq!(*even.value(), bi("4"));
+    let zero = __ts_aot_bigint_pow(&b("2"), &b("0"));
+    assert_eq!(*zero.value(), bi("1"));
+    let zero_base = __ts_aot_bigint_pow(&b("0"), &b("0"));
+    assert_eq!(*zero_base.value(), bi("1"));
+}
+
+#[test]
+fn bigint_pow_with_a_negative_exponent_throws_range_error() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_pow(&b("2"), &b("-1"));
+    });
+    assert!(result.is_err());
+    let msg = result.unwrap_err();
+    let msg_str = msg
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| msg.downcast_ref::<&str>().copied())
+        .expect("panic message must be String or &str");
+    assert!(
+        msg_str.contains("RangeError: Exponent must be positive"),
+        "Expected node's RangeError message, got: {msg_str:?}",
+    );
+}
+
+#[test]
+fn bigint_pow_with_an_unrepresentable_exponent_throws_range_error() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_pow(&b("2"), &b("4294967296"));
+    });
+    assert!(result.is_err());
+    let msg = result.unwrap_err();
+    let msg_str = msg
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| msg.downcast_ref::<&str>().copied())
+        .expect("panic message must be String or &str");
+    assert!(
+        msg_str.contains("RangeError"),
+        "Expected a RangeError in the panic message, got: {msg_str:?}",
+    );
 }
 
 #[test]

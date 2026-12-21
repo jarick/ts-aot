@@ -31,11 +31,13 @@ fn mutating_method_receiver_index_precedes_staged_arguments() {
             id: self_param,
             name: Atom::from("self"),
             ty: struct_ty,
+            rest: false,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: i32_ty,
+            rest: false,
         },
     ];
     bump.body = MirBody {
@@ -85,6 +87,7 @@ fn mutating_method_receiver_index_precedes_staged_arguments() {
         id: arr_param,
         name: Atom::from("arr"),
         ty: arr_ty,
+        rest: false,
     }];
     pick.body = MirBody {
         locals: Vec::new(),
@@ -144,7 +147,7 @@ fn mutating_method_receiver_index_precedes_staged_arguments() {
          `next_index(__ctx)` call must be emitted before `arg_value(__ctx)`; got: {body}"
     );
     assert!(
-        body.contains("arr[__ts_place_index"),
+        body.contains("arr.read(__ts_place_index"),
         "the receiver must reuse the hoisted index local instead of re-emitting the call; got: \
          {body}"
     );
@@ -176,11 +179,13 @@ fn mutating_method_local_receiver_is_captured_before_staged_arguments() {
             id: self_param,
             name: Atom::from("self"),
             ty: struct_ty,
+            rest: false,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: f64_ty,
+            rest: false,
         },
     ];
     bump.body = MirBody {
@@ -217,6 +222,7 @@ fn mutating_method_local_receiver_is_captured_before_staged_arguments() {
         id: recv_param,
         name: Atom::from("b"),
         ty: struct_ty,
+        rest: false,
     }];
     pick.body = MirBody {
         locals: Vec::new(),
@@ -312,11 +318,13 @@ fn mutating_method_field_over_index_receiver_precedes_staged_arguments() {
             id: self_param,
             name: Atom::from("self"),
             ty: inner_ty,
+            rest: false,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: i32_ty,
+            rest: false,
         },
     ];
     bump.body = MirBody {
@@ -366,6 +374,7 @@ fn mutating_method_field_over_index_receiver_precedes_staged_arguments() {
         id: arr_param,
         name: Atom::from("arr"),
         ty: arr_ty,
+        rest: false,
     }];
     pick.body = MirBody {
         locals: Vec::new(),
@@ -441,7 +450,7 @@ fn mutating_method_field_over_index_receiver_precedes_staged_arguments() {
          `arg_value(__ctx)` call; got: {body}"
     );
     assert!(
-        body.contains("[__ts_place_index") && body.matches("next_index(__ctx)").count() == 1,
+        body.contains(".read(__ts_place_index") && body.matches("next_index(__ctx)").count() == 1,
         "the field receiver must index the array through the hoisted local exactly once; got: \
          {body}"
     );

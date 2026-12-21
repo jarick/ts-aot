@@ -30,6 +30,7 @@ fn end_to_end_lower_closures_then_convert_program_resolves_indirect_global_calle
                         id: ts_aot_core::LocalId::from_raw(0),
                         name: Atom::new_inline("x"),
                         ty: i64_ty,
+                        rest: false,
                     }],
                     captures: Vec::new(),
                     body: vec![HirStmt::Return {
@@ -42,6 +43,7 @@ fn end_to_end_lower_closures_then_convert_program_resolves_indirect_global_calle
                     ty: i64_ty,
                 }),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Expr {
                 expr: HirExpr::Call {
@@ -218,6 +220,7 @@ fn end_to_end_two_distinct_closures_both_lifted_and_resolvable() {
                         id: ts_aot_core::LocalId::from_raw(0),
                         name: Atom::new_inline("x"),
                         ty: i64_ty,
+                        rest: false,
                     }],
                     captures: Vec::new(),
                     body: vec![HirStmt::Return {
@@ -230,6 +233,7 @@ fn end_to_end_two_distinct_closures_both_lifted_and_resolvable() {
                     ty: i64_ty,
                 }),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Let {
                 id: sub_local,
@@ -243,6 +247,7 @@ fn end_to_end_two_distinct_closures_both_lifted_and_resolvable() {
                         id: ts_aot_core::LocalId::from_raw(1),
                         name: Atom::new_inline("y"),
                         ty: i64_ty,
+                        rest: false,
                     }],
                     captures: Vec::new(),
                     body: vec![HirStmt::Return {
@@ -255,6 +260,7 @@ fn end_to_end_two_distinct_closures_both_lifted_and_resolvable() {
                     ty: i64_ty,
                 }),
                 narrowed: false,
+                inferred: true,
             },
             HirStmt::Expr {
                 expr: HirExpr::Call {
@@ -401,6 +407,7 @@ fn end_to_end_closure_passed_as_call_argument_is_lifted() {
             id: ts_aot_core::LocalId::from_raw(0),
             name: Atom::new_inline("f"),
             ty: i64_ty,
+            rest: false,
         }],
         ret: i64_ty,
         throws: None,
@@ -437,6 +444,7 @@ fn end_to_end_closure_passed_as_call_argument_is_lifted() {
                         id: ts_aot_core::LocalId::from_raw(0),
                         name: Atom::new_inline("x"),
                         ty: i64_ty,
+                        rest: false,
                     }],
                     captures: Vec::new(),
                     body: vec![HirStmt::Return {
@@ -533,6 +541,7 @@ fn end_to_end_closure_in_global_init_is_preserved_as_function_reference() {
                 id: ts_aot_core::LocalId::from_raw(0),
                 name: Atom::from("x"),
                 ty: i64_ty,
+                rest: false,
             }],
             captures: Vec::new(),
             body: vec![HirStmt::Return {
@@ -544,6 +553,7 @@ fn end_to_end_closure_in_global_init_is_preserved_as_function_reference() {
             }],
             ty: i64_ty,
         }),
+        inferred: false,
     });
 
     let result = lower_closures(&mut hir, &mut types, &mut ctx);

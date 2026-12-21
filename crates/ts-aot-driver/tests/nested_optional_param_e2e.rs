@@ -205,7 +205,7 @@ fn main() {
     let a = optional_chain_index::mkA(&ctx);
     let e = optional_chain_index::g(&ctx, Some(a), 0.0).expect("a?.[i] on a present receiver");
     assert_eq!(e.len(), 3);
-    assert!((e[2] - 3.5).abs() < f64::EPSILON);
+    assert!((e.read(2) - 3.5).abs() < f64::EPSILON);
     assert!(optional_chain_index::g(&ctx, None, 0.0).is_none());
     let a = optional_chain_index::mkA(&ctx);
     assert!(
@@ -218,10 +218,12 @@ fn main() {
     let rust = rust_of(SOURCE);
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("__ts_aot_array_index_or_absent((i)asf64)")
-            && norm.contains("asusize).cloned()"),
+        norm.contains(
+            "(o.get(ts_aot_runtime::__ts_aot_array_index_or_absent((i)asf64)asi64)).map(\
+             |__ts_opt_item|ts_aot_runtime::__ts_aot_array_copy(__ctx,&__ts_opt_item))"
+        ),
         "`?.[i]` must map a non-canonical `number` index to the absent index through \
-         `__ts_aot_array_index_or_absent` and then clone a non-Copy element through the checked \
+         `__ts_aot_array_index_or_absent` and then copy a non-Copy element out through the checked \
          `get` accessor; got:\n{rust}"
     );
     check_generated_crate("optional_chain_index", &rust);

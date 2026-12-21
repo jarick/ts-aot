@@ -33,7 +33,7 @@ fn call_span(callee: &HirCallee, args: &[HirExpr]) -> Span {
     span
 }
 
-use super::globals::{array_from_object_literal, array_push_receiver};
+use super::globals::{array_from_object_literal, array_index_of_receiver, array_push_receiver};
 use super::util::{has_potential_side_effects, hir_expr_type_id, is_place, is_pure_place};
 
 const PROMISE_HANDLER_UNKNOWN_DIAG: &str = "E0508";
@@ -42,6 +42,44 @@ const PROMISE_HANDLER_MISMATCH_DIAG: &str = "E0509";
 pub(super) struct CalleeParam {
     pub ty: TypeId,
     pub optional: bool,
+    pub rest: bool,
+}
+
+pub(super) const REST_SPREAD_RUNTIME: &str = "__ts_aot_rest_spread";
+
+pub(super) fn rest_spread_inner(expr: &HirExpr) -> Option<&HirExpr> {
+    let HirExpr::Call {
+        callee: HirCallee::Runtime { name, .. },
+        args,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if name.as_str() != REST_SPREAD_RUNTIME {
+        return None;
+    }
+    args.first()
+}
+
+pub(super) fn rest_spread_marks(args: &[HirExpr]) -> Vec<bool> {
+    args.iter()
+        .map(|arg| rest_spread_inner(arg).is_some())
+        .collect()
+}
+
+pub(super) fn rest_split(params: &[CalleeParam]) -> (usize, bool) {
+    match params.iter().position(|param| param.rest) {
+        Some(fixed) => (fixed, true),
+        None => (params.len(), false),
+    }
+}
+
+pub(super) fn rest_element_ty(ty: TypeId, types: &TypeTable) -> Option<TypeId> {
+    match types.resolve(ty) {
+        Some(Type::Array { element }) => Some(*element),
+        _ => None,
+    }
 }
 
 fn field_value_is_callable(ty: TypeId, types: &TypeTable) -> bool {
@@ -907,56 +945,122 @@ impl ExprConverter {
         }
         let callee_id = self.resolve_callee(callee, ctx);
         let callee_params = self.callee_params(callee, types);
+        let spread_marks = rest_spread_marks(args);
+        let rest_shape = callee_params.as_ref().map(|params| {
+            let (fixed, variadic) = rest_split(params);
+            let rest_ty = variadic.then(|| params[fixed].ty);
+            let element_ty = rest_ty.and_then(|ty| rest_element_ty(ty, types));
+            (fixed, rest_ty, element_ty)
+        });
+        let expected_at = |i: usize| -> Option<TypeId> {
+            let params = callee_params.as_ref()?;
+            let (fixed, rest_ty, element_ty) = rest_shape.as_ref()?;
+            if i < *fixed {
+                return params.get(i).map(|param| param.ty);
+            }
+            if spread_marks.get(i).copied().unwrap_or(false) {
+                return *rest_ty;
+            }
+            *element_ty
+        };
+        if spread_marks.iter().any(|marked| *marked)
+            && rest_shape
+                .as_ref()
+                .is_none_or(|(_, rest_ty, _)| rest_ty.is_none())
+        {
+            ctx.error(
+                "E0500",
+                "a spread argument (`f(...values)`) is only supported when the callee declares a \
+                 rest parameter that collects the remaining arguments; wrap the values in the \
+                 function's rest parameter instead",
+                args.first().map_or(Span::new(0, 0), |arg| arg.span()),
+            );
+            return MirExpr::Unit;
+        }
+        if let Some((fixed, rest_ty, _)) = rest_shape.as_ref()
+            && rest_ty.is_some()
+        {
+            let spread_indices: Vec<usize> = spread_marks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, marked)| marked.then_some(i))
+                .collect();
+            let supported = spread_indices.len() == 1
+                && spread_indices[0] == *fixed
+                && spread_indices[0] + 1 == args.len();
+            if let Some(&index) = spread_indices.first()
+                && !supported
+            {
+                ctx.error(
+                    "E0500",
+                    "a spread argument (`f(...values)`) must be the single trailing argument that \
+                     supplies the callee's rest parameter; a spread cannot fill the fixed \
+                     parameters, be followed by more arguments, or appear more than once. Pass the \
+                     fixed arguments explicitly and let one trailing spread supply the rest",
+                    args[index].span(),
+                );
+                return MirExpr::Unit;
+            }
+        }
         if let Some(params) = &callee_params {
-            let required = params
+            let (fixed, rest_ty, _) = rest_shape.expect("a callee param list always has a shape");
+            let required = params[..fixed]
                 .iter()
                 .rposition(|param| !param.optional)
                 .map_or(0, |last| last.saturating_add(1));
-            if args.len() < required || args.len() > params.len() {
+            let variadic = rest_ty.is_some();
+            if args.len() < required || (!variadic && args.len() > params.len()) {
                 let name = Self::callee_display_name(callee);
                 let span = match callee {
                     HirCallee::Indirect(inner) => inner.span(),
                     _ => args.first().map_or(Span::new(0, 0), |arg| arg.span()),
                 };
+                let declares = if variadic {
+                    format!("at least {fixed} plus a rest parameter")
+                } else {
+                    format!("{}", params.len())
+                };
                 ctx.error(
                     "P0004",
                     format!(
                         "call to `{name}` passes {} argument(s) but `{name}` requires {} and \
-                         declares {} parameter(s); passing more than declared or omitting a \
+                         declares {declares} parameter(s); passing more than declared or omitting a \
                          required argument is not supported (a parameter with a default value is \
                          optional, so it may be omitted)",
                         args.len(),
                         required,
-                        params.len()
                     ),
                     span,
                 );
             }
             for (i, arg) in args.iter().enumerate() {
-                if let Some(param) = params.get(i) {
-                    crate::hir_to_mir::nullish::check_argument_nullish_write(
-                        arg,
-                        param.ty,
-                        types,
-                        arg.span(),
-                        ctx,
-                        &format!("parameter {} of this call", i + 1),
-                    );
-                    super::control::is_call_argument_compatible(
-                        arg,
-                        self.call_argument_effective_ty(arg, types),
-                        param.ty,
-                        types,
-                        arg.span(),
-                        ctx,
-                        self,
-                    );
-                }
+                let Some(param_ty) = expected_at(i) else {
+                    continue;
+                };
+                let value = rest_spread_inner(arg).unwrap_or(arg);
+                crate::hir_to_mir::nullish::check_argument_nullish_write(
+                    value,
+                    param_ty,
+                    types,
+                    arg.span(),
+                    ctx,
+                    &format!("parameter {} of this call", i + 1),
+                );
+                super::control::is_call_argument_compatible(
+                    value,
+                    self.call_argument_effective_ty(value, types),
+                    param_ty,
+                    types,
+                    arg.span(),
+                    ctx,
+                    self,
+                );
             }
         }
         let recv = if callee_id == PLACEHOLDER_FUNCTION
             && let HirCallee::Indirect(inner) = callee
             && let Some(owner) = array_push_receiver(inner.as_ref(), types)
+                .or_else(|| array_index_of_receiver(inner.as_ref(), types))
         {
             let recv_ty = owner.ty();
             let recv_mir = self.convert_expr(
@@ -988,9 +1092,11 @@ impl ExprConverter {
         let mut arg_marks: Vec<usize> = Vec::with_capacity(args.len() + 1);
         for (i, a) in args.iter().enumerate() {
             arg_marks.push(out.len());
-            let expected = arg_tys.as_ref().and_then(|tys| tys.get(i).copied());
+            let expected =
+                expected_at(i).or_else(|| arg_tys.as_ref().and_then(|tys| tys.get(i).copied()));
+            let value = rest_spread_inner(a).unwrap_or(a);
             mir_args.push(self.convert_call_arg(
-                a,
+                value,
                 expected,
                 out,
                 shared_struct_ids,
@@ -1006,7 +1112,8 @@ impl ExprConverter {
                 continue;
             }
             let known = self.mir_expr_static_ty(&mir_args[i], types).or_else(|| {
-                let arg_ty = self.call_argument_effective_ty(args.get(i)?, types);
+                let probe = rest_spread_inner(args.get(i)?).unwrap_or(args.get(i)?);
+                let arg_ty = self.call_argument_effective_ty(probe, types);
                 (!matches!(types.resolve(arg_ty), None | Some(Type::Error))).then_some(arg_ty)
             });
             let Some(arg_ty) = known else {
@@ -1025,9 +1132,26 @@ impl ExprConverter {
                 },
             );
         }
-        if let Some(params) = &callee_params
-            && mir_args.len() < params.len()
-        {
+        if let Some(params) = &callee_params {
+            let (fixed, rest_ty, element_ty) =
+                rest_shape.expect("a callee param list always has a shape");
+            while mir_args.len() < fixed {
+                mir_args.push(MirExpr::Unit);
+            }
+            if let Some(rest_ty) = rest_ty {
+                let extras = mir_args.split_off(fixed);
+                if element_ty.is_none() && !extras.is_empty() {
+                    ctx.error(
+                        "E0500",
+                        "the rest parameter of this callee is not declared with an array type, so \
+                         the remaining arguments cannot be collected",
+                        args.first().map_or(Span::new(0, 0), |arg| arg.span()),
+                    );
+                }
+                let marked = spread_marks[fixed.min(spread_marks.len())..].to_vec();
+                let packed = self.pack_rest_values(extras, &marked, rest_ty, out);
+                mir_args.push(packed);
+            }
             while mir_args.len() < params.len() {
                 mir_args.push(MirExpr::Unit);
             }
@@ -1071,6 +1195,67 @@ impl ExprConverter {
             args: mir_args,
             ty,
         }
+    }
+
+    pub(super) fn pack_rest_values(
+        &mut self,
+        extras: Vec<MirExpr>,
+        spread: &[bool],
+        rest_ty: TypeId,
+        out: &mut Vec<MirStmt>,
+    ) -> MirExpr {
+        if extras.is_empty() {
+            return self.make_dense_array(Vec::new(), rest_ty, out);
+        }
+        if extras.len() == 1 && spread.first().copied().unwrap_or(false) {
+            return extras.into_iter().next().expect("length checked");
+        }
+        let mut pieces: Vec<MirExpr> = Vec::new();
+        let mut run: Vec<MirExpr> = Vec::new();
+        for (index, value) in extras.into_iter().enumerate() {
+            if spread.get(index).copied().unwrap_or(false) {
+                if !run.is_empty() {
+                    pieces.push(self.make_dense_array(std::mem::take(&mut run), rest_ty, out));
+                }
+                pieces.push(value);
+            } else {
+                run.push(value);
+            }
+        }
+        if !run.is_empty() {
+            pieces.push(self.make_dense_array(run, rest_ty, out));
+        }
+        if pieces.len() == 1 {
+            return pieces.pop().expect("length checked");
+        }
+        let dest = self.fresh_local();
+        self.push_temp_local(dest, rest_ty);
+        out.push(MirStmt::Runtime {
+            op: RuntimeOp::ArrayConcat,
+            args: pieces,
+            dest: Some(dest),
+            ty: rest_ty,
+            target_ty: None,
+        });
+        MirExpr::Local(dest)
+    }
+
+    pub(super) fn make_dense_array(
+        &mut self,
+        elements: Vec<MirExpr>,
+        ty: TypeId,
+        out: &mut Vec<MirStmt>,
+    ) -> MirExpr {
+        let dest = self.fresh_local();
+        self.push_temp_local(dest, ty);
+        out.push(MirStmt::Runtime {
+            op: RuntimeOp::ArrayCreate,
+            args: elements,
+            dest: Some(dest),
+            ty,
+            target_ty: None,
+        });
+        MirExpr::Local(dest)
     }
 
     fn stage_optional_callee(
@@ -1426,7 +1611,7 @@ impl ExprConverter {
         match callee {
             HirCallee::Function(fid) => self
                 .callee_params_by_id(*fid)
-                .map(|params| params.into_iter().map(|(ty, _)| ty).collect()),
+                .map(|params| params.into_iter().map(|(ty, _, _)| ty).collect()),
             HirCallee::Indirect(inner) => {
                 let HirExpr::Global { name, .. } = inner.as_ref() else {
                     return None;
@@ -1437,8 +1622,25 @@ impl ExprConverter {
         }
     }
 
-    fn callee_params_by_id(&self, id: FunctionId) -> Option<Vec<(TypeId, bool)>> {
+    fn callee_params_by_id(&self, id: FunctionId) -> Option<Vec<(TypeId, bool, bool)>> {
         self.function_params.get(&id).cloned()
+    }
+
+    fn callee_params_by_global_name(&self, name: &Atom) -> Option<Vec<CalleeParam>> {
+        for depth in (0..=self.namespace_path.len()).rev() {
+            let probe = qualified_name(&self.namespace_path[..depth], name.as_str());
+            if let Some(&fid) = self.name_to_function.get(&probe)
+                && let Some(params) = self.callee_params_by_id(fid)
+            {
+                return Some(
+                    params
+                        .into_iter()
+                        .map(|(ty, optional, rest)| CalleeParam { ty, optional, rest })
+                        .collect(),
+                );
+            }
+        }
+        None
     }
 
     pub(super) fn named_function_param_tys(&self, name: &Atom) -> Option<Vec<TypeId>> {
@@ -1466,7 +1668,7 @@ impl ExprConverter {
                 return self.callee_params_by_id(*fid).map(|params| {
                     params
                         .into_iter()
-                        .map(|(ty, optional)| CalleeParam { ty, optional })
+                        .map(|(ty, optional, rest)| CalleeParam { ty, optional, rest })
                         .collect()
                 });
             }
@@ -1475,17 +1677,20 @@ impl ExprConverter {
         };
         match inner {
             HirExpr::Global { name, .. } => {
-                let function = self.find_named_function(name)?;
-                Some(
-                    function
-                        .params
-                        .iter()
-                        .map(|p| CalleeParam {
-                            ty: p.ty,
-                            optional: p.optional,
-                        })
-                        .collect(),
-                )
+                if let Some(function) = self.find_named_function(name) {
+                    return Some(
+                        function
+                            .params
+                            .iter()
+                            .map(|p| CalleeParam {
+                                ty: p.ty,
+                                optional: p.optional,
+                                rest: p.rest,
+                            })
+                            .collect(),
+                    );
+                }
+                self.callee_params_by_global_name(name)
             }
             HirExpr::Field {
                 owner, field_name, ..
@@ -1517,6 +1722,7 @@ impl ExprConverter {
                         .map(|p| CalleeParam {
                             ty: p.ty,
                             optional: p.optional,
+                            rest: p.rest,
                         })
                         .collect(),
                 )
@@ -1535,6 +1741,7 @@ impl ExprConverter {
                             .map(|(i, ty)| CalleeParam {
                                 ty: *ty,
                                 optional: fn_ty.fn_param_optional(i),
+                                rest: fn_ty.fn_is_variadic() && i + 1 == params.len(),
                             })
                             .collect(),
                     ),
@@ -2048,9 +2255,12 @@ impl ExprConverter {
                     _ => match (a, b) {
                         (Some(a), Some(b)) => {
                             let joined = self.join_expr_types(a, b, types);
-                            if *op == HirBinaryOp::Div
-                                && joined.is_some_and(|ty| is_integer_numeric_type(ty, types))
-                            {
+                            let widen = joined.is_some_and(|ty| {
+                                matches!(types.resolve(ty), Some(Type::F32))
+                                    || (*op == HirBinaryOp::Div
+                                        && is_integer_numeric_type(ty, types))
+                            });
+                            if widen {
                                 existing_f64_id(types).or(joined)
                             } else {
                                 joined
@@ -2297,20 +2507,48 @@ impl ExprConverter {
         };
         let param_tys = self.method_param_tys.get(&key).cloned();
         let param_optional = self.method_param_optional.get(&key).cloned();
+        let param_rest = self.method_param_rest.get(&key).copied().unwrap_or(false);
         let receiver_offset = usize::from(!is_static);
+        let declared_all = param_optional.as_ref().map_or(0, Vec::len);
+        let fixed = if param_rest {
+            declared_all.saturating_sub(1)
+        } else {
+            declared_all
+        };
+        let declared = fixed.saturating_sub(receiver_offset);
+        let rest_element = if param_rest {
+            param_tys
+                .as_ref()
+                .and_then(|tys| tys.get(fixed).copied())
+                .and_then(|ty| rest_element_ty(ty, types))
+        } else {
+            None
+        };
+        let expected_at = |i: usize| -> Option<TypeId> {
+            let index = i.saturating_add(receiver_offset);
+            if index < fixed {
+                return param_tys.as_ref().and_then(|tys| tys.get(index).copied());
+            }
+            rest_element
+        };
         if let Some(optional) = &param_optional {
-            let declared = optional.len().saturating_sub(receiver_offset);
             let required = optional
                 .iter()
                 .skip(receiver_offset)
+                .take(declared)
                 .rposition(|optional| !*optional)
                 .map_or(0, |last| last.saturating_add(1));
-            if args.len() < required || args.len() > declared {
+            if args.len() < required || (!param_rest && args.len() > declared) {
+                let declares = if param_rest {
+                    format!("at least {declared} plus a rest parameter")
+                } else {
+                    format!("{declared}")
+                };
                 ctx.error(
                     "P0004",
                     format!(
                         "call to `{name}` passes {passed} argument(s) but `{name}` requires \
-                         {required} and declares {declared} parameter(s); passing more than \
+                         {required} and declares {declares} parameter(s); passing more than \
                          declared or omitting a required argument is not supported (a parameter \
                          with a default value is optional, so it may be omitted)",
                         name = field_name.as_str(),
@@ -2320,22 +2558,20 @@ impl ExprConverter {
                 );
             }
             for (i, arg) in args.iter().enumerate() {
-                if let Some(param_ty) = param_tys
-                    .as_ref()
-                    .and_then(|tys| tys.get(i + receiver_offset))
-                {
+                if let Some(param_ty) = expected_at(i) {
+                    let value = rest_spread_inner(arg).unwrap_or(arg);
                     crate::hir_to_mir::nullish::check_argument_nullish_write(
-                        arg,
-                        *param_ty,
+                        value,
+                        param_ty,
                         types,
                         arg.span(),
                         ctx,
                         &format!("parameter {} of this call", i + 1),
                     );
                     super::control::is_call_argument_compatible(
-                        arg,
-                        self.call_argument_effective_ty(arg, types),
-                        *param_ty,
+                        value,
+                        self.call_argument_effective_ty(value, types),
+                        param_ty,
                         types,
                         arg.span(),
                         ctx,
@@ -2362,17 +2598,20 @@ impl ExprConverter {
         let mut argument_out: Vec<MirStmt> = Vec::new();
         let mut argument_marks: Vec<usize> = Vec::with_capacity(args.len() + 1);
         for (i, a) in args.iter().enumerate() {
-            let expected = param_tys
-                .as_ref()
-                .and_then(|tys| tys.get(i + receiver_offset).copied());
+            let expected = expected_at(i).or_else(|| {
+                param_tys
+                    .as_ref()
+                    .and_then(|tys| tys.get(i + receiver_offset).copied())
+            });
             let target: &mut Vec<MirStmt> = if split_arguments {
                 &mut argument_out
             } else {
                 &mut *out
             };
             argument_marks.push(target.len());
+            let value = rest_spread_inner(a).unwrap_or(a);
             mir_args.push(self.convert_call_arg(
-                a,
+                value,
                 expected,
                 target,
                 shared_struct_ids,
@@ -2487,6 +2726,25 @@ impl ExprConverter {
         } else {
             None
         };
+        if param_rest
+            && let Some(tys) = &param_tys
+            && let Some(rest_ty) = tys.get(fixed).copied()
+        {
+            while mir_args.len() < fixed {
+                mir_args.push(MirExpr::Unit);
+            }
+            let extras = mir_args.split_off(fixed);
+            let marks = rest_spread_marks(args);
+            let start = declared.min(marks.len());
+            let marks = marks[start..].to_vec();
+            let target: &mut Vec<MirStmt> = if split_arguments {
+                &mut argument_out
+            } else {
+                &mut *out
+            };
+            let packed = self.pack_rest_values(extras, &marks, rest_ty, target);
+            mir_args.push(packed);
+        }
         if let Some(optional) = &param_optional {
             let expected_args = optional.len().saturating_sub(receiver_offset);
             while mir_args.len() < expected_args + receiver_offset {

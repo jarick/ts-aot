@@ -115,12 +115,14 @@ fn fn_dedups_by_full_signature() {
         optional: vec![false, true],
         ret,
         err: None,
+        variadic: false,
     });
     let b = table.intern(&Type::Fn {
         params: vec![p1, p2],
         optional: vec![false, true],
         ret,
         err: None,
+        variadic: false,
     });
     assert_eq!(a, b);
     assert_eq!(table.len(), 4);
@@ -137,12 +139,14 @@ fn fn_interns_optional_flags_separately() {
         optional: vec![false, false],
         ret,
         err: None,
+        variadic: false,
     });
     let second_omittable = table.intern(&Type::Fn {
         params: vec![p1, p2],
         optional: vec![false, true],
         ret,
         err: None,
+        variadic: false,
     });
     assert_ne!(
         required, second_omittable,
@@ -154,6 +158,7 @@ fn fn_interns_optional_flags_separately() {
         optional: vec![false, true],
         ret,
         err: None,
+        variadic: false,
     });
     assert_eq!(
         again, second_omittable,
@@ -172,12 +177,14 @@ fn fn_distinguishes_by_param_order() {
         optional: vec![],
         ret,
         err: None,
+        variadic: false,
     });
     let b = table.intern(&Type::Fn {
         params: vec![p2, p1],
         optional: vec![],
         ret,
         err: None,
+        variadic: false,
     });
     assert_ne!(a, b);
 }

@@ -20,6 +20,7 @@ pub fn substitute_stmt(
             ty,
             init,
             narrowed,
+            inferred,
         } => HirStmt::Let {
             id: *id,
             name: name.clone(),
@@ -28,6 +29,7 @@ pub fn substitute_stmt(
                 .as_ref()
                 .map(|e| substitute_expr(e, mapping, types, result)),
             narrowed: *narrowed,
+            inferred: *inferred,
         },
         HirStmt::Expr { expr } => HirStmt::Expr {
             expr: substitute_expr(expr, mapping, types, result),
