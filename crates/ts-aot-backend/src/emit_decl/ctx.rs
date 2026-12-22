@@ -33,6 +33,7 @@ pub(super) struct EmitCtx {
     pub(super) mutating_methods: HashSet<FunctionId>,
     struct_fields: HashMap<(StructId, FieldId), Ident>,
     struct_field_names: HashMap<StructId, Vec<Atom>>,
+    struct_field_source_names: HashMap<(StructId, FieldId), Atom>,
     module_idents: Rc<HashSet<Ident>>,
     mutable_globals: HashSet<Atom>,
     struct_globals: HashSet<Atom>,
@@ -66,6 +67,71 @@ pub(super) struct FnValueSig {
 pub(super) struct EmitEnv<'a> {
     pub(super) types: &'a TypeTable,
     pub(super) program: &'a MirProgram,
+}
+
+fn collect_local_inits(block: &MirBlock) -> HashMap<LocalId, MirExpr> {
+    let mut out = HashMap::new();
+    collect_local_inits_in_block(block, &mut out);
+    out
+}
+
+fn collect_local_inits_in_block(block: &MirBlock, out: &mut HashMap<LocalId, MirExpr>) {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let {
+                local,
+                init: Some(init),
+                ..
+            }
+            | MirStmt::LetInfer { local, init } => {
+                out.insert(*local, init.clone());
+            }
+            MirStmt::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_local_inits_in_block(then_block, out);
+                if let Some(else_block) = else_block {
+                    collect_local_inits_in_block(else_block, out);
+                }
+            }
+            MirStmt::While { body, .. }
+            | MirStmt::DoWhile { body, .. }
+            | MirStmt::ForOf { body, .. }
+            | MirStmt::ForAwaitOf { body, .. }
+            | MirStmt::ForIn { body, .. } => {
+                collect_local_inits_in_block(body, out);
+            }
+            MirStmt::Switch {
+                cases,
+                default,
+                disc: _,
+            } => {
+                for case in cases {
+                    collect_local_inits_in_block(&case.body, out);
+                }
+                if let Some(default) = default {
+                    collect_local_inits_in_block(default, out);
+                }
+            }
+            MirStmt::Try {
+                body,
+                catch,
+                finally,
+                ..
+            } => {
+                collect_local_inits_in_block(body, out);
+                if let Some(catch) = catch {
+                    collect_local_inits_in_block(catch, out);
+                }
+                if let Some(finally) = finally {
+                    collect_local_inits_in_block(finally, out);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn collect_struct_lifetimes(program: &MirProgram, types: &TypeTable) -> HashMap<StructId, bool> {
@@ -168,6 +234,7 @@ impl EmitCtx {
         }
         let mut struct_fields: HashMap<(StructId, FieldId), Ident> = HashMap::new();
         let mut struct_field_names: HashMap<StructId, Vec<Atom>> = HashMap::new();
+        let mut struct_field_source_names: HashMap<(StructId, FieldId), Atom> = HashMap::new();
         let mut mutable_globals = HashSet::new();
         let mut global_tys = HashMap::new();
         let mut function_arity = HashMap::new();
@@ -211,6 +278,7 @@ impl EmitCtx {
                     struct_names.insert(s.id, ident_from(&s.name));
                     for field in &s.fields {
                         struct_fields.insert((s.id, field.id), ident_from(&field.name));
+                        struct_field_source_names.insert((s.id, field.id), field.name.clone());
                     }
                     struct_field_names
                         .insert(s.id, s.fields.iter().map(|f| f.name.clone()).collect());
@@ -270,6 +338,7 @@ impl EmitCtx {
             mutating_methods,
             struct_fields,
             struct_field_names,
+            struct_field_source_names,
             module_idents: Rc::new(module_idents),
             mutable_globals,
             struct_globals,
@@ -485,10 +554,20 @@ impl EmitCtx {
             .cloned()
             .unwrap_or_else(|| format_ident!("__field{}", field_id.raw()))
     }
+
+    pub(super) fn struct_field_source_name(
+        &self,
+        struct_id: StructId,
+        field_id: FieldId,
+    ) -> Option<&Atom> {
+        self.struct_field_source_names.get(&(struct_id, field_id))
+    }
 }
 
 pub(super) struct BodyCtx {
     locals: HashMap<LocalId, Ident>,
+    display_names: HashMap<LocalId, String>,
+    local_inits: HashMap<LocalId, MirExpr>,
     locals_ty: HashMap<LocalId, TypeId>,
     locals_mut: HashMap<LocalId, bool>,
     reserved_idents: HashSet<Ident>,
@@ -719,6 +798,7 @@ impl BodyCtx {
         };
         let gen_co = is_generator.then(|| format_ident!("__gen_co_{}", f.id.raw()));
         let written = collect_written_locals(&f.body.block, types, mutating_methods);
+        let local_inits = collect_local_inits(&f.body.block);
         let mut locals = HashMap::new();
         let mut locals_ty = HashMap::new();
         let mut locals_mut = HashMap::new();
@@ -735,12 +815,16 @@ impl BodyCtx {
         forbidden.insert(format_ident!("__ScopeEnv{}", f.id.raw()));
         forbidden.insert(format_ident!("__gen_co_{}", f.id.raw()));
         let mut taken_idents: HashSet<Ident> = HashSet::new();
+        let mut display_names: HashMap<LocalId, String> = HashMap::new();
         for param in &f.params {
             if Some(param.id) != self_param {
                 locals.insert(
                     param.id,
                     bound_local_ident(&param.name, param.id, &forbidden, &mut taken_idents),
                 );
+            }
+            if let Some(source_name) = &param.source_name {
+                display_names.insert(param.id, source_name.as_str().to_owned());
             }
             locals_ty.insert(param.id, param.ty);
             locals_mut.insert(param.id, written.contains(&param.id));
@@ -750,6 +834,9 @@ impl BodyCtx {
                 local.id,
                 bound_local_ident(&local.name, local.id, &forbidden, &mut taken_idents),
             );
+            if let Some(source_name) = &local.source_name {
+                display_names.insert(local.id, source_name.as_str().to_owned());
+            }
             locals_ty.insert(local.id, local.ty);
             locals_mut.insert(local.id, local.mutable || written.contains(&local.id));
         }
@@ -868,6 +955,7 @@ impl BodyCtx {
             locals,
             locals_ty,
             locals_mut,
+            local_inits,
             reserved_idents,
             module_idents: Rc::clone(module_idents),
             self_param,
@@ -898,6 +986,7 @@ impl BodyCtx {
             move_safe_locals: RefCell::new(move_safe_locals),
             narrowed_origins,
             copy_origins: RefCell::new(copy_origins),
+            display_names,
         }
     }
 
@@ -917,9 +1006,12 @@ impl BodyCtx {
         ret: TypeId,
         inherited_names: HashMap<Ident, SharedAccess>,
         inherited_ids: HashMap<LocalId, SharedAccess>,
+        display_names: HashMap<LocalId, String>,
     ) -> Self {
         Self {
             locals: HashMap::new(),
+            display_names,
+            local_inits: HashMap::new(),
             locals_ty: HashMap::new(),
             locals_mut: HashMap::new(),
             reserved_idents: [
@@ -965,6 +1057,17 @@ impl BodyCtx {
 
     pub(super) fn shared_name_map(&self) -> HashMap<Ident, SharedAccess> {
         self.shared_by_name.clone()
+    }
+
+    pub(super) fn closure_display_names(&self) -> HashMap<LocalId, String> {
+        self.display_names.clone()
+    }
+
+    pub(super) fn register_display_name(&mut self, id: LocalId, source_name: Option<&Atom>) {
+        if let Some(source_name) = source_name {
+            self.display_names
+                .insert(id, source_name.as_str().to_owned());
+        }
     }
 
     pub(super) fn inherit_captures(&mut self, captures: &[LocalId], parent: &BodyCtx) {
@@ -1282,6 +1385,14 @@ impl BodyCtx {
             Some(ident) => ident.clone(),
             None => format_ident!("__local{}", id.raw()),
         }
+    }
+
+    pub(super) fn local_display_name(&self, id: LocalId) -> Option<String> {
+        self.display_names.get(&id).cloned()
+    }
+
+    pub(super) fn local_display_init(&self, id: LocalId) -> Option<&MirExpr> {
+        self.local_inits.get(&id)
     }
 
     pub(super) fn self_is_borrowed(&self) -> bool {

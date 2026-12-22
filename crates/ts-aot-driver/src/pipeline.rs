@@ -4,6 +4,7 @@ use ts_aot_frontend::FrontendPass;
 use ts_aot_passes::{
     PassContext, convert_program, lower_async, lower_classes, lower_closures, lower_enums,
     lower_generators, lower_object_literals, lower_result, monomorphize,
+    widen_numeric_places_after_specialization,
 };
 
 use crate::{CompileOptions, DriverOutput, EmitStage};
@@ -24,6 +25,7 @@ pub(crate) fn run(name: &str, source: &str, opts: &CompileOptions) -> DriverOutp
     lower_object_literals(&mut hir, &mut types, &mut ctx);
     lower_classes(&mut hir, &mut types, &mut ctx);
     monomorphize(&mut hir, &mut types, &mut ctx);
+    widen_numeric_places_after_specialization(&mut hir, &mut types);
     lower_closures(&mut hir, &mut types, &mut ctx);
     let _ = lower_async(&mut hir, &mut types, &mut ctx);
     let _ = lower_generators(&mut hir, &mut types, &mut ctx);

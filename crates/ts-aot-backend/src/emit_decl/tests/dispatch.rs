@@ -23,12 +23,14 @@ fn lib_style_omits_main_and_publishes_dispatch_table() {
             name: Atom::from("a"),
             ty: i64_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: LocalId::from_raw(1),
             name: Atom::from("b"),
             ty: i64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     let mut tla = empty_func("__tla_main");
@@ -93,6 +95,7 @@ fn dispatchable_i64_function_emits_wrapper_and_table_entry() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -135,6 +138,7 @@ fn bool_param_function_emits_wrapper_unpacking_via_ne_zero() {
         name: Atom::from("x"),
         ty: bool_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -165,6 +169,7 @@ fn f64_param_function_emits_wrapper_with_from_bits() {
         name: Atom::from("x"),
         ty: f64_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -191,6 +196,7 @@ fn non_dispatchable_function_omits_wrapper() {
         name: Atom::from("name"),
         ty: string_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -218,6 +224,7 @@ fn void_typed_param_excludes_function_from_dispatch_table() {
         name: Atom::from("ghost"),
         ty: void_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -273,6 +280,7 @@ fn two_dispatchable_functions_emit_two_separate_table_entries() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
     foo.body = MirBody {
         locals: vec![],
@@ -287,6 +295,7 @@ fn two_dispatchable_functions_emit_two_separate_table_entries() {
         name: Atom::from("y"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
     bar.body = MirBody {
         locals: vec![],
@@ -342,6 +351,7 @@ fn async_function_is_excluded_from_dispatch_table() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
     f.effects.is_async = true;
     let mut prog = MirProgram::new(ModuleId::from_raw(0));

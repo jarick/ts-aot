@@ -160,6 +160,7 @@ fn try_catch_param_is_bound_for_catch_body_references() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {

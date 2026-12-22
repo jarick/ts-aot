@@ -15,7 +15,9 @@ pub use context::PassContext;
 pub use error::{PassError, PassResult};
 pub use hir_to_mir::{ExprConverter, HirBlock, convert_program};
 pub use lower_async::{LowerAsyncStats, lower_async};
-pub use lower_classes::{LowerClassesStats, lower_classes};
+pub use lower_classes::{
+    LowerClassesStats, lower_classes, widen_numeric_places_after_specialization,
+};
 pub use lower_closures::{LowerClosuresResult, LowerClosuresStats, lower_closures};
 pub use lower_enums::lower_enums;
 pub use lower_generators::{

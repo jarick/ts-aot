@@ -35,12 +35,14 @@ fn method_kind_omits_synthetic_this_param() {
             name: Atom::from("this"),
             ty: number_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: LocalId::from_raw(1),
             name: Atom::from("value"),
             ty: number_ty,
             rest: false,
+            source_name: None,
         },
     ];
     let tokens = emit_function(&f, &types).expect("function should emit");
@@ -89,6 +91,7 @@ fn method_writing_self_field_emits_shared_self() {
         name: Atom::from("self"),
         ty: types.intern(&Type::Struct { id: owner }),
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -141,6 +144,7 @@ fn method_consuming_self_via_generator_next_emits_shared_self() {
         name: Atom::from("self"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -185,6 +189,7 @@ fn method_reading_self_only_emits_immutable_self() {
         name: Atom::from("self"),
         ty: i32_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -193,6 +198,7 @@ fn method_reading_self_only_emits_immutable_self() {
             ty: i32_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Assign {
@@ -312,6 +318,7 @@ fn mutating_method_call_takes_a_shared_receiver_without_a_write_back_guard() {
         name: Atom::from("self"),
         ty: struct_ty,
         rest: false,
+        source_name: None,
     }];
     bump.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -320,6 +327,7 @@ fn mutating_method_call_takes_a_shared_receiver_without_a_write_back_guard() {
             ty: fn_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -360,6 +368,7 @@ fn mutating_method_call_takes_a_shared_receiver_without_a_write_back_guard() {
         name: Atom::from("c"),
         ty: struct_ty,
         rest: false,
+        source_name: None,
     }];
     got.body = MirBody {
         locals: Vec::new(),
@@ -437,6 +446,7 @@ fn escaping_this_capture_reports_the_frame_lifetime_consequence() {
         name: Atom::from("self"),
         ty: struct_ty,
         rest: false,
+        source_name: None,
     }];
     leak.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -445,6 +455,7 @@ fn escaping_this_capture_reports_the_frame_lifetime_consequence() {
             ty: i32_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![

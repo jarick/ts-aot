@@ -1152,12 +1152,14 @@ impl ExprConverter {
         for (hir_param_id, p) in param_ids.iter().zip(params.iter()) {
             let new_id = self.fresh_local();
             self.map_local_id_inplace(*hir_param_id, new_id);
+            self.register_source_name(*hir_param_id, p.name.clone());
             let name = self.unique_synth_local_name(new_id, "__closure_param");
             mir_params.push(MirParam {
                 id: new_id,
                 name,
                 ty: p.ty,
                 rest: p.rest,
+                source_name: Some(p.name.clone()),
             });
         }
         let saved_return_ty = self.current_return_ty;

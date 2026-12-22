@@ -536,6 +536,7 @@ fn walks_for_in_iter_expr() {
         throws: None,
         body: vec![HirStmt::ForIn {
             binding: LocalId::from_raw(0),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter,
             body: Box::new(HirStmt::Expr {
                 expr: HirExpr::Int(0, Span::default()),

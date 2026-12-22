@@ -88,6 +88,7 @@ pub(crate) fn dump_stmt(stmt: &HirStmt, d: &mut Dumper) {
             binding,
             iter,
             body,
+            ..
         } => {
             d.write(&format!("for_of (id={}) in ", binding.raw()));
             dump_expr_inline(iter, d);
@@ -101,6 +102,7 @@ pub(crate) fn dump_stmt(stmt: &HirStmt, d: &mut Dumper) {
             binding,
             iter,
             body,
+            ..
         } => {
             d.write(&format!("for_await_of (id={}) in ", binding.raw()));
             dump_expr_inline(iter, d);
@@ -114,6 +116,7 @@ pub(crate) fn dump_stmt(stmt: &HirStmt, d: &mut Dumper) {
             binding,
             iter,
             body,
+            ..
         } => {
             d.write(&format!("for_in (id={}) in ", binding.raw()));
             dump_expr_inline(iter, d);
@@ -694,6 +697,7 @@ mod tests {
     fn dump_for_of_stmt() {
         let s = HirStmt::ForOf {
             binding: LocalId::from_raw(1),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter: HirExpr::Unit(Span::default()),
             body: Box::new(HirStmt::expr(HirExpr::Unit(Span::default()))),
         };
@@ -705,6 +709,7 @@ mod tests {
     fn dump_for_await_of_stmt() {
         let s = HirStmt::ForAwaitOf {
             binding: LocalId::from_raw(3),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter: HirExpr::Unit(Span::default()),
             body: Box::new(HirStmt::expr(HirExpr::Unit(Span::default()))),
         };
@@ -716,6 +721,7 @@ mod tests {
     fn dump_for_in_stmt() {
         let s = HirStmt::ForIn {
             binding: LocalId::from_raw(2),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter: HirExpr::Unit(Span::default()),
             body: Box::new(HirStmt::expr(HirExpr::Unit(Span::default()))),
         };

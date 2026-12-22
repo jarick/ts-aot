@@ -82,6 +82,7 @@ fn convert_function_nested_let_in_forof_appears_in_body_locals() {
         throws: None,
         body: vec![HirStmt::ForOf {
             binding: LocalId::from_raw(20),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter: int_lit(0),
             body: Box::new(HirStmt::Let {
                 id: LocalId::from_raw(21),
@@ -135,6 +136,7 @@ fn convert_function_forof_synth_name_avoids_user_local_collision() {
             },
             HirStmt::ForOf {
                 binding: LocalId::from_raw(20),
+                name: ts_aot_core::Atom::new_inline("v"),
                 iter: int_lit(0),
                 body: Box::new(HirStmt::Expr { expr: int_lit(0) }),
             },
@@ -185,6 +187,7 @@ fn convert_function_forin_synth_name_avoids_user_local_collision() {
             },
             HirStmt::ForIn {
                 binding: LocalId::from_raw(20),
+                name: ts_aot_core::Atom::new_inline("v"),
                 iter: int_lit(0),
                 body: Box::new(HirStmt::Expr { expr: int_lit(0) }),
             },

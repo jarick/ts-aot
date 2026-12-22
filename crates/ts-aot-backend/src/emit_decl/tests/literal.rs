@@ -182,6 +182,7 @@ fn string_index_passes_ctx_to_char_at() {
         name: Atom::from("s"),
         ty: string_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -253,6 +254,7 @@ fn object_keys_struct_literal_emits_arena_array_with_ctx() {
         name: Atom::from("p"),
         ty: struct_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -261,6 +263,7 @@ fn object_keys_struct_literal_emits_arena_array_with_ctx() {
             ty: keys_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -338,6 +341,7 @@ fn object_keys_orders_canonical_integer_keys_before_string_keys() {
         name: Atom::from("bag"),
         ty: struct_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -346,6 +350,7 @@ fn object_keys_orders_canonical_integer_keys_before_string_keys() {
             ty: keys_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -404,6 +409,7 @@ fn weak_map_set_evaluates_a_call_valued_receiver_once() {
             ty: weak_map_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -427,12 +433,14 @@ fn weak_map_set_evaluates_a_call_valued_receiver_once() {
             name: Atom::from("k"),
             ty: key_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: i64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     store.body = MirBody {
@@ -442,6 +450,7 @@ fn weak_map_set_evaluates_a_call_valued_receiver_once() {
             ty: weak_map_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -539,12 +548,14 @@ fn weak_map_set_refreshes_liveness_after_a_shared_key_reassignment() {
             name: Atom::from("wm"),
             ty: weak_map_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: new_key_param,
             name: Atom::from("new_k"),
             ty: key_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.body = MirBody {
@@ -555,6 +566,7 @@ fn weak_map_set_refreshes_liveness_after_a_shared_key_reassignment() {
                 ty: key_ty,
                 mutable: true,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: closure_local,
@@ -562,6 +574,7 @@ fn weak_map_set_refreshes_liveness_after_a_shared_key_reassignment() {
                 ty: fn_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -695,6 +708,7 @@ fn array_is_array_false_evaluates_its_operand_for_side_effects() {
             ty: bool_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -765,12 +779,14 @@ fn array_set_stages_the_index_whenever_the_value_is_staged() {
             name: Atom::from("arr"),
             ty: arr_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: idx_param,
             name: Atom::from("i"),
             ty: i64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.body = MirBody {

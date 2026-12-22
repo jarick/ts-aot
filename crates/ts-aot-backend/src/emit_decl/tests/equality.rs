@@ -130,6 +130,7 @@ fn eq_of_two_optionals_without_a_literal_is_unchanged() {
         name: Atom::from("y"),
         ty: opt_ty,
         rest: false,
+        source_name: None,
     });
     f.body = opt_eq_body(
         BinaryOp::Eq,

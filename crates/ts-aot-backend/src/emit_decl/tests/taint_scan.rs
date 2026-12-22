@@ -19,6 +19,7 @@ fn for_of_item_consumed_by_array_push_marks_item_mut() {
         name: Atom::from("sources"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -27,6 +28,7 @@ fn for_of_item_consumed_by_array_push_marks_item_mut() {
             ty: arr_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::ForOf {
@@ -79,6 +81,7 @@ fn for_of_item_consumed_by_array_set_marks_item_mut() {
         name: Atom::from("sources"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -87,6 +90,7 @@ fn for_of_item_consumed_by_array_set_marks_item_mut() {
             ty: arr_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::ForOf {
@@ -143,6 +147,7 @@ fn for_of_item_consumed_by_map_set_marks_item_mut() {
         name: Atom::from("sources"),
         ty: map_ty_placeholder,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -151,6 +156,7 @@ fn for_of_item_consumed_by_map_set_marks_item_mut() {
             ty: map_ty_placeholder,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::ForOf {
@@ -210,6 +216,7 @@ fn for_of_generator_iterable_marks_iterable_param_mut() {
         name: Atom::from("g"),
         ty: gen_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -218,6 +225,7 @@ fn for_of_generator_iterable_marks_iterable_param_mut() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::ForOf {

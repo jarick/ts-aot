@@ -373,6 +373,7 @@ fn lower_generators_supports_yield_inside_forof() {
     let i64_ty = types.intern(&Type::I64);
     let stmt = HirStmt::ForOf {
         binding: ts_aot_core::LocalId::from_raw(0),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: HirExpr::Unit(Span::default()),
         body: Box::new(yield_stmt(1, i64_ty)),
     };
@@ -394,6 +395,7 @@ fn lower_generators_supports_yield_inside_forin() {
     let i64_ty = types.intern(&Type::I64);
     let stmt = HirStmt::ForIn {
         binding: ts_aot_core::LocalId::from_raw(0),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: HirExpr::Unit(Span::default()),
         body: Box::new(yield_stmt(1, i64_ty)),
     };

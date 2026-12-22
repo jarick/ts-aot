@@ -208,6 +208,7 @@ fn static_method_of_lifetime_struct_is_emitted_as_a_free_function() {
         name: Atom::from("s"),
         ty: string_ty,
         rest: false,
+        source_name: None,
     }];
     describe.body = MirBody {
         locals: Vec::new(),

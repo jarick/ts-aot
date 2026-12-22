@@ -107,6 +107,7 @@ pub(super) fn optional_binary_func(
         name: Atom::from("x"),
         ty: param_ty,
         rest: false,
+        source_name: None,
     }];
     f.ret = ret_ty;
     f
@@ -143,6 +144,7 @@ pub(super) fn emit_object_is(args: Vec<MirExpr>) -> String {
             ty: bool_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -179,6 +181,7 @@ pub(super) fn self_capture_probe_with_env(
     };
     let body_ctx = BodyCtx::for_closure(
         TypeId::from_raw(0),
+        std::collections::HashMap::new(),
         std::collections::HashMap::new(),
         std::collections::HashMap::new(),
     );

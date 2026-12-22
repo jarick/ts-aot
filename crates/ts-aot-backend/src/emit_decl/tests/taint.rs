@@ -441,12 +441,14 @@ fn weakmap_liveness_refresh_on_reassignment_is_guarded_by_key_identity() {
             name: Atom::from("wm"),
             ty: wm_handle_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: key_param,
             name: Atom::from("new_k"),
             ty: key_struct_ty,
             rest: false,
+            source_name: None,
         },
     ];
     let key_local = LocalId::from_raw(2);
@@ -457,6 +459,7 @@ fn weakmap_liveness_refresh_on_reassignment_is_guarded_by_key_identity() {
             ty: key_struct_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -597,12 +600,14 @@ fn weakmap_liveness_keeps_a_self_assigned_field_less_key() {
             name: Atom::from("wm"),
             ty: wm_handle_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: key_param,
             name: Atom::from("new_k"),
             ty: key_struct_ty,
             rest: false,
+            source_name: None,
         },
     ];
     let key_local = LocalId::from_raw(2);
@@ -613,6 +618,7 @@ fn weakmap_liveness_keeps_a_self_assigned_field_less_key() {
             ty: key_struct_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -754,6 +760,7 @@ fn weakmap_liveness_unaffected_by_field_assignment_on_key_local() {
         name: Atom::from("wm"),
         ty: wm_handle_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -762,6 +769,7 @@ fn weakmap_liveness_unaffected_by_field_assignment_on_key_local() {
             ty: inner_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![

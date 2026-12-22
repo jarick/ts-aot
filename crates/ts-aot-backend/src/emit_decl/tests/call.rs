@@ -36,6 +36,7 @@ fn optional_fn_value_call_dispatches_through_the_fn_call_helper() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
 
     let callee_local = LocalId::from_raw(0);
@@ -49,6 +50,7 @@ fn optional_fn_value_call_dispatches_through_the_fn_call_helper() {
         name: Atom::from("f"),
         ty: opt_fn_ty,
         rest: false,
+        source_name: None,
     }];
     caller.body = MirBody {
         locals: vec![
@@ -58,6 +60,7 @@ fn optional_fn_value_call_dispatches_through_the_fn_call_helper() {
                 ty: opt_i64_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: arg,
@@ -65,6 +68,7 @@ fn optional_fn_value_call_dispatches_through_the_fn_call_helper() {
                 ty: i64_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -133,6 +137,7 @@ fn optional_fn_value_call_coerces_and_pads_its_arguments() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
 
     let callee_local = LocalId::from_raw(0);
@@ -145,6 +150,7 @@ fn optional_fn_value_call_coerces_and_pads_its_arguments() {
         name: Atom::from("f"),
         ty: opt_fn_ty,
         rest: false,
+        source_name: None,
     }];
     let int_arg = MirExpr::Int {
         value: 7,
@@ -157,6 +163,7 @@ fn optional_fn_value_call_coerces_and_pads_its_arguments() {
             ty: opt_i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -218,12 +225,14 @@ fn async_mutating_method_call_is_run_or_polled_in_the_staged_block() {
             name: Atom::from("self"),
             ty: struct_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: f64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     method.body = MirBody {
@@ -249,6 +258,7 @@ fn async_mutating_method_call_is_run_or_polled_in_the_staged_block() {
         name: Atom::from("c"),
         ty: struct_ty,
         rest: false,
+        source_name: None,
     }];
     run.body = MirBody {
         locals: Vec::new(),
@@ -320,12 +330,14 @@ fn sync_mutating_method_call_stays_a_direct_call() {
             name: Atom::from("self"),
             ty: struct_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: f64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     method.body = MirBody {
@@ -351,6 +363,7 @@ fn sync_mutating_method_call_stays_a_direct_call() {
         name: Atom::from("c"),
         ty: struct_ty,
         rest: false,
+        source_name: None,
     }];
     run.body = MirBody {
         locals: Vec::new(),
@@ -430,12 +443,14 @@ fn optional_method_call_closure_parameter_avoids_source_binding_names() {
             name: Atom::from("self"),
             ty: struct_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: f64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     method.body = MirBody {
@@ -462,6 +477,7 @@ fn optional_method_call_closure_parameter_avoids_source_binding_names() {
         name: Atom::from("e"),
         ty: opt_struct_ty,
         rest: false,
+        source_name: None,
     }];
     caller.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -470,6 +486,7 @@ fn optional_method_call_closure_parameter_avoids_source_binding_names() {
             ty: f64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -534,6 +551,7 @@ fn indirect_call_emits_callee_args_for_known_callee() {
                 ty: int_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: dest,
@@ -541,6 +559,7 @@ fn indirect_call_emits_callee_args_for_known_callee() {
                 ty: int_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -591,6 +610,7 @@ fn indirect_call_with_optional_chain_callee_emits_as_ref_map_call() {
             ty: opt_int,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Return(Some(MirExpr::IndirectCall {
@@ -645,6 +665,7 @@ fn function_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("cb"),
         ty: fn_param_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut with_fn_return = empty_func("with_fn_return");
@@ -655,6 +676,7 @@ fn function_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -696,6 +718,7 @@ fn function_typed_param_emits_fn_value_enum() {
         name: Atom::from("cb"),
         ty: fn_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -763,6 +786,7 @@ fn fn_value_let_local_emits_enum() {
             ty: fn_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -817,6 +841,7 @@ fn fn_value_enum_and_call_helper_are_emitted() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut invoker = empty_func("call_it");
@@ -827,6 +852,7 @@ fn fn_value_enum_and_call_helper_are_emitted() {
         name: Atom::from("cb"),
         ty: fn_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));

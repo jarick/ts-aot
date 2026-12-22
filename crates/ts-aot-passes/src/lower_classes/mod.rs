@@ -16,6 +16,8 @@ mod numeric;
 mod upcast;
 
 use numeric::widen_numeric_places;
+
+pub use numeric::widen_numeric_places_after_specialization;
 use upcast::{parent_map, retype_upcasts};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]

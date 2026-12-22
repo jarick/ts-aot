@@ -9,6 +9,7 @@ pub struct MirParam {
     pub name: Atom,
     pub ty: TypeId,
     pub rest: bool,
+    pub source_name: Option<Atom>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -113,6 +114,7 @@ mod tests {
             name: Atom::new_inline("7"),
             ty: TypeId::from_raw(0),
             rest: false,
+            source_name: None,
         };
         assert_eq!(p.id, LocalId::from_raw(3));
         assert_eq!(p.name, Atom::new_inline("7"));
@@ -196,6 +198,7 @@ mod tests {
                 name: Atom::new_inline("10"),
                 ty: TypeId::from_raw(0),
                 rest: false,
+                source_name: None,
             }],
             ret: TypeId::from_raw(0),
             throws: None,
@@ -229,6 +232,7 @@ mod tests {
                     ty: TypeId::from_raw(2),
                     mutable: false,
                     narrowed: false,
+                    source_name: None,
                 }],
                 block: crate::body::MirBlock::with(crate::body::MirStmt::Return(None)),
             },

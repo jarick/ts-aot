@@ -97,6 +97,7 @@ pub(crate) fn convert_function(
     converter.set_return_ty(f.ret);
     for p in &f.params {
         converter.register_local_name(p.id, p.name.clone());
+        converter.register_source_name(p.id, p.name.clone());
     }
     let throws = if f.is_generator {
         None
@@ -182,6 +183,7 @@ fn build_params(params: &[ts_aot_ir_hir::HirParam]) -> Vec<MirParam> {
             name: p.name.clone(),
             ty: p.ty,
             rest: p.rest,
+            source_name: Some(p.name.clone()),
         })
         .collect()
 }

@@ -22,6 +22,7 @@ fn switch_with_int_cases_emits_match() {
                 ty: i64_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: a,
@@ -29,6 +30,7 @@ fn switch_with_int_cases_emits_match() {
                 ty: i64_ty,
                 mutable: true,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: b,
@@ -36,6 +38,7 @@ fn switch_with_int_cases_emits_match() {
                 ty: i64_ty,
                 mutable: true,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -107,6 +110,7 @@ fn switch_with_string_cases_emits_match() {
             ty: string_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Switch {
@@ -158,6 +162,7 @@ fn mixed_type_switch_cases_on_string_discriminant_use_equality_chain() {
             ty: string_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -243,6 +248,7 @@ fn do_while_emits_loop_with_break_on_negated_cond() {
             ty: bool_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::DoWhile {
@@ -397,6 +403,7 @@ fn continue_outside_dowhile_uses_enclosing_loop_label() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::While {
@@ -436,6 +443,7 @@ fn continue_in_nested_switch_and_try_in_while_targets_while_label() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }]
     };
 
@@ -641,6 +649,7 @@ fn nested_loops_are_analyzed_once_per_nesting_level() {
             ty: bool_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block,
     };

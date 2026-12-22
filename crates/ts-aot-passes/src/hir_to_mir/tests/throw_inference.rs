@@ -372,6 +372,7 @@ fn body_can_throw_propagates_through_for_of_iter_call() {
         throws: None,
         body: vec![HirStmt::ForOf {
             binding: LocalId::from_raw(0),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter: call,
             body: Box::new(HirStmt::Return { value: None }),
         }],

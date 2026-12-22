@@ -405,6 +405,7 @@ pub struct ExprConverter {
     pub(super) local_map: HashMap<LocalId, LocalId>,
     pub(super) param_locals: HashSet<LocalId>,
     pub(super) local_names: HashMap<LocalId, Atom>,
+    pub(super) source_names: HashMap<LocalId, Atom>,
     pub(super) local_tys: HashMap<LocalId, TypeId>,
     pub(super) function_remap: HashMap<FunctionId, FunctionId>,
     pub(super) name_to_function: Arc<HashMap<Atom, FunctionId>>,
@@ -462,6 +463,7 @@ impl ExprConverter {
             local_map: HashMap::new(),
             param_locals: HashSet::new(),
             local_names: HashMap::new(),
+            source_names: HashMap::new(),
             local_tys: HashMap::new(),
             function_remap: remap,
             name_to_function: Arc::new(HashMap::new()),
@@ -671,6 +673,7 @@ impl ExprConverter {
             ty,
             mutable,
             narrowed: false,
+            source_name: None,
         });
     }
 
@@ -712,6 +715,14 @@ impl ExprConverter {
 
     pub fn register_local_name(&mut self, id: LocalId, name: Atom) {
         self.local_names.insert(id, name);
+    }
+
+    pub fn register_source_name(&mut self, id: LocalId, name: Atom) {
+        self.source_names.insert(id, name);
+    }
+
+    pub(super) fn source_local_name(&self, hir: LocalId) -> Option<Atom> {
+        self.source_names.get(&hir).cloned()
     }
 
     pub fn local_name(&self, id: LocalId) -> Option<Atom> {
@@ -758,6 +769,7 @@ impl ExprConverter {
         self.local_map.clear();
         self.param_locals.clear();
         self.local_names.clear();
+        self.source_names.clear();
         self.local_tys.clear();
         self.function_remap = function_remap;
         self.namespace_path.clear();

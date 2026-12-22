@@ -20,6 +20,7 @@ fn array_len_borrows_plain_array_receiver() {
         name: Atom::from("a"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -28,6 +29,7 @@ fn array_len_borrows_plain_array_receiver() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -71,6 +73,7 @@ fn array_len_maps_over_optional_chain_receiver() {
         name: Atom::from("a"),
         ty: opt_arr_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -79,6 +82,7 @@ fn array_len_maps_over_optional_chain_receiver() {
             ty: opt_i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -119,6 +123,7 @@ fn array_push_runtime_marks_array_param_mut() {
         name: Atom::from("arr"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -128,6 +133,7 @@ fn array_push_runtime_marks_array_param_mut() {
             ty: i32_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -167,6 +173,7 @@ fn array_push_runtime_clones_noncopy_item() {
         name: Atom::from("arr"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -176,6 +183,7 @@ fn array_push_runtime_clones_noncopy_item() {
             ty: str_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -215,6 +223,7 @@ fn array_set_runtime_marks_array_param_mut() {
         name: Atom::from("arr"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -224,6 +233,7 @@ fn array_set_runtime_marks_array_param_mut() {
             ty: i32_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -267,6 +277,7 @@ fn array_set_runtime_call_emits_mut_borrow() {
         name: Atom::from("arr"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -276,6 +287,7 @@ fn array_set_runtime_call_emits_mut_borrow() {
             ty: i32_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -336,12 +348,14 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
             name: Atom::from("grid"),
             ty: grid_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: which_param,
             name: Atom::from("which"),
             ty: i64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.body = MirBody {
@@ -351,6 +365,7 @@ fn array_get_or_default_evaluates_the_receiver_before_the_index() {
             ty: i32_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -441,12 +456,14 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
             name: Atom::from("grid"),
             ty: grid_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: which_param,
             name: Atom::from("which"),
             ty: i64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.body = MirBody {
@@ -456,6 +473,7 @@ fn array_get_optional_evaluates_the_receiver_before_the_index() {
             ty: optional_row_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -534,6 +552,7 @@ fn map_set_runtime_marks_map_param_mut() {
         name: Atom::from("m"),
         ty: map_ty_placeholder,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -586,12 +605,14 @@ fn array_index_of_float_needle_rejects_the_first_integer_past_max() {
             name: Atom::from("arr"),
             ty: arr_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: needle_param,
             name: Atom::from("needle"),
             ty: f64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.body = MirBody {
@@ -601,6 +622,7 @@ fn array_index_of_float_needle_rejects_the_first_integer_past_max() {
             ty: f64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -655,12 +677,14 @@ fn array_index_of_undefined_needle_searches_optional_elements() {
             name: Atom::from("arr"),
             ty: arr_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: needle_param,
             name: Atom::from("needle"),
             ty: needle_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.body = MirBody {
@@ -670,6 +694,7 @@ fn array_index_of_undefined_needle_searches_optional_elements() {
             ty: f64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -712,6 +737,7 @@ fn array_push_from_a_wider_integer_uses_the_exported_checked_conversion() {
         name: Atom::from("arr"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     let value = LocalId::from_raw(1);
     f.body = MirBody {
@@ -721,6 +747,7 @@ fn array_push_from_a_wider_integer_uses_the_exported_checked_conversion() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![

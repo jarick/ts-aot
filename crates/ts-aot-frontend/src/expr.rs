@@ -5618,6 +5618,7 @@ fn generator_element_ty(
             None,
             Some(scope),
             true,
+            true,
         );
     }
     resolved

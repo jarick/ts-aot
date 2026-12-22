@@ -1,5 +1,17 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ts_aot_driver::{CompileOptions, Driver, DriverOutput, EmitStage};
-use ts_aot_test_support::run_generated_crate;
+use ts_aot_test_support::{check_generated_crate, run_generated_crate};
+
+static NODE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct NodeFixtureDirectory(std::path::PathBuf);
+
+impl Drop for NodeFixtureDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
 
 fn preamble(body: &str) -> String {
     format!(
@@ -12,6 +24,35 @@ fn preamble(body: &str) -> String {
 fn run_prints(package: &str, rust: &str, call: &str) -> String {
     let body = format!("    println!(\"{{}}\", {call});\n");
     run_generated_crate(package, rust, &preamble(&body))
+}
+
+fn normalized(rust: &str) -> String {
+    rust.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn node_output(label: &str, source: &str, prints: &str) -> String {
+    let counter = NODE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "ts_aot_rd68_node_{}_{}_{}",
+        std::process::id(),
+        label,
+        counter
+    ));
+    std::fs::create_dir_all(&dir).expect("create the node fixture directory");
+    let _directory = NodeFixtureDirectory(dir.clone());
+    let file = dir.join("fixture.ts");
+    std::fs::write(&file, format!("{source}\n{prints}")).expect("write the node fixture");
+    let output = std::process::Command::new("node")
+        .arg("--experimental-strip-types")
+        .arg(&file)
+        .output()
+        .expect("run node --experimental-strip-types");
+    assert!(
+        output.status.success(),
+        "{label}: node --experimental-strip-types must run the fixture;\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 fn compile(source: &str) -> DriverOutput {
@@ -96,8 +137,8 @@ fn an_optional_array_iterand_still_iterates() {
     );
     let rust = emitted(
         "absent optional array for-of",
-        "export function f(): number { const xs: number[] | undefined = undefined; let n = 0; \
-         for (const x of xs) { n = n + x; } return n; }",
+        "export function f(): number { const xs: number[] | undefined = undefined; try { \
+         for (const x of xs) { } return 0; } catch (e) { return 42; } }",
     );
     assert_eq!(
         run_prints(
@@ -106,8 +147,9 @@ fn an_optional_array_iterand_still_iterates() {
             "rd68_opt_for_of_none::f(&ctx)"
         )
         .trim(),
-        "0",
-        "an absent optional array must skip the loop; got:\n{rust}"
+        "42",
+        "an absent optional array must throw a catchable TypeError the way node does, not skip \
+         the loop; got:\n{rust}"
     );
 }
 
@@ -164,12 +206,31 @@ fn a_nullish_only_union_is_refused() {
 
 #[test]
 fn a_nullable_union_with_a_present_type_still_resolves() {
-    for source in [
-        "export function f(x: number | null): number { return x ?? 0; }",
-        "export function f(x: string | undefined): number { const s: string = x ?? \"\"; return s.length; }",
-        "export function f(x: number | null | undefined): number { return x ?? 0; }",
+    for (package, source, expected) in [
+        (
+            "rd68_nullable_number",
+            "export function f(x: number | null): number { return x ?? 0; }",
+            "0",
+        ),
+        (
+            "rd68_nullable_string",
+            "export function f(x: string | undefined): number { const s: string = x ?? \"\"; \
+             return s.length; }",
+            "0",
+        ),
+        (
+            "rd68_nullable_both",
+            "export function f(x: number | null | undefined): number { return x ?? 7; }",
+            "7",
+        ),
     ] {
-        emitted("nullable union", source);
+        let rust = emitted(package, source);
+        let callee = format!("{package}::f(&ctx, ::core::option::Option::None)");
+        assert_eq!(
+            run_prints(package, &rust, &callee).trim(),
+            expected,
+            "{package}: the emitted crate must run and print the defaulted value; got:\n{rust}"
+        );
     }
 }
 
@@ -192,6 +253,59 @@ fn a_definite_array_is_not_treated_as_an_optional_receiver() {
     );
 }
 
+const TERNARY_ITERAND_SOURCE: &str = "
+export function f(c: boolean): number {
+    const a: number[] | undefined = [1, 2];
+    const b: number[] | undefined = [3, 4];
+    let n = 0;
+    for (const x of (c ? a : b)) { n = n + x; }
+    return n;
+}
+";
+
+const DEFINITE_TERNARY_ITERAND_SOURCE: &str = "
+export function f(c: boolean): number {
+    const a: number[] = [1, 2];
+    const b: number[] = [3, 4];
+    let n = 0;
+    for (const x of (c ? a : b)) { n = n + x; }
+    return n;
+}
+";
+
+#[test]
+fn a_ternary_iterand_widens_the_accumulator_and_matches_node() {
+    let expected = node_output(
+        "ternary_iterand",
+        TERNARY_ITERAND_SOURCE,
+        "console.log(\"true=\" + f(true) + \" false=\" + f(false));",
+    );
+    assert_eq!(expected, "true=3 false=7");
+    for (package, source) in [
+        ("rd68_ternary_iterand", TERNARY_ITERAND_SOURCE),
+        ("rd68_ternary_definite", DEFINITE_TERNARY_ITERAND_SOURCE),
+    ] {
+        let rust = emitted(package, source);
+        let flat = normalized(&rust);
+        assert!(
+            flat.contains("letmutn:f64=0.0;"),
+            "the accumulator must widen to `f64` because the loop item reads through the \
+             branches of the ternary as `f64`; got:\n{rust}"
+        );
+        let body = format!(
+            "    println!(\n        \"true={{}} false={{}}\",\n        {package}::f(&ctx, true),\n        \
+             {package}::f(&ctx, false)\n    );\n"
+        );
+        let stdout = run_generated_crate(package, &rust, &preamble(&body));
+        assert_eq!(
+            stdout.trim(),
+            expected,
+            "{package}: the generated crate must print what node --experimental-strip-types \
+             prints"
+        );
+    }
+}
+
 #[test]
 fn a_huge_from_index_reaches_the_runtime_as_a_float_literal() {
     let rust = emitted(
@@ -204,6 +318,7 @@ fn a_huge_from_index_reaches_the_runtime_as_a_float_literal() {
         "an out-of-range array fromIndex must not go through the checked integer conversion; \
          got:\n{rust}"
     );
+    check_generated_crate("rd68_huge_from_index", &rust);
     let rust = emitted(
         "string indexOf fromIndex",
         "export function f(): number { return \"abcabc\".indexOf(\"b\", 9223372036854775808); }",
@@ -212,6 +327,7 @@ fn a_huge_from_index_reaches_the_runtime_as_a_float_literal() {
         rust.contains("9223372036854776000.0"),
         "an out-of-range string fromIndex must be a float literal; got:\n{rust}"
     );
+    check_generated_crate("rd68_huge_from_index_str", &rust);
 }
 
 #[test]
@@ -227,6 +343,16 @@ fn an_index_of_from_index_keeps_the_integer_literal_shape() {
     assert!(
         !rust.contains("(0.0) as i64"),
         "the default fromIndex must not become a float literal; got:\n{rust}"
+    );
+    assert_eq!(
+        run_prints(
+            "rd68_default_from_index",
+            &rust,
+            "rd68_default_from_index::f(&ctx)"
+        )
+        .trim(),
+        "1",
+        "the default fromIndex must find the needle at index 1; got:\n{rust}"
     );
 }
 
@@ -251,5 +377,12 @@ fn a_class_field_index_of_releases_the_borrow_before_the_needle() {
     assert!(
         rust.contains("borrow ()") || rust.contains("borrow()"),
         "the class-field receiver must read through the field's cell; got:\n{rust}"
+    );
+    assert_eq!(
+        run_prints("rd68_field_index_of", &rust, "rd68_field_index_of::f(&ctx)").trim(),
+        "2",
+        "`setZero` runs after the receiver is staged, so the receiver is `[1, 2, 3]` and the \
+         needle it returns is 0; `indexOf` must find the zero the call wrote at index 2; \
+         got:\n{rust}"
     );
 }

@@ -2515,18 +2515,20 @@ impl SkeletonBuilder {
         }
         scope.push();
         let element_ty = for_of_element_ty(senv, &iter);
-        let binding = self.for_binding(senv, &f.left, scope, element_ty);
+        let (binding, binding_name) = self.for_binding(senv, &f.left, scope, element_ty);
         let body = self.walk_child(senv, &f.body, scope);
         scope.pop();
         if f.r#await {
             out.push(HirStmt::ForAwaitOf {
                 binding,
+                name: binding_name,
                 iter,
                 body,
             });
         } else {
             out.push(HirStmt::ForOf {
                 binding,
+                name: binding_name,
                 iter,
                 body,
             });
@@ -2543,11 +2545,12 @@ impl SkeletonBuilder {
         let iter = self.walk_expr(senv, &f.right, scope);
         scope.push();
         let key_ty = senv.types.intern(&ts_aot_core::Type::String);
-        let binding = self.for_binding(senv, &f.left, scope, Some(key_ty));
+        let (binding, binding_name) = self.for_binding(senv, &f.left, scope, Some(key_ty));
         let body = self.walk_child(senv, &f.body, scope);
         scope.pop();
         out.push(HirStmt::ForIn {
             binding,
+            name: binding_name,
             iter,
             body,
         });
@@ -3485,7 +3488,7 @@ impl SkeletonBuilder {
         left: &ForStatementLeft<'_>,
         scope: &mut BodyScope,
         element_ty: Option<TypeId>,
-    ) -> LocalId {
+    ) -> (LocalId, Atom) {
         if let ForStatementLeft::VariableDeclaration(v) = left
             && let Some(d) = v.declarations.first()
             && let Some(name) = binding_pattern_name(&d.id)
@@ -3507,7 +3510,7 @@ impl SkeletonBuilder {
             if mutable {
                 self.mutable_locals.insert((scope.body_id(), id));
             }
-            return id;
+            return (id, Atom::from(name.as_str()));
         }
         if let t @ match_assignment_target!(ForStatementLeft) = left
             && let t = t.to_assignment_target()
@@ -3525,7 +3528,7 @@ impl SkeletonBuilder {
             let ty = senv.error_ty();
             let id = scope.declare(&name, ty);
             self.mutable_locals.insert((scope.body_id(), id));
-            return id;
+            return (id, Atom::from(name.as_str()));
         }
         senv.report_unsupported(
             "E0500",
@@ -3534,11 +3537,29 @@ impl SkeletonBuilder {
             left_span(left),
         );
         let ty = senv.error_ty();
-        scope.declare("_", ty)
+        (scope.declare("_", ty), Atom::from("_"))
     }
 }
 
 fn for_of_element_ty(senv: &mut SkeletonEnv<'_>, iter: &HirExpr) -> Option<TypeId> {
+    for_of_element_ty_at(senv, iter, 0)
+}
+
+fn for_of_element_ty_at(senv: &mut SkeletonEnv<'_>, iter: &HirExpr, depth: u32) -> Option<TypeId> {
+    if depth > 8 {
+        return None;
+    }
+    if let HirExpr::Ternary {
+        then_branch,
+        else_branch,
+        ..
+    } = iter
+    {
+        let then_element = for_of_element_ty_at(senv, then_branch, depth + 1)?;
+        let else_element = for_of_element_ty_at(senv, else_branch, depth + 1)?;
+        let then_ty = senv.types.resolve(then_element).cloned();
+        return (then_ty == senv.types.resolve(else_element).cloned()).then_some(then_element);
+    }
     match senv.types.resolve(iter.ty()).cloned() {
         Some(Type::Array { element }) => Some(element),
         Some(Type::Generator { inner, .. }) => Some(inner),

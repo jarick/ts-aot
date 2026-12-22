@@ -713,11 +713,13 @@ mod tests {
             },
             HirStmt::ForOf {
                 binding: LocalId::from_raw(0),
+                name: ts_aot_core::Atom::new_inline("v"),
                 iter: int_lit(0),
                 body: Box::new(HirStmt::Expr { expr: int_lit(6) }),
             },
             HirStmt::ForIn {
                 binding: LocalId::from_raw(0),
+                name: ts_aot_core::Atom::new_inline("v"),
                 iter: int_lit(0),
                 body: Box::new(HirStmt::Expr { expr: int_lit(7) }),
             },

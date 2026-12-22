@@ -278,6 +278,7 @@ fn convert_let_reassigned_inside_forof_body_marks_mutable() {
         },
         HirStmt::ForOf {
             binding: LocalId::from_raw(1),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter: HirExpr::Local {
                 id: LocalId::from_raw(2),
                 ty: arr_ty,
@@ -308,6 +309,7 @@ fn convert_let_reassigned_inside_forin_body_marks_mutable() {
         },
         HirStmt::ForIn {
             binding: LocalId::from_raw(1),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter: HirExpr::Unit(Span::default()),
             body: Box::new(assignment_to(x, 2)),
         },
@@ -619,6 +621,7 @@ fn convert_let_inside_forof_body_reassigned_marks_mutable() {
     let arr_ty = types.intern(&Type::Array { element: i64_ty });
     let stmts = vec![HirStmt::ForOf {
         binding: LocalId::from_raw(1),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: HirExpr::Local {
             id: LocalId::from_raw(2),
             ty: arr_ty,
@@ -644,6 +647,7 @@ fn convert_let_inside_forin_body_reassigned_marks_mutable() {
     let x = LocalId::from_raw(0);
     let stmts = vec![HirStmt::ForIn {
         binding: LocalId::from_raw(1),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: HirExpr::Unit(Span::default()),
         body: Box::new(HirStmt::Block(vec![
             HirStmt::Let {
@@ -821,6 +825,7 @@ fn convert_let_consumed_by_forof_iter_marks_mutable() {
     });
     let body = vec![HirStmt::ForOf {
         binding: LocalId::from_raw(1),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: HirExpr::Local {
             id: g,
             ty: gen_ty,
@@ -842,6 +847,7 @@ fn convert_let_consumed_by_forof_over_array_does_not_mark_mutable() {
     let arr_ty = types.intern(&Type::Array { element: i64_ty });
     let body = vec![HirStmt::ForOf {
         binding: LocalId::from_raw(1),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: HirExpr::Local {
             id: arr,
             ty: arr_ty,
@@ -863,6 +869,7 @@ fn convert_let_consumed_by_forin_over_array_does_not_mark_mutable() {
     let arr_ty = types.intern(&Type::Array { element: i64_ty });
     let body = vec![HirStmt::ForIn {
         binding: LocalId::from_raw(1),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: HirExpr::Local {
             id: arr,
             ty: arr_ty,
@@ -1068,6 +1075,7 @@ fn convert_let_consumed_by_next_inside_forof_iter_marks_mutable() {
     let g = LocalId::from_raw(0);
     let body = vec![HirStmt::ForOf {
         binding: LocalId::from_raw(1),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: HirExpr::Call {
             callee: HirCallee::Indirect(Box::new(HirExpr::Field {
                 owner: Box::new(HirExpr::Local {
@@ -1635,6 +1643,7 @@ fn convert_block_forof_emits_forof() {
     let mut cx = ctx();
     let block = HirBlock(vec![HirStmt::ForOf {
         binding: LocalId::from_raw(0),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: int_lit(0),
         body: Box::new(HirStmt::Expr { expr: int_lit(0) }),
     }]);
@@ -1681,6 +1690,7 @@ fn convert_block_forof_generator_inner_extracts_item_ty() {
     };
     let block = HirBlock(vec![HirStmt::ForOf {
         binding: LocalId::from_raw(0),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter,
         body: Box::new(HirStmt::Expr { expr: next_call }),
     }]);
@@ -1743,6 +1753,7 @@ where
     };
     let block = HirBlock(vec![HirStmt::ForOf {
         binding: LocalId::from_raw(0),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter,
         body: Box::new(HirStmt::Expr { expr: int_lit(0) }),
     }]);
@@ -1838,6 +1849,7 @@ fn convert_block_forof_unresolved_iter_type_does_not_cascade() {
     };
     let block = HirBlock(vec![HirStmt::ForOf {
         binding: LocalId::from_raw(0),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter,
         body: Box::new(HirStmt::Expr { expr: int_lit(0) }),
     }]);
@@ -1868,6 +1880,7 @@ fn convert_block_forin_emits_forin_not_forof() {
     let mut cx = ctx();
     let block = HirBlock(vec![HirStmt::ForIn {
         binding: LocalId::from_raw(0),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: int_lit(0),
         body: Box::new(HirStmt::Expr { expr: int_lit(0) }),
     }]);
@@ -1889,6 +1902,7 @@ fn convert_block_forin_binding_local_has_string_type() {
     let expected_string_ty = types.intern(&Type::String);
     let block = HirBlock(vec![HirStmt::ForIn {
         binding: LocalId::from_raw(0),
+        name: ts_aot_core::Atom::new_inline("v"),
         iter: int_lit(0),
         body: Box::new(HirStmt::Expr { expr: int_lit(0) }),
     }]);

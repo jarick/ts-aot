@@ -125,6 +125,7 @@ fn field_access_resolves_name_via_base_struct_id() {
                 ty: point_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: s_local,
@@ -132,6 +133,7 @@ fn field_access_resolves_name_via_base_struct_id() {
                 ty: size_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -211,6 +213,7 @@ fn field_assign_resolves_name_via_base_struct_id() {
                 ty: point_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: s_local,
@@ -218,6 +221,7 @@ fn field_assign_resolves_name_via_base_struct_id() {
                 ty: size_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -297,6 +301,7 @@ fn field_access_on_non_struct_returns_not_implemented() {
             ty: int_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Return(Some(MirExpr::Field {
@@ -347,6 +352,7 @@ fn assignment_to_optional_chain_field_emits_is_some_branch() {
             ty: opt,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Assign {
@@ -411,12 +417,14 @@ fn nested_field_target_captures_its_base_before_the_value_runs() {
             name: Atom::from("h"),
             ty: holder_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: inner_param,
             name: Atom::from("i"),
             ty: inner_ty,
             rest: false,
+            source_name: None,
         },
     ];
     replace.body = MirBody {
@@ -447,12 +455,14 @@ fn nested_field_target_captures_its_base_before_the_value_runs() {
             name: Atom::from("h"),
             ty: holder_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: inner_param,
             name: Atom::from("i"),
             ty: inner_ty,
             rest: false,
+            source_name: None,
         },
     ];
     touch.body = MirBody {

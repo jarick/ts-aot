@@ -92,9 +92,227 @@ struct NumericScan<'a> {
     fn_ret: &'a HashMap<Atom, TypeId>,
     f64_ty: Option<TypeId>,
     inferred: HashSet<LocalId>,
+    deferred: &'a HashSet<LocalId>,
     locals: HashMap<LocalId, TypeId>,
     fields: &'a mut HashMap<(TypeId, Atom), TypeId>,
     globals: &'a mut HashMap<Atom, TypeId>,
+}
+
+struct DeferredBindingScan<'a> {
+    calls: &'a HashMap<Atom, CallElement>,
+    types: &'a TypeTable,
+    f64_ty: Option<TypeId>,
+    locals: &'a HashMap<LocalId, HirExpr>,
+    ids: HashSet<LocalId>,
+}
+
+impl Visitor for DeferredBindingScan<'_> {
+    fn visit_stmt(&mut self, stmt: &HirStmt) {
+        if self.f64_ty.is_none() {
+            return;
+        }
+        if let HirStmt::ForOf { binding, iter, .. } = stmt {
+            let element_ty = element_ty_of(iter, self.locals, self.calls, self.types, 0);
+            if element_ty.is_some_and(|element| {
+                matches!(self.types.resolve(element), Some(Type::F32 | Type::F64))
+            }) {
+                self.ids.insert(*binding);
+            }
+        }
+        walk_stmt(self, stmt);
+    }
+}
+
+fn for_of_element_ty(iter: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    match types.resolve(iter.ty()) {
+        Some(Type::Array { element }) => Some(*element),
+        Some(Type::Generator { inner, .. }) => Some(*inner),
+        Some(Type::Optional { inner, .. }) => match types.resolve(*inner) {
+            Some(Type::Array { element }) => Some(*element),
+            Some(Type::Generator { inner: element, .. }) => Some(*element),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn type_is_unresolved(ty: TypeId, types: &TypeTable) -> bool {
+    matches!(
+        types.resolve(ty),
+        None | Some(Type::Error | Type::GenericParam { .. })
+    )
+}
+
+enum CallElement {
+    Return(TypeId),
+    GenericParam(TypeId),
+}
+
+fn float_element_ty(ty: TypeId, types: &TypeTable) -> Option<TypeId> {
+    match types.resolve(ty) {
+        Some(Type::F32 | Type::F64) => Some(ty),
+        Some(Type::Optional { inner, .. }) => match types.resolve(*inner) {
+            Some(Type::Array { element } | Type::Generator { inner: element, .. })
+                if matches!(types.resolve(*element), Some(Type::F32 | Type::F64)) =>
+            {
+                Some(*element)
+            }
+            _ => None,
+        },
+        Some(Type::Array { element }) => {
+            matches!(types.resolve(*element), Some(Type::F32 | Type::F64)).then_some(*element)
+        }
+        _ => None,
+    }
+}
+
+fn element_ty_of(
+    iter: &HirExpr,
+    locals: &HashMap<LocalId, HirExpr>,
+    calls: &HashMap<Atom, CallElement>,
+    types: &TypeTable,
+    depth: u32,
+) -> Option<TypeId> {
+    if let Some(element) = for_of_element_ty(iter, types) {
+        return Some(element);
+    }
+    if depth > 8 {
+        return None;
+    }
+    match iter {
+        HirExpr::Local { id, .. } => {
+            element_ty_of(locals.get(id)?, locals, calls, types, depth + 1)
+        }
+        HirExpr::Call { callee, args, .. } => {
+            if let Some(element) = scalar_iterand_ty(iter, types) {
+                return Some(element);
+            }
+            let HirCallee::Indirect(inner) = callee else {
+                return None;
+            };
+            let HirExpr::Global { name, .. } = inner.as_ref() else {
+                return None;
+            };
+            match calls.get(name)? {
+                CallElement::Return(ret) => Some(*ret),
+                CallElement::GenericParam(param) => args
+                    .iter()
+                    .find_map(|arg| float_element_ty(arg.ty(), types))
+                    .filter(|_| type_is_unresolved(*param, types)),
+            }
+        }
+        _ => scalar_iterand_ty(iter, types),
+    }
+}
+
+fn scalar_iterand_ty(iter: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    let ty = iter.ty();
+    match types.resolve(ty) {
+        Some(
+            Type::F32
+            | Type::F64
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::String
+            | Type::Bool,
+        ) => Some(ty),
+        _ => None,
+    }
+}
+
+fn collect_call_elements(
+    decls: &[HirDecl],
+    types: &TypeTable,
+    out: &mut HashMap<Atom, CallElement>,
+) {
+    for decl in decls {
+        match decl {
+            HirDecl::Function(function) => {
+                if function.is_generator {
+                    out.entry(function.name.clone())
+                        .or_insert(CallElement::Return(function.ret));
+                    continue;
+                }
+                if let Some(Type::GenericParam { id }) = types.resolve(function.ret)
+                    && let Some(param) = function.params.iter().find(|param| {
+                        matches!(
+                            types.resolve(param.ty),
+                            Some(Type::GenericParam { id: param_id }) if param_id == id
+                        )
+                    })
+                {
+                    out.entry(function.name.clone())
+                        .or_insert(CallElement::GenericParam(param.ty));
+                }
+            }
+            HirDecl::Namespace { members, .. } => collect_call_elements(members, types, out),
+            _ => {}
+        }
+    }
+}
+
+fn collect_local_inits(body: &[HirStmt], locals: &mut HashMap<LocalId, HirExpr>) {
+    for stmt in body {
+        match stmt {
+            HirStmt::Let {
+                id,
+                init: Some(init),
+                ..
+            } => {
+                locals.insert(*id, init.clone());
+            }
+            HirStmt::Block(inner) => collect_local_inits(inner, locals),
+            HirStmt::If {
+                then, otherwise, ..
+            } => {
+                collect_local_inits(std::slice::from_ref(then.as_ref()), locals);
+                if let Some(otherwise) = otherwise {
+                    collect_local_inits(std::slice::from_ref(otherwise.as_ref()), locals);
+                }
+            }
+            HirStmt::While { body, .. }
+            | HirStmt::DoWhile { body, .. }
+            | HirStmt::ForOf { body, .. }
+            | HirStmt::ForAwaitOf { body, .. }
+            | HirStmt::ForIn { body, .. }
+            | HirStmt::Try { body, .. } => {
+                collect_local_inits(std::slice::from_ref(body.as_ref()), locals);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn mentions_local(expr: &HirExpr, ids: &HashSet<LocalId>) -> bool {
+    let mut found = false;
+    LocalProbe {
+        ids,
+        found: &mut found,
+    }
+    .visit_expr(expr);
+    found
+}
+
+struct LocalProbe<'a> {
+    ids: &'a HashSet<LocalId>,
+    found: &'a mut bool,
+}
+
+impl Visitor for LocalProbe<'_> {
+    fn visit_expr(&mut self, expr: &HirExpr) {
+        if let HirExpr::Local { id, .. } = expr
+            && self.ids.contains(id)
+        {
+            *self.found = true;
+        }
+        walk_expr(self, expr);
+    }
 }
 
 impl NumericScan<'_> {
@@ -181,6 +399,15 @@ impl NumericScan<'_> {
         }
     }
 
+    fn deferred_float_ty(&self, value: &HirExpr, op: Option<HirBinaryOp>) -> Option<TypeId> {
+        if !op.is_none_or(is_arithmetic_op) || !type_is_unresolved(value.ty(), self.types) {
+            return None;
+        }
+        if !mentions_local(value, self.deferred) {
+            return None;
+        }
+        self.f64_ty
+    }
     fn record(&mut self, target: &HirExpr, float: TypeId) {
         match target {
             HirExpr::Local { id, ty, .. } => {
@@ -223,12 +450,20 @@ impl Visitor for NumericScan<'_> {
     fn visit_expr(&mut self, expr: &HirExpr) {
         match expr {
             HirExpr::Assignment { target, value, .. } => {
-                if let Some(float) = self.value_float_ty(value) {
+                if let Some(float) = self
+                    .value_float_ty(value)
+                    .or_else(|| self.deferred_float_ty(value, None))
+                {
                     self.record(target, float);
                 }
             }
-            HirExpr::CompoundUpdate { target, rhs, .. } => {
-                if let Some(float) = self.value_float_ty(rhs) {
+            HirExpr::CompoundUpdate {
+                target, op, rhs, ..
+            } => {
+                if let Some(float) = self
+                    .value_float_ty(rhs)
+                    .or_else(|| self.deferred_float_ty(rhs, Some(*op)))
+                {
                     self.record(target, float);
                 }
             }
@@ -339,27 +574,36 @@ impl VisitorMut for FieldRetype<'_> {
 
 fn widen_function(
     function: &mut HirFunction,
-    class_by_ty: &HashMap<TypeId, Rc<HirClass>>,
-    class_by_name: &HashMap<Atom, TypeId>,
-    fn_ret: &HashMap<Atom, TypeId>,
+    tables: &ClassTables<'_>,
     types: &TypeTable,
     f64_ty: Option<TypeId>,
     fields: &mut HashMap<(TypeId, Atom), TypeId>,
     globals: &mut HashMap<Atom, TypeId>,
 ) {
+    let mut local_inits: HashMap<LocalId, HirExpr> = HashMap::new();
+    collect_local_inits(&function.body, &mut local_inits);
     let mut inferred = InferredScan {
+        ids: HashSet::new(),
+    };
+    let mut deferred = DeferredBindingScan {
+        calls: tables.calls,
+        types,
+        f64_ty,
+        locals: &local_inits,
         ids: HashSet::new(),
     };
     for stmt in &function.body {
         inferred.visit_stmt(stmt);
+        deferred.visit_stmt(stmt);
     }
     let mut scan = NumericScan {
         types,
-        class_by_ty,
-        class_by_name,
-        fn_ret,
+        class_by_ty: tables.by_ty,
+        class_by_name: tables.by_name,
+        fn_ret: tables.fn_ret,
         f64_ty,
         inferred: inferred.ids,
+        deferred: &deferred.ids,
         locals: HashMap::new(),
         fields,
         globals,
@@ -393,6 +637,7 @@ struct ClassTables<'a> {
     by_ty: &'a HashMap<TypeId, Rc<HirClass>>,
     by_name: &'a HashMap<Atom, TypeId>,
     fn_ret: &'a HashMap<Atom, TypeId>,
+    calls: &'a HashMap<Atom, CallElement>,
 }
 
 fn widen_decl(
@@ -405,29 +650,11 @@ fn widen_decl(
 ) {
     match decl {
         HirDecl::Function(function) => {
-            widen_function(
-                function,
-                tables.by_ty,
-                tables.by_name,
-                tables.fn_ret,
-                types,
-                f64_ty,
-                fields,
-                globals,
-            );
+            widen_function(function, tables, types, f64_ty, fields, globals);
         }
         HirDecl::Class(class) => {
             for method in &mut class.methods {
-                widen_function(
-                    method,
-                    tables.by_ty,
-                    tables.by_name,
-                    tables.fn_ret,
-                    types,
-                    f64_ty,
-                    fields,
-                    globals,
-                );
+                widen_function(method, tables, types, f64_ty, fields, globals);
             }
         }
         HirDecl::Namespace { members, .. } => {
@@ -623,27 +850,38 @@ fn collect_fn_ret(decls: &[HirDecl], out: &mut HashMap<Atom, TypeId>) {
     }
 }
 
-pub(super) fn widen_numeric_places(program: &mut HirProgram, types: &mut TypeTable) {
-    let class_index = super::collect_class_index(&program.declarations);
+pub fn widen_numeric_places_after_specialization(program: &mut HirProgram, types: &mut TypeTable) {
+    let table = super::collect_class_index(&program.declarations);
     let class_by_ty: HashMap<TypeId, Rc<HirClass>> =
-        class_index.values().map(|c| (c.ty, Rc::clone(c))).collect();
-    let class_by_name: HashMap<Atom, TypeId> = class_index
-        .values()
-        .map(|c| (c.name.clone(), c.ty))
-        .collect();
+        table.values().map(|c| (c.ty, Rc::clone(c))).collect();
+    let class_by_name: HashMap<Atom, TypeId> =
+        table.values().map(|c| (c.name.clone(), c.ty)).collect();
     let mut fn_ret: HashMap<Atom, TypeId> = HashMap::new();
     collect_fn_ret(&program.declarations, &mut fn_ret);
+    let mut call_elements: HashMap<Atom, CallElement> = HashMap::new();
+    collect_call_elements(&program.declarations, types, &mut call_elements);
     let f64_ty = existing_f64(types);
     let tables = ClassTables {
         by_ty: &class_by_ty,
         by_name: &class_by_name,
         fn_ret: &fn_ret,
+        calls: &call_elements,
     };
     let mut fields: HashMap<(TypeId, Atom), TypeId> = HashMap::new();
     let mut globals: HashMap<Atom, TypeId> = HashMap::new();
     for decl in &mut program.declarations {
         widen_decl(decl, &tables, types, f64_ty, &mut fields, &mut globals);
     }
+    apply_numeric_widenings(program, types, &tables, fields, globals);
+}
+
+fn apply_numeric_widenings(
+    program: &mut HirProgram,
+    types: &TypeTable,
+    tables: &ClassTables<'_>,
+    fields: HashMap<(TypeId, Atom), TypeId>,
+    globals: HashMap<Atom, TypeId>,
+) {
     let mut inferred_globals: HashSet<Atom> = HashSet::new();
     collect_inferred_globals(
         &program.declarations,
@@ -672,5 +910,38 @@ pub(super) fn widen_numeric_places(program: &mut HirProgram, types: &mut TypeTab
         return;
     }
     retype_class_fields(&mut program.declarations, &fields);
-    retype_field_reads(&mut program.declarations, &tables, types, &fields);
+    retype_field_reads(&mut program.declarations, tables, types, &fields);
+}
+
+pub(super) fn widen_numeric_places(program: &mut HirProgram, types: &mut TypeTable) {
+    let class_index = super::collect_class_index(&program.declarations);
+    let class_by_ty: HashMap<TypeId, Rc<HirClass>> =
+        class_index.values().map(|c| (c.ty, Rc::clone(c))).collect();
+    let class_by_name: HashMap<Atom, TypeId> = class_index
+        .values()
+        .map(|c| (c.name.clone(), c.ty))
+        .collect();
+    let mut fn_ret: HashMap<Atom, TypeId> = HashMap::new();
+    collect_fn_ret(&program.declarations, &mut fn_ret);
+    let f64_ty = existing_f64(types);
+    let mut call_elements: HashMap<Atom, CallElement> = HashMap::new();
+    collect_call_elements(&program.declarations, types, &mut call_elements);
+    let mut fields: HashMap<(TypeId, Atom), TypeId> = HashMap::new();
+    let mut globals: HashMap<Atom, TypeId> = HashMap::new();
+    for decl in &mut program.declarations {
+        let tables = ClassTables {
+            by_ty: &class_by_ty,
+            by_name: &class_by_name,
+            fn_ret: &fn_ret,
+            calls: &call_elements,
+        };
+        widen_decl(decl, &tables, types, f64_ty, &mut fields, &mut globals);
+    }
+    let tables = ClassTables {
+        by_ty: &class_by_ty,
+        by_name: &class_by_name,
+        fn_ret: &fn_ret,
+        calls: &call_elements,
+    };
+    apply_numeric_widenings(program, types, &tables, fields, globals);
 }
