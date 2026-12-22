@@ -20,6 +20,7 @@ fn yield_with_value_emits_co_yield_await() {
             ty: i64_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![

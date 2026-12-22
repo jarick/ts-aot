@@ -24,6 +24,7 @@ fn null_init_of_optional_string_local_emits_none() {
             ty: opt_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Let {
@@ -59,6 +60,7 @@ fn let_of_string_into_optional_string_local_wraps_in_some() {
         name: Atom::from("s"),
         ty: string_ty,
         rest: false,
+        source_name: None,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -68,6 +70,7 @@ fn let_of_string_into_optional_string_local_wraps_in_some() {
             ty: opt_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Let {
@@ -103,6 +106,7 @@ fn assignment_of_string_to_optional_string_local_wraps_in_some() {
         name: Atom::from("s"),
         ty: string_ty,
         rest: false,
+        source_name: None,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -112,6 +116,7 @@ fn assignment_of_string_to_optional_string_local_wraps_in_some() {
             ty: opt_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Assign {
@@ -150,6 +155,7 @@ fn null_init_of_optional_number_local_emits_none() {
             ty: opt_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Let {
@@ -185,6 +191,7 @@ fn let_of_number_into_optional_number_local_wraps_in_some() {
         name: Atom::from("n"),
         ty: f64_ty,
         rest: false,
+        source_name: None,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -194,6 +201,7 @@ fn let_of_number_into_optional_number_local_wraps_in_some() {
             ty: opt_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Let {
@@ -233,6 +241,7 @@ fn let_of_int_literal_into_optional_number_local_coerces_the_inner_value() {
             ty: opt_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Let {
@@ -271,6 +280,7 @@ fn assignment_of_number_to_optional_number_local_wraps_in_some() {
         name: Atom::from("n"),
         ty: f64_ty,
         rest: false,
+        source_name: None,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -280,6 +290,7 @@ fn assignment_of_number_to_optional_number_local_wraps_in_some() {
             ty: opt_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Assign {
@@ -324,6 +335,7 @@ fn assignment_of_number_to_optional_number_global_wraps_in_some() {
         name: Atom::from("n"),
         ty: f64_ty,
         rest: false,
+        source_name: None,
     }];
     f.ret = void_ty;
     f.body = MirBody {
@@ -400,6 +412,7 @@ fn plain_float_into_optional_float_narrows_the_payload() {
         name: Atom::from("n"),
         ty: f64_ty,
         rest: false,
+        source_name: None,
     }];
     f.ret = opt_f32_ty;
     f.body = MirBody {
@@ -409,6 +422,7 @@ fn plain_float_into_optional_float_narrows_the_payload() {
             ty: opt_f32_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Let {
@@ -447,6 +461,7 @@ fn typed_null_call_emission(types: &mut TypeTable, inner: &Type) -> String {
             ty: target,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Let {
@@ -540,12 +555,14 @@ fn numeric_add_emission(left: &Type, right: &Type, result: &Type) -> String {
             name: Atom::from("a"),
             ty: left_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: LocalId::from_raw(1),
             name: Atom::from("b"),
             ty: right_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.body = MirBody {
@@ -611,12 +628,14 @@ fn array_from_mapped_wraps_the_runtime_index_for_an_optional_mapper_parameter() 
             name: Atom::from("x"),
             ty: f64_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: LocalId::from_raw(1),
             name: Atom::from("i"),
             ty: opt_f64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     opt_idx.ret = f64_ty;
@@ -634,6 +653,7 @@ fn array_from_mapped_wraps_the_runtime_index_for_an_optional_mapper_parameter() 
         name: Atom::from("a"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     mapped.ret = arr_ty;
     mapped.body = MirBody {
@@ -643,6 +663,7 @@ fn array_from_mapped_wraps_the_runtime_index_for_an_optional_mapper_parameter() 
             ty: arr_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {

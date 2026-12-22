@@ -73,6 +73,7 @@ fn try_catch_return_in_catch_runs_finally_then_replays_return() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -152,6 +153,7 @@ fn try_with_conditional_return_emits_closure_safe_signal() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {

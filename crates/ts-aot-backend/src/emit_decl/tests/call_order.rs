@@ -32,12 +32,14 @@ fn mutating_method_receiver_index_precedes_staged_arguments() {
             name: Atom::from("self"),
             ty: struct_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: i32_ty,
             rest: false,
+            source_name: None,
         },
     ];
     bump.body = MirBody {
@@ -88,6 +90,7 @@ fn mutating_method_receiver_index_precedes_staged_arguments() {
         name: Atom::from("arr"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     pick.body = MirBody {
         locals: Vec::new(),
@@ -180,12 +183,14 @@ fn mutating_method_local_receiver_is_captured_before_staged_arguments() {
             name: Atom::from("self"),
             ty: struct_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: f64_ty,
             rest: false,
+            source_name: None,
         },
     ];
     bump.body = MirBody {
@@ -223,6 +228,7 @@ fn mutating_method_local_receiver_is_captured_before_staged_arguments() {
         name: Atom::from("b"),
         ty: struct_ty,
         rest: false,
+        source_name: None,
     }];
     pick.body = MirBody {
         locals: Vec::new(),
@@ -319,12 +325,14 @@ fn mutating_method_field_over_index_receiver_precedes_staged_arguments() {
             name: Atom::from("self"),
             ty: inner_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: value_param,
             name: Atom::from("v"),
             ty: i32_ty,
             rest: false,
+            source_name: None,
         },
     ];
     bump.body = MirBody {
@@ -375,6 +383,7 @@ fn mutating_method_field_over_index_receiver_precedes_staged_arguments() {
         name: Atom::from("arr"),
         ty: arr_ty,
         rest: false,
+        source_name: None,
     }];
     pick.body = MirBody {
         locals: Vec::new(),

@@ -598,7 +598,8 @@ impl BodyScope {
                 .and_then(|frame| frame.get(name))
             {
                 let id = self.alloc_for_predeclared(pre);
-                return Some((id, pre.ty));
+                let ty = pre.ty;
+                return Some((id, ty));
             }
         }
         None

@@ -26,6 +26,7 @@ fn closure_param_for_of_generator_iterable_emits_mut() {
         name: Atom::from("g"),
         ty: gen_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -37,6 +38,7 @@ fn closure_param_for_of_generator_iterable_emits_mut() {
                     name: Atom::from("g"),
                     ty: gen_ty,
                     rest: false,
+                    source_name: None,
                 }],
                 captures: Vec::new(),
                 locals: vec![MirLocalDecl {
@@ -45,6 +47,7 @@ fn closure_param_for_of_generator_iterable_emits_mut() {
                     ty: i64_ty,
                     mutable: false,
                     narrowed: false,
+                    source_name: None,
                 }],
                 body: MirBlock {
                     stmts: vec![MirStmt::ForOf {
@@ -96,6 +99,7 @@ fn closure_param_assigned_in_if_body_emits_mut() {
                     name: Atom::from("x"),
                     ty: int_ty,
                     rest: false,
+                    source_name: None,
                 }],
                 captures: Vec::new(),
                 locals: Vec::new(),
@@ -147,6 +151,7 @@ fn closure_param_unused_emits_immut() {
                     name: Atom::from("x"),
                     ty: int_ty,
                     rest: false,
+                    source_name: None,
                 }],
                 captures: Vec::new(),
                 locals: Vec::new(),
@@ -190,6 +195,7 @@ fn closure_param_passed_to_array_push_emits_mut() {
                     name: Atom::from("arr"),
                     ty: arr_ty,
                     rest: false,
+                    source_name: None,
                 }],
                 captures: Vec::new(),
                 locals: Vec::new(),
@@ -251,6 +257,7 @@ fn closure_param_assigned_via_optional_chain_place_emits_mut() {
                     name: Atom::from("obj"),
                     ty: obj_ty,
                     rest: false,
+                    source_name: None,
                 }],
                 captures: Vec::new(),
                 locals: Vec::new(),
@@ -329,6 +336,7 @@ fn closure_local_array_assigned_via_array_set_emits_mut() {
                     ty: arr_ty,
                     mutable: false,
                     narrowed: false,
+                    source_name: None,
                 }],
                 body: MirBlock {
                     stmts: vec![
@@ -403,6 +411,7 @@ fn doubly_nested_closure_reads_the_captured_shadowed_binding() {
                 ty: i64_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: inner_x,
@@ -410,6 +419,7 @@ fn doubly_nested_closure_reads_the_captured_shadowed_binding() {
                 ty: i64_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: sibling,
@@ -417,6 +427,7 @@ fn doubly_nested_closure_reads_the_captured_shadowed_binding() {
                 ty: fn_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: outer,
@@ -424,6 +435,7 @@ fn doubly_nested_closure_reads_the_captured_shadowed_binding() {
                 ty: fn_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -479,6 +491,7 @@ fn doubly_nested_closure_reads_the_captured_shadowed_binding() {
                             ty: fn_ty,
                             mutable: false,
                             narrowed: false,
+                            source_name: None,
                         }],
                         body: MirBlock {
                             stmts: vec![

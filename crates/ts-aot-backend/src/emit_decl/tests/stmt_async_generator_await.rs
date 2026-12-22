@@ -37,6 +37,7 @@ fn async_generator_nested_finally_throw_uses_raw_path_for_outer_catch() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -86,6 +87,7 @@ fn async_generator_with_a_string_catch_binding_is_refused() {
             ty: str_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -133,6 +135,7 @@ fn async_generator_await_inside_try_uses_raw_helper_for_catch() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -279,6 +282,7 @@ fn async_return_of_promise_value_is_not_wrapped() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }]
     };
 
@@ -574,6 +578,7 @@ fn async_return_of_optional_promise_value_is_not_wrapped() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }]
     };
 

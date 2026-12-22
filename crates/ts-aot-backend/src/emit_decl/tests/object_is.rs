@@ -69,6 +69,7 @@ fn emit_struct_local_object_is(field_count: u32, lhs: u32, rhs: u32) -> String {
                 ty: struct_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: LocalId::from_raw(1),
@@ -76,6 +77,7 @@ fn emit_struct_local_object_is(field_count: u32, lhs: u32, rhs: u32) -> String {
                 ty: struct_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: temp,
@@ -83,6 +85,7 @@ fn emit_struct_local_object_is(field_count: u32, lhs: u32, rhs: u32) -> String {
                 ty: bool_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -141,6 +144,7 @@ fn emit_optional_struct_local_object_is(field_count: u32, lhs: u32, rhs: u32) ->
                 ty: opt_struct_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: LocalId::from_raw(1),
@@ -148,6 +152,7 @@ fn emit_optional_struct_local_object_is(field_count: u32, lhs: u32, rhs: u32) ->
                 ty: opt_struct_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: temp,
@@ -155,6 +160,7 @@ fn emit_optional_struct_local_object_is(field_count: u32, lhs: u32, rhs: u32) ->
                 ty: bool_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -214,6 +220,7 @@ fn object_is_struct_locals_compare_place_identity() {
                     ty: struct_ty,
                     mutable: false,
                     narrowed: false,
+                    source_name: None,
                 },
                 MirLocalDecl {
                     id: LocalId::from_raw(1),
@@ -221,6 +228,7 @@ fn object_is_struct_locals_compare_place_identity() {
                     ty: struct_ty,
                     mutable: false,
                     narrowed: false,
+                    source_name: None,
                 },
                 MirLocalDecl {
                     id: temp,
@@ -228,6 +236,7 @@ fn object_is_struct_locals_compare_place_identity() {
                     ty: bool_ty,
                     mutable: false,
                     narrowed: false,
+                    source_name: None,
                 },
             ],
             block: MirBlock {
@@ -345,6 +354,7 @@ fn object_is_optional_struct_versus_plain_struct_compares_shared_field_identity(
                 ty: opt_struct_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: LocalId::from_raw(1),
@@ -352,6 +362,7 @@ fn object_is_optional_struct_versus_plain_struct_compares_shared_field_identity(
                 ty: struct_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: temp,
@@ -359,6 +370,7 @@ fn object_is_optional_struct_versus_plain_struct_compares_shared_field_identity(
                 ty: bool_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -433,6 +445,7 @@ fn object_is_optional_struct_local_versus_null_uses_the_presence_of_the_value() 
                 ty: opt_struct_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: temp,
@@ -440,6 +453,7 @@ fn object_is_optional_struct_local_versus_null_uses_the_presence_of_the_value() 
                 ty: bool_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -510,6 +524,7 @@ fn object_is_struct_field_place_identity() {
                 ty: struct_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: temp,
@@ -517,6 +532,7 @@ fn object_is_struct_field_place_identity() {
                 ty: bool_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -572,6 +588,7 @@ fn object_is_symbol_uses_runtime_helper() {
                 ty: symbol_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: LocalId::from_raw(1),
@@ -579,6 +596,7 @@ fn object_is_symbol_uses_runtime_helper() {
                 ty: symbol_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: temp,
@@ -586,6 +604,7 @@ fn object_is_symbol_uses_runtime_helper() {
                 ty: bool_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {

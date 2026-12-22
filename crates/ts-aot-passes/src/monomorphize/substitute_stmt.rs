@@ -55,28 +55,37 @@ pub fn substitute_stmt(
         },
         HirStmt::ForOf {
             binding,
+            name,
             iter,
             body,
+            ..
         } => HirStmt::ForOf {
             binding: *binding,
+            name: name.clone(),
             iter: substitute_expr(iter, mapping, types, result),
             body: Box::new(substitute_stmt(body, mapping, types, result)),
         },
         HirStmt::ForAwaitOf {
             binding,
+            name,
             iter,
             body,
+            ..
         } => HirStmt::ForAwaitOf {
             binding: *binding,
+            name: name.clone(),
             iter: substitute_expr(iter, mapping, types, result),
             body: Box::new(substitute_stmt(body, mapping, types, result)),
         },
         HirStmt::ForIn {
             binding,
+            name,
             iter,
             body,
+            ..
         } => HirStmt::ForIn {
             binding: *binding,
+            name: name.clone(),
             iter: substitute_expr(iter, mapping, types, result),
             body: Box::new(substitute_stmt(body, mapping, types, result)),
         },

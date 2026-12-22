@@ -240,6 +240,7 @@ mod tests {
                 ty: TypeId::from_raw(1),
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             }],
             block: MirBlock {
                 stmts: vec![MirStmt::Let {

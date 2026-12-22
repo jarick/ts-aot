@@ -20,6 +20,7 @@ fn optional_chain_expr_emits_base_as_value() {
             ty: int_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Return(Some(MirExpr::OptionalChain {
@@ -74,6 +75,7 @@ fn optional_chain_field_with_optional_base_emits_as_ref_map() {
             ty: opt,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Return(Some(MirExpr::Field {
@@ -134,6 +136,7 @@ fn optional_chain_field_with_optional_declared_field_emits_and_then() {
             ty: opt,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Return(Some(MirExpr::Field {
@@ -193,6 +196,7 @@ fn optional_chain_non_copy_optional_field_emits_and_then_with_clone() {
             ty: opt,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Return(Some(MirExpr::Field {
@@ -241,6 +245,7 @@ fn optional_chain_index_with_optional_element_emits_and_then() {
                 ty: opt_arr,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: idx_local,
@@ -248,6 +253,7 @@ fn optional_chain_index_with_optional_element_emits_and_then() {
                 ty: i64_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -301,6 +307,7 @@ fn optional_chain_index_with_optional_base_emits_as_ref_and_then() {
                 ty: opt_arr,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: idx_local,
@@ -308,6 +315,7 @@ fn optional_chain_index_with_optional_base_emits_as_ref_and_then() {
                 ty: i64_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -364,6 +372,7 @@ fn optional_chain_index_with_non_copy_element_clones_through_the_checked_accesso
                 ty: opt_arr,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: idx_local,
@@ -371,6 +380,7 @@ fn optional_chain_index_with_non_copy_element_clones_through_the_checked_accesso
                 ty: types.intern(&Type::I64),
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {
@@ -415,6 +425,7 @@ fn optional_chain_index_with_non_optional_base_falls_back_to_mvp() {
                 ty: arr_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
             MirLocalDecl {
                 id: idx_local,
@@ -422,6 +433,7 @@ fn optional_chain_index_with_non_optional_base_falls_back_to_mvp() {
                 ty: i64_ty,
                 mutable: false,
                 narrowed: false,
+                source_name: None,
             },
         ],
         block: MirBlock {

@@ -48,16 +48,19 @@ pub enum HirStmt {
     },
     ForOf {
         binding: LocalId,
+        name: Atom,
         iter: HirExpr,
         body: Box<HirStmt>,
     },
     ForAwaitOf {
         binding: LocalId,
+        name: Atom,
         iter: HirExpr,
         body: Box<HirStmt>,
     },
     ForIn {
         binding: LocalId,
+        name: Atom,
         iter: HirExpr,
         body: Box<HirStmt>,
     },
@@ -412,6 +415,7 @@ mod tests {
         let body = Box::new(HirStmt::expr(HirExpr::Unit(Span::default())));
         let s = HirStmt::ForOf {
             binding,
+            name: Atom::new_inline("v"),
             iter: iter.clone(),
             body,
         };

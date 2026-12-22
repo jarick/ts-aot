@@ -47,6 +47,7 @@ fn generated_arena_crate_passes_cargo_check() {
         name: Atom::from("xs"),
         ty: str_arr_ty,
         rest: false,
+        source_name: None,
     }];
     copy.body = MirBody {
         locals: Vec::new(),
@@ -66,6 +67,7 @@ fn generated_arena_crate_passes_cargo_check() {
         name: Atom::from("p"),
         ty: point_ty,
         rest: false,
+        source_name: None,
     }];
     keys_of.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -74,6 +76,7 @@ fn generated_arena_crate_passes_cargo_check() {
             ty: str_arr_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -114,6 +117,7 @@ fn generated_arena_crate_passes_cargo_check() {
         name: Atom::from("j"),
         ty: string_ty,
         rest: false,
+        source_name: None,
     }];
     parse_strings.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -122,6 +126,7 @@ fn generated_arena_crate_passes_cargo_check() {
             ty: str_arr_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -149,6 +154,7 @@ fn generated_arena_crate_passes_cargo_check() {
             ty: types.intern(&Type::Error),
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -218,6 +224,7 @@ fn generated_arena_crate_passes_cargo_check() {
         name: Atom::from("xs"),
         ty: min_arr,
         rest: false,
+        source_name: None,
     }];
     min_copy.body = MirBody {
         locals: Vec::new(),

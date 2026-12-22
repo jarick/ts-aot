@@ -27,6 +27,7 @@ fn promise_combinator_is_rejected() {
         name: Atom::from("promises"),
         ty: array_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -35,6 +36,7 @@ fn promise_combinator_is_rejected() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -74,6 +76,7 @@ fn promise_resolving_to_arena_array_is_rejected() {
         name: Atom::from("arr"),
         ty: array_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -107,6 +110,7 @@ fn promise_passthrough_of_arena_array_is_allowed() {
         name: Atom::from("p"),
         ty: promise_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: Vec::new(),
@@ -151,6 +155,7 @@ fn promise_resolve_and_reject_emit_compilable_crate() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -181,6 +186,7 @@ fn promise_resolve_and_reject_emit_compilable_crate() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -243,6 +249,7 @@ fn promise_instances_of_arena_promise_are_rejected() {
         name: Atom::from("p"),
         ty: promise_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -251,6 +258,7 @@ fn promise_instances_of_arena_promise_are_rejected() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -295,6 +303,7 @@ fn promise_resolve_widens_integer_width_to_target() {
         name: Atom::from("src"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
     f.body = MirBody {
         locals: vec![MirLocalDecl {
@@ -303,6 +312,7 @@ fn promise_resolve_widens_integer_width_to_target() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -352,6 +362,7 @@ fn promise_resolve_int_literal_into_i32_target_compiles() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![
@@ -412,6 +423,7 @@ fn promise_reject_module_level_string_reason_uses_string_conversion() {
             ty: promise_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![

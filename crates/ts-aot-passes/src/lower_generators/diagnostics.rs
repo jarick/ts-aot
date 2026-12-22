@@ -331,6 +331,7 @@ mod tests {
     fn analyze_yield_inside_forof_body() {
         let stmt = HirStmt::ForOf {
             binding: LocalId::from_raw(0),
+            name: ts_aot_core::Atom::new_inline("v"),
             iter: HirExpr::Unit(Span::default()),
             body: Box::new(yield_stmt(Some(3), 11)),
         };

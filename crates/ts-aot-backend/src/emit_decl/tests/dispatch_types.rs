@@ -22,6 +22,7 @@ fn union_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("v"),
         ty: union_param_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut with_union_return = empty_func("with_union_return");
@@ -32,6 +33,7 @@ fn union_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -81,6 +83,7 @@ fn union_type_emits_unit_placeholder_at_call_site() {
         name: Atom::from("v"),
         ty: union_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -114,6 +117,7 @@ fn intersection_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("v"),
         ty: intersection_param_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut with_intersection_return = empty_func("with_intersection_return");
@@ -124,6 +128,7 @@ fn intersection_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -175,6 +180,7 @@ fn intersection_type_emits_unit_placeholder_at_call_site() {
         name: Atom::from("v"),
         ty: intersection_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -208,6 +214,7 @@ fn tuple_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("v"),
         ty: tuple_param_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut with_tuple_return = empty_func("with_tuple_return");
@@ -218,6 +225,7 @@ fn tuple_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -267,6 +275,7 @@ fn tuple_type_emits_unit_placeholder_at_call_site() {
         name: Atom::from("v"),
         ty: tuple_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));
@@ -295,6 +304,7 @@ fn array_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("v"),
         ty: array_param_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut with_array_return = empty_func("with_array_return");
@@ -305,6 +315,7 @@ fn array_typed_param_and_return_exclude_function_from_dispatch_table() {
         name: Atom::from("x"),
         ty: i64_ty,
         rest: false,
+        source_name: None,
     }];
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -362,6 +373,7 @@ fn array_typed_param_emits_vec_placeholder() {
         name: Atom::from("v"),
         ty: array_ty,
         rest: false,
+        source_name: None,
     }];
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
     prog.push_decl(MirDecl::Function(f));

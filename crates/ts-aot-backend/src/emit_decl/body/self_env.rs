@@ -127,8 +127,12 @@ fn emit_closure_value(
         .collect();
     let variant = ctx.register_closure(closure_id, sig, capture_tys.clone());
 
-    let mut child =
-        BodyCtx::for_closure(ret_ty, body_ctx.shared_name_map(), body_ctx.shared_id_map());
+    let mut child = BodyCtx::for_closure(
+        ret_ty,
+        body_ctx.shared_name_map(),
+        body_ctx.shared_id_map(),
+        body_ctx.closure_display_names(),
+    );
     child.set_module_idents(std::rc::Rc::clone(ctx.module_idents()));
     child.inherit_dynamic(body_ctx);
     child.seed_capture_types(captures, body_ctx);
@@ -148,12 +152,14 @@ fn emit_closure_value(
         child.forget_inherited_name(&name);
         let mutable = l.mutable || assigned.contains(&l.id);
         child.register_local(l.id, name, l.ty, mutable);
+        child.register_display_name(l.id, l.source_name.as_ref());
     }
     for p in params {
         let name = ident_from(&p.name);
         child.forget_inherited_name(&name);
         let mutable = assigned.contains(&p.id);
         child.register_local(p.id, name, p.ty, mutable);
+        child.register_display_name(p.id, p.source_name.as_ref());
     }
     child.detect_own_env(&closure_id.to_string(), body, params, locals, types);
     child.inherit_captures(captures, body_ctx);
@@ -260,6 +266,7 @@ pub(super) fn emit_closure_expr(
         *ret_ty,
         body_ctx.shared_name_map(),
         body_ctx.shared_id_map(),
+        body_ctx.closure_display_names(),
     );
     child_ctx.set_module_idents(std::rc::Rc::clone(ctx.module_idents()));
     child_ctx.inherit_dynamic(body_ctx);
@@ -275,10 +282,12 @@ pub(super) fn emit_closure_expr(
         let mutable = l.mutable || assigned.contains(&l.id);
         let name = ident_from(&l.name);
         child_ctx.register_local(l.id, name, l.ty, mutable);
+        child_ctx.register_display_name(l.id, l.source_name.as_ref());
     }
     for p in params {
         let mutable = assigned.contains(&p.id);
         child_ctx.register_local(p.id, ident_from(&p.name), p.ty, mutable);
+        child_ctx.register_display_name(p.id, p.source_name.as_ref());
     }
     child_ctx.inherit_captures(captures, body_ctx);
     child_ctx.set_narrowed_origins(body, locals);

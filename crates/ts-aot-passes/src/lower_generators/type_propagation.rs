@@ -297,11 +297,13 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
                 binding,
                 iter,
                 body,
+                ..
             }
             | HirStmt::ForAwaitOf {
                 binding,
                 iter,
                 body,
+                ..
             } => {
                 self.visit_expr_mut(iter);
                 let binding_id = *binding;

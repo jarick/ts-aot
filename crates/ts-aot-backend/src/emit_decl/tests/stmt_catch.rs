@@ -20,6 +20,7 @@ fn untyped_catch_equality_uses_tag_aware_helper() {
             ty: error_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -77,6 +78,7 @@ fn bigint_typed_catch_converts_the_payload() {
             ty: bigint_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -129,6 +131,7 @@ fn arena_typed_catch_binding_is_rejected() {
             ty: array_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -174,6 +177,7 @@ fn primitive_typed_catch_uses_catch_typed_helper() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -220,6 +224,7 @@ fn array_throw_inside_try_is_rejected() {
             ty: array_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {

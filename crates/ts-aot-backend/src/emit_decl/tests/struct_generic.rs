@@ -81,6 +81,7 @@ fn a_self_referential_struct_terminates_the_walk() {
         name: Atom::from("n"),
         ty: node_ty,
         rest: false,
+        source_name: None,
     }];
     assert!(
         !super::super::signature_mentions_generic_param(&f, &types, &prog),
@@ -155,6 +156,7 @@ fn a_struct_naming_a_dropped_generic_struct_is_dropped_too() {
         name: Atom::from("o"),
         ty: outer_ty,
         rest: false,
+        source_name: None,
     }];
     prog.push_decl(MirDecl::Function(f));
     let s = emit_decls(&prog, &types)
@@ -218,6 +220,7 @@ fn a_struct_with_only_an_array_of_a_dropped_generic_struct_is_dropped_too() {
         name: Atom::from("o"),
         ty: outer_ty,
         rest: false,
+        source_name: None,
     }];
     prog.push_decl(MirDecl::Function(f));
     let s = emit_decls(&prog, &types)

@@ -275,7 +275,7 @@ impl SkeletonBuilder {
                 self.resolve_namespace_alias(senv, &dependency, entries, stack, visiting, saved);
             }
         }
-        let target = self.resolve_ts_type(senv, Some(rhs));
+        let target = self.resolve_ts_type_silently(senv, Some(rhs));
         visiting.remove(&qualified_name);
         self.namespace_aliases
             .insert(qualified_name.clone(), target);

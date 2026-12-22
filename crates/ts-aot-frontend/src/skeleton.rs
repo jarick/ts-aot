@@ -2444,7 +2444,7 @@ impl SkeletonBuilder {
             };
             if let Some(rhs) = annotation_opt {
                 self.pre_resolve_aliases_in_type(senv, rhs, alias_set, visiting, program);
-                let target_id = self.resolve_ts_type(senv, Some(rhs));
+                let target_id = self.resolve_ts_type_silently(senv, Some(rhs));
                 visiting.remove(name);
                 self.resolved_aliases.insert(name.to_string(), target_id);
                 return;

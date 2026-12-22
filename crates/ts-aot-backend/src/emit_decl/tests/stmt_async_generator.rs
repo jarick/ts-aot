@@ -160,6 +160,7 @@ fn async_generator_typed_catch_binding_is_inside_catch_unwind_closure() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -220,6 +221,7 @@ fn async_generator_catch_mismatch_wraps_rethrow_for_promise_rejection() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {

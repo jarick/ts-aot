@@ -45,6 +45,7 @@ pub struct MirLocalDecl {
     pub ty: TypeId,
     pub mutable: bool,
     pub narrowed: bool,
+    pub source_name: Option<Atom>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

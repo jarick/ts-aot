@@ -2490,16 +2490,19 @@ impl SkeletonBuilder {
                         binding,
                         iter,
                         body,
+                        ..
                     }
                     | HirStmt::ForAwaitOf {
                         binding,
                         iter,
                         body,
+                        ..
                     }
                     | HirStmt::ForIn {
                         binding,
                         iter,
                         body,
+                        ..
                     } => {
                         self.begin_loop(stmt);
                         self.run_loop(Some(*binding), Some(iter), None, body, None);
@@ -3949,6 +3952,14 @@ impl SkeletonBuilder {
         self.resolve_ts_type_with_params(senv, ty, None)
     }
 
+    pub(crate) fn resolve_ts_type_silently(
+        &mut self,
+        senv: &mut SkeletonEnv,
+        ty: Option<&oxc_ast::ast::TSType<'_>>,
+    ) -> TypeId {
+        self.resolve_ts_type_with_params_in_scope(senv, ty, None, None, false, false)
+    }
+
     pub(crate) fn resolve_ts_type_from_annotation(
         &mut self,
         senv: &mut SkeletonEnv,
@@ -3981,7 +3992,7 @@ impl SkeletonBuilder {
         ty: Option<&TSType<'_>>,
         type_params: Option<&TypeParamMap>,
     ) -> TypeId {
-        self.resolve_ts_type_with_params_in_scope(senv, ty, type_params, None, false)
+        self.resolve_ts_type_with_params_in_scope(senv, ty, type_params, None, false, true)
     }
 
     pub(crate) fn resolve_ts_type_with_params_in_scope(
@@ -3991,23 +4002,26 @@ impl SkeletonBuilder {
         type_params: Option<&TypeParamMap>,
         scope: Option<&BodyScope>,
         lexical_class_priority: bool,
+        report: bool,
     ) -> TypeId {
         if let Some(ts_type) = ty
             && let Some(name) = banned_type_name(ts_type)
         {
-            let span = core_span_from_oxc(ts_type.span());
-            let detail = if name == "never" {
-                ": no value of that type exists, so nothing can be stored, passed or returned. \
-                 Drop the annotation (a function that always throws can return `void`) or use a \
-                 concrete type."
-            } else {
-                ". Use explicit types like `i64`, `string`, or a named struct instead."
-            };
-            senv.diagnostics.push(Diagnostic::error(
-                "E0401",
-                format!("the type `{name}` is not supported in strict AOT mode{detail}"),
-                span,
-            ));
+            if report {
+                let span = core_span_from_oxc(ts_type.span());
+                let detail = if name == "never" {
+                    ": no value of that type exists, so nothing can be stored, passed or returned. \
+                     Drop the annotation (a function that always throws can return `void`) or use \
+                     a concrete type."
+                } else {
+                    ". Use explicit types like `i64`, `string`, or a named struct instead."
+                };
+                senv.diagnostics.push(Diagnostic::error(
+                    "E0401",
+                    format!("the type `{name}` is not supported in strict AOT mode{detail}"),
+                    span,
+                ));
+            }
             return senv.types.intern(&Type::Error);
         }
         let scoped_classes = scope.and_then(|scope| {
@@ -4035,19 +4049,22 @@ impl SkeletonBuilder {
                 class_types: Some(class_types),
                 type_params,
             };
-            resolve_simple_type(ty, senv.types, &lookup, Some(&mut *senv.diagnostics))
+            let diagnostics = report.then_some(&mut *senv.diagnostics);
+            resolve_simple_type(ty, senv.types, &lookup, diagnostics)
         } {
             id
         } else {
-            let span = ty.map_or_else(
-                || CoreSpan::new(0, self.source_len),
-                |t| core_span_from_oxc(t.span()),
-            );
-            senv.diagnostics.push(Diagnostic::warning(
-                TYPE_RESOLUTION_FAILURE_CODE,
-                "could not resolve type annotation",
-                span,
-            ));
+            if report {
+                let span = ty.map_or_else(
+                    || CoreSpan::new(0, self.source_len),
+                    |t| core_span_from_oxc(t.span()),
+                );
+                senv.diagnostics.push(Diagnostic::warning(
+                    TYPE_RESOLUTION_FAILURE_CODE,
+                    "could not resolve type annotation",
+                    span,
+                ));
+            }
             senv.types.intern(&Type::Error)
         }
     }
@@ -4064,6 +4081,7 @@ impl SkeletonBuilder {
             None,
             scope,
             true,
+            true,
         )
     }
 
@@ -4079,6 +4097,7 @@ impl SkeletonBuilder {
             ann.map(|a| &a.type_annotation),
             type_params.as_ref(),
             scope,
+            true,
             true,
         )
     }
@@ -4104,6 +4123,7 @@ impl SkeletonBuilder {
             ann.map(|a| &a.type_annotation),
             type_params,
             scope,
+            true,
             true,
         )
     }
@@ -4566,16 +4586,19 @@ fn field_init_iterates_over_an_untyped_value(expr: &HirExpr, types: &TypeTable) 
                 binding,
                 iter,
                 body,
+                ..
             }
             | HirStmt::ForAwaitOf {
                 binding,
                 iter,
                 body,
+                ..
             }
             | HirStmt::ForIn {
                 binding,
                 iter,
                 body,
+                ..
             } = stmt
             {
                 let untyped = match iter {
@@ -8208,16 +8231,19 @@ impl ThrowEscapeScan<'_> {
                 binding,
                 iter,
                 body,
+                ..
             }
             | HirStmt::ForAwaitOf {
                 binding,
                 iter,
                 body,
+                ..
             }
             | HirStmt::ForIn {
                 binding,
                 iter,
                 body,
+                ..
             } => {
                 self.closure_kinds.remove(binding);
                 self.ints.remove(binding);

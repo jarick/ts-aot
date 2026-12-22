@@ -19,8 +19,8 @@ use super::with_loop_body;
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use ts_aot_core::{Type, TypeId};
-use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirStmt};
+use ts_aot_core::{FieldId, FunctionId, Type, TypeId};
+use ts_aot_ir_mir::{FunctionKind, MirBlock, MirDecl, MirExpr, MirPlace, MirStmt};
 
 pub(super) fn emit_block_stmts(
     block: &MirBlock,
@@ -250,6 +250,26 @@ pub(super) fn emit_stmt(
                 quote!(#item_ident)
             };
             let iterable_value_ty = value_ty(iterable, ctx, emit_env, body_ctx);
+            let absent_iterable = iterand_display(iterable, ctx, emit_env, body_ctx);
+            let absent_message = absent_iterable.map_or_else(
+                || "TypeError: undefined is not iterable".to_owned(),
+                |iterand| {
+                    if iterand.nullish {
+                        format!(
+                            "TypeError: {} is not iterable (cannot read property \
+                             Symbol(Symbol.iterator))",
+                            iterand.text
+                        )
+                    } else if iterand.call {
+                        format!(
+                            "TypeError: {} is not a function or its return value is not iterable",
+                            iterand.text
+                        )
+                    } else {
+                        format!("TypeError: {} is not iterable", iterand.text)
+                    }
+                },
+            );
             let iterable = emit_expr(iterable, ctx, emit_env, body_ctx)?;
             let (loop_label_lt, mut body_stmts) = with_loop_body(body_ctx, "for_of", || {
                 emit_block_stmts(body, ctx, emit_env, body_ctx)
@@ -370,7 +390,7 @@ pub(super) fn emit_stmt(
                         let #scrutinee_ident = #iterable;
                         match #scrutinee_ident {
                             Some(#owner_ident) => #loop_tokens
-                            None => {}
+                            None => ts_aot_runtime::__ts_aot_throw(#absent_message.to_owned())
                         }
                     }))
                 } else {
@@ -559,4 +579,242 @@ pub(super) fn emit_stmt(
             body_ctx,
         ),
     }
+}
+
+struct IterandText {
+    text: String,
+    call: bool,
+    nullish: bool,
+}
+
+fn iterand_display(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<IterandText> {
+    iterand_display_at(expr, ctx, emit_env, body_ctx, 0)
+}
+
+fn iterand_display_at(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+    depth: u32,
+) -> Option<IterandText> {
+    if depth > 8 {
+        return None;
+    }
+    match expr {
+        MirExpr::Local(id) => {
+            if let Some(text) = body_ctx.local_display_name(*id) {
+                return Some(IterandText {
+                    text,
+                    call: false,
+                    nullish: false,
+                });
+            }
+            let init = body_ctx.local_display_init(*id)?;
+            iterand_display_at(init, ctx, emit_env, body_ctx, depth + 1)
+        }
+        MirExpr::Global(name) => Some(IterandText {
+            text: name.to_string(),
+            call: false,
+            nullish: false,
+        }),
+        MirExpr::Field { base, field, .. } => {
+            let owner = iterand_display_at(base, ctx, emit_env, body_ctx, depth + 1)?;
+            if owner.nullish {
+                return Some(owner);
+            }
+            let name = field_source_name(base, *field, ctx, emit_env, body_ctx)?;
+            Some(IterandText {
+                text: format!("{}.{name}", owner.text),
+                call: false,
+                nullish: false,
+            })
+        }
+        MirExpr::Index { base, index, .. } => {
+            let owner = iterand_display_at(base, ctx, emit_env, body_ctx, depth + 1)?;
+            if owner.nullish {
+                return Some(owner);
+            }
+            let text = if let Some(key) = index_string_key(index, body_ctx, 0) {
+                format!("{}.{key}", owner.text)
+            } else {
+                let subscript = index_subscript_text(index, ctx, emit_env, body_ctx, 0)?;
+                format!("{}[{}]", owner.text, subscript)
+            };
+            Some(IterandText {
+                text,
+                call: false,
+                nullish: false,
+            })
+        }
+        MirExpr::Call { callee, args, .. } => {
+            let (name, kind) = function_name_and_kind(*callee, emit_env)?;
+            if matches!(
+                kind,
+                FunctionKind::Method { .. } | FunctionKind::GeneratorMethod { .. }
+            ) && let Some(receiver) = args.first()
+                && let Some(receiver) =
+                    receiver_display_at(receiver, ctx, emit_env, body_ctx, depth + 1)
+            {
+                return Some(IterandText {
+                    text: format!("{}.{}", receiver.text, source_leaf_name(&name)),
+                    call: true,
+                    nullish: false,
+                });
+            }
+            Some(IterandText {
+                text: source_path_name(&name),
+                call: true,
+                nullish: false,
+            })
+        }
+        MirExpr::IndirectCall { callee, .. } => {
+            let callee = iterand_display(callee, ctx, emit_env, body_ctx)?;
+            Some(IterandText {
+                text: callee.text,
+                call: true,
+                nullish: false,
+            })
+        }
+        MirExpr::Cast { expr, .. } | MirExpr::UnwrapOptional { expr, .. } => {
+            iterand_display_at(expr, ctx, emit_env, body_ctx, depth + 1)
+        }
+        MirExpr::OptionalChain { base, .. } => {
+            let base_ty = base
+                .ty()
+                .or_else(|| value_ty(base, ctx, emit_env, body_ctx));
+            if base_ty.is_some_and(|ty| call_value_is_nullish(ty, emit_env)) {
+                return Some(nullish_iterand());
+            }
+            let inner = iterand_display_at(base, ctx, emit_env, body_ctx, depth + 1)?;
+            Some(IterandText {
+                nullish: inner.nullish,
+                ..inner
+            })
+        }
+        _ => None,
+    }
+}
+
+fn index_string_key(expr: &MirExpr, body_ctx: &BodyCtx, depth: u32) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match expr {
+        MirExpr::String { id, .. } => Some(id.to_string()),
+        MirExpr::Local(id) => {
+            if body_ctx.local_display_name(*id).is_some() {
+                return None;
+            }
+            index_string_key(body_ctx.local_display_init(*id)?, body_ctx, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+fn index_subscript_text(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+    depth: u32,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match expr {
+        MirExpr::Int { value, .. } => Some(value.to_string()),
+        MirExpr::Global(name) => Some(name.to_string()),
+        MirExpr::Local(id) => {
+            if let Some(name) = body_ctx.local_display_name(*id) {
+                return Some(name);
+            }
+            index_subscript_text(
+                body_ctx.local_display_init(*id)?,
+                ctx,
+                emit_env,
+                body_ctx,
+                depth + 1,
+            )
+        }
+        other => iterand_display_at(other, ctx, emit_env, body_ctx, depth + 1).map(|t| t.text),
+    }
+}
+
+fn nullish_iterand() -> IterandText {
+    IterandText {
+        text: "undefined".to_owned(),
+        call: false,
+        nullish: true,
+    }
+}
+
+fn call_value_is_nullish(ty: TypeId, emit_env: &EmitEnv) -> bool {
+    matches!(emit_env.types.resolve(ty), Some(Type::Optional { .. }))
+}
+
+fn function_name_and_kind(id: FunctionId, emit_env: &EmitEnv) -> Option<(String, FunctionKind)> {
+    for decl in &emit_env.program.declarations {
+        match decl {
+            MirDecl::Function(function) if function.id == id => {
+                return Some((function.name.to_string(), function.kind));
+            }
+            MirDecl::Struct(declaration) => {
+                if let Some(method) = declaration.methods.iter().find(|method| method.id == id) {
+                    return Some((method.name.to_string(), method.kind));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn source_leaf_name(name: &str) -> &str {
+    name.rsplit("::").next().unwrap_or(name)
+}
+
+fn source_path_name(name: &str) -> String {
+    name.replace("::", ".")
+}
+
+fn receiver_display_at(
+    receiver: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+    depth: u32,
+) -> Option<IterandText> {
+    let mut current = receiver;
+    loop {
+        let display = iterand_display_at(current, ctx, emit_env, body_ctx, depth)?;
+        if !display.nullish {
+            return Some(display);
+        }
+        match current {
+            MirExpr::OptionalChain { base, .. } => current = base,
+            _ => return Some(display),
+        }
+    }
+}
+
+fn field_source_name(
+    base: &MirExpr,
+    field: FieldId,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Option<String> {
+    let base_ty = value_ty(base, ctx, emit_env, body_ctx)?;
+    let struct_id = match emit_env.types.resolve(base_ty) {
+        Some(Type::Optional { inner, .. }) => emit_env.types.struct_id(*inner),
+        _ => emit_env.types.struct_id(base_ty),
+    }?;
+    ctx.struct_field_source_name(struct_id, field)
+        .map(ToString::to_string)
 }

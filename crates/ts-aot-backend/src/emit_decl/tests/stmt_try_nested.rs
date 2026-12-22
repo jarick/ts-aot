@@ -54,6 +54,7 @@ fn try_err_arm_breaks_loop_after_handling() {
             ty: i64_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -155,6 +156,7 @@ fn main() {
             ty: i32_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -244,6 +246,7 @@ fn try_throw_with_finally_runs_finally_then_rethrows() {
             ty: i64_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {
@@ -300,6 +303,7 @@ fn nested_try_in_generator_propagates_through_outer_replay() {
             ty: i64_ty,
             mutable: true,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Try {

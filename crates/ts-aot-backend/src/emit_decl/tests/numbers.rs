@@ -28,12 +28,14 @@ fn emit_fixed(optional_digits: bool) -> String {
             name: Atom::from("n"),
             ty: f64_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: digits,
             name: Atom::from("d"),
             ty: digits_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.ret = string_ty;
@@ -44,6 +46,7 @@ fn emit_fixed(optional_digits: bool) -> String {
             ty: string_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {
@@ -111,12 +114,14 @@ fn number_to_fixed_optional_float_digits_keep_the_numeric_cast() {
             name: Atom::from("n"),
             ty: f64_ty,
             rest: false,
+            source_name: None,
         },
         MirParam {
             id: digits,
             name: Atom::from("d"),
             ty: digits_ty,
             rest: false,
+            source_name: None,
         },
     ];
     f.ret = string_ty;
@@ -127,6 +132,7 @@ fn number_to_fixed_optional_float_digits_keep_the_numeric_cast() {
             ty: string_ty,
             mutable: false,
             narrowed: false,
+            source_name: None,
         }],
         block: MirBlock {
             stmts: vec![MirStmt::Runtime {

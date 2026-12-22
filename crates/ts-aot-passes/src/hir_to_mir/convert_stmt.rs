@@ -281,6 +281,7 @@ impl ExprConverter {
             if let HirStmt::Let { id, name, .. } = s {
                 let mir = self.map_local_id(*id);
                 self.register_local_name(mir, name.clone());
+                self.register_source_name(*id, name.clone());
             }
         }
         for s in block.iter() {
@@ -363,6 +364,16 @@ impl ExprConverter {
                 let new_id = self.map_local_id(*id);
                 let name = name.clone();
                 self.register_local_name(new_id, name.clone());
+                let source_name = if *narrowed {
+                    let derived = narrowed_binding_source_name(init.as_ref(), &self.source_names);
+                    if let Some(derived) = derived.clone() {
+                        self.register_source_name(*id, derived);
+                    }
+                    derived
+                } else {
+                    self.register_source_name(*id, name.clone());
+                    self.source_local_name(*id)
+                };
                 let mutable = mutable_locals.contains(id);
                 let declared_known = !matches!(types.resolve(*ty), None | Some(Type::Error));
                 let mut init_compatible = match init.as_ref() {
@@ -428,6 +439,7 @@ impl ExprConverter {
                     ty: effective_ty,
                     mutable,
                     narrowed: *narrowed,
+                    source_name,
                 });
                 self.local_tys.insert(new_id, effective_ty);
                 out.push(MirStmt::Let {
@@ -510,6 +522,7 @@ impl ExprConverter {
                     ty: bool_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: None,
                 });
                 let continue_flag = self.fresh_local();
                 final_locals.push(MirLocalDecl {
@@ -518,6 +531,7 @@ impl ExprConverter {
                     ty: bool_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: None,
                 });
                 let pending_continue = self.fresh_local();
                 final_locals.push(MirLocalDecl {
@@ -526,6 +540,7 @@ impl ExprConverter {
                     ty: bool_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: None,
                 });
                 let saved_break = self.fresh_local();
                 final_locals.push(MirLocalDecl {
@@ -534,6 +549,7 @@ impl ExprConverter {
                     ty: bool_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: None,
                 });
 
                 let mut inner_stmts = vec![
@@ -625,6 +641,7 @@ impl ExprConverter {
                     ty: bool_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: None,
                 });
                 let continue_flag = self.fresh_local();
                 final_locals.push(MirLocalDecl {
@@ -633,6 +650,7 @@ impl ExprConverter {
                     ty: bool_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: None,
                 });
                 let pending_continue = self.fresh_local();
                 final_locals.push(MirLocalDecl {
@@ -641,6 +659,7 @@ impl ExprConverter {
                     ty: bool_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: None,
                 });
                 let saved_break = self.fresh_local();
                 final_locals.push(MirLocalDecl {
@@ -649,6 +668,7 @@ impl ExprConverter {
                     ty: bool_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: None,
                 });
 
                 let mut inner_stmts = vec![
@@ -714,13 +734,16 @@ impl ExprConverter {
             }
             HirStmt::ForOf {
                 binding,
+                name,
                 iter,
                 body,
+                ..
             } => {
                 let iter_mir =
                     self.convert_expr(iter, out, shared_struct_ids, shared_next_struct, types, ctx);
                 let new_binding = self.map_local_id(*binding);
                 let binding_name = self.unique_synth_local_name(new_binding, "__for_of");
+                self.register_source_name(*binding, name.clone());
                 let iter_span = iter.span();
                 let optional_iterand =
                     matches!(types.resolve(iter.ty()), Some(Type::Optional { .. }));
@@ -794,6 +817,7 @@ impl ExprConverter {
                     ty: item_ty,
                     mutable: false,
                     narrowed: false,
+                    source_name: self.source_local_name(*binding),
                 });
                 let (body_mir, body_locals) = self.convert_stmt_block(
                     body,
@@ -813,13 +837,16 @@ impl ExprConverter {
             }
             HirStmt::ForAwaitOf {
                 binding,
+                name,
                 iter,
                 body,
+                ..
             } => {
                 let iter_mir =
                     self.convert_expr(iter, out, shared_struct_ids, shared_next_struct, types, ctx);
                 let new_binding = self.map_local_id(*binding);
                 let binding_name = self.unique_synth_local_name(new_binding, "__for_await_of");
+                self.register_source_name(*binding, name.clone());
                 let iter_span = iter.span();
                 let item_ty = match types.resolve(iter.ty()) {
                     Some(Type::Generator { inner: element, .. }) => *element,
@@ -855,6 +882,7 @@ impl ExprConverter {
                     ty: item_ty,
                     mutable: true,
                     narrowed: false,
+                    source_name: self.source_local_name(*binding),
                 });
                 let (body_mir, body_locals) = self.convert_stmt_block(
                     body,
@@ -874,13 +902,16 @@ impl ExprConverter {
             }
             HirStmt::ForIn {
                 binding,
+                name,
                 iter,
                 body,
+                ..
             } => {
                 let iter_mir =
                     self.convert_expr(iter, out, shared_struct_ids, shared_next_struct, types, ctx);
                 let new_binding = self.map_local_id(*binding);
                 let binding_name = self.unique_synth_local_name(new_binding, "__for_in");
+                self.register_source_name(*binding, name.clone());
                 let string_ty = types.intern(&Type::String);
                 final_locals.push(MirLocalDecl {
                     id: new_binding,
@@ -888,6 +919,7 @@ impl ExprConverter {
                     ty: string_ty,
                     mutable: false,
                     narrowed: false,
+                    source_name: self.source_local_name(*binding),
                 });
                 let (body_mir, body_locals) = self.convert_stmt_block(
                     body,
@@ -1143,12 +1175,14 @@ impl ExprConverter {
                     let param = c.binding.as_ref().map(|binding| {
                         let new_id = self.map_local_id(binding.id);
                         self.register_local_name(new_id, binding.name.clone());
+                        self.register_source_name(binding.id, binding.name.clone());
                         final_locals.push(MirLocalDecl {
                             id: new_id,
                             name: binding.name.clone(),
                             ty: binding.ty,
                             mutable: false,
                             narrowed: false,
+                            source_name: Some(binding.name.clone()),
                         });
                         new_id
                     });
@@ -1243,6 +1277,20 @@ pub(crate) fn collect_mutable_locals(body: &[HirStmt], types: &TypeTable) -> Has
         visitor.visit_block(body);
     }
     out
+}
+
+fn narrowed_binding_source_name(
+    init: Option<&HirExpr>,
+    names: &HashMap<LocalId, Atom>,
+) -> Option<Atom> {
+    let mut init = init?;
+    while let HirExpr::TypeAssertion { expr, .. } = init {
+        init = expr;
+    }
+    match init {
+        HirExpr::Local { id, .. } => names.get(id).cloned(),
+        _ => None,
+    }
 }
 
 fn collect_mutable_root(e: &HirExpr) -> Option<LocalId> {
