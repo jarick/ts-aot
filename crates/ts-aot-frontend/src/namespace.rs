@@ -175,12 +175,14 @@ impl SkeletonBuilder {
             return;
         }
         let mut saved: Vec<(String, Option<TypeId>)> = Vec::new();
-        self.install_namespace_scope_class_types(senv, stmts, stack, &mut saved);
+        let mut saved_classes: Vec<(String, Option<TypeId>)> = Vec::new();
+        self.install_namespace_scope_class_types(senv, stmts, stack, &mut saved_classes);
         let mut visiting: HashSet<String> = HashSet::new();
         for (name, _) in &entries {
             self.resolve_namespace_alias(senv, name, &entries, stack, &mut visiting, &mut saved);
         }
         self.restore_namespace_type_aliases(saved);
+        self.restore_namespace_class_aliases(saved_classes);
     }
 
     fn namespace_alias_entries<'a>(

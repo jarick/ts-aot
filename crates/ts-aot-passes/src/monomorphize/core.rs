@@ -202,6 +202,7 @@ pub fn monomorphize(
                 explicit_type_args,
                 &inference,
                 types,
+                inference.program(),
             );
             let key: SpecializationKey = (fid, type_args);
             if let Some(&mono_fid) = mono_for_specialization.get(&key) {
@@ -233,16 +234,22 @@ pub fn monomorphize(
     let mut mapping_by_name: HashMap<Atom, TypeParamMap> = HashMap::new();
     let mut mapping_by_owner: HashMap<(TypeId, Atom, bool), TypeParamMap> = HashMap::new();
     let mut ret_by_fid: HashMap<FunctionId, TypeId> = HashMap::new();
+    let mut generator_by_fid: HashMap<FunctionId, TypeId> = HashMap::new();
     for ((generic_fid, type_args), mono_fid) in &mono_for_specialization {
         let Some(generic_fn) = fn_index.get(generic_fid) else {
             continue;
         };
         let mapping = build_mapping(generic_fn, type_args);
         let mut subst = TypeSubstitutionResult::default();
-        ret_by_fid.insert(
-            *mono_fid,
-            substitute_type(generic_fn.ret, &mapping, types, &mut subst),
-        );
+        let ret = substitute_type(generic_fn.ret, &mapping, types, &mut subst);
+        ret_by_fid.insert(*mono_fid, ret);
+        if generic_fn.is_generator {
+            let generator_ty = types.intern(&Type::Generator {
+                inner: ret,
+                is_async: generic_fn.is_async,
+            });
+            generator_by_fid.insert(*mono_fid, generator_ty);
+        }
         mapping_by_fid.insert(*mono_fid, mapping.clone());
         if let Some(&(owner_ty, is_static)) = method_owner.get(generic_fid)
             && let Some(name) = specialization_names.get(mono_fid)
@@ -260,6 +267,7 @@ pub fn monomorphize(
         &mapping_by_owner,
         &method_to_generic.class_types,
         &ret_by_fid,
+        &generator_by_fid,
         &inference,
         &mut struct_shapes,
     );
@@ -272,6 +280,7 @@ pub fn monomorphize(
                 by_owner: &mapping_by_owner,
                 class_types: &method_to_generic.class_types,
                 ret_by_fid: &ret_by_fid,
+                generator_by_fid: &generator_by_fid,
                 converter: &inference,
                 struct_shapes: &mut struct_shapes,
                 local_tys: HashMap::new(),
@@ -294,6 +303,7 @@ struct CallTypeRepair<'a> {
     by_owner: &'a HashMap<(TypeId, Atom, bool), TypeParamMap>,
     class_types: &'a HashMap<Atom, TypeId>,
     ret_by_fid: &'a HashMap<FunctionId, TypeId>,
+    generator_by_fid: &'a HashMap<FunctionId, TypeId>,
     converter: &'a ExprConverter,
     struct_shapes: &'a mut StructShapes,
     local_tys: HashMap<ts_aot_core::LocalId, TypeId>,
@@ -366,9 +376,12 @@ impl CallTypeRepair<'_> {
                         self.types.resolve(*ty),
                         Some(t) if !matches!(t, Type::Error | Type::GenericParam { .. })
                     )
-                    && let Some(&ret) = self.ret_by_fid.get(fid)
                 {
-                    *ty = ret;
+                    if let Some(&generator_ty) = self.generator_by_fid.get(fid) {
+                        *ty = generator_ty;
+                    } else if let Some(&ret) = self.ret_by_fid.get(fid) {
+                        *ty = ret;
+                    }
                 }
                 if self.optional_chain_call(callee) {
                     *ty = optional_chain_result(*ty, self.types);
@@ -389,7 +402,8 @@ impl CallTypeRepair<'_> {
             } => {
                 self.repair_expr(lhs);
                 self.repair_expr(rhs);
-                match self.types.resolve(lhs.ty()).cloned() {
+                let lhs_hint = hir_expr_ty(lhs, self.types);
+                match lhs_hint.and_then(|lhs_ty| self.types.resolve(lhs_ty).cloned()) {
                     Some(Type::Null | Type::Void) => {
                         if let Some(rhs_ty) = hir_expr_ty(rhs, self.types) {
                             *ty = rhs_ty;
@@ -405,7 +419,9 @@ impl CallTypeRepair<'_> {
                             }
                             present = next;
                         }
-                        match self.types.resolve(rhs.ty()).cloned() {
+                        match hir_expr_ty(rhs, self.types)
+                            .and_then(|ty| self.types.resolve(ty).cloned())
+                        {
                             Some(Type::Optional {
                                 inner: rhs_inner,
                                 nullish,
@@ -469,7 +485,7 @@ impl CallTypeRepair<'_> {
                         }
                     }
                     _ => {
-                        *ty = lhs.ty();
+                        *ty = lhs_hint.unwrap_or(*ty);
                     }
                 }
                 Some(*ty)
@@ -699,12 +715,42 @@ impl VisitorMut for CallTypeRepair<'_> {
                 }
                 self.local_tys.insert(*id, *ty);
             }
+            HirStmt::ForOf {
+                binding,
+                iter,
+                body,
+                ..
+            }
+            | HirStmt::ForAwaitOf {
+                binding,
+                iter,
+                body,
+                ..
+            } => {
+                self.repair_expr(iter);
+                if let Some(element) = for_of_element_ty(iter, self.types) {
+                    self.local_tys.insert(*binding, element);
+                }
+                self.visit_stmt_mut(body);
+            }
             other => walk_stmt_mut(self, other),
         }
     }
 
     fn visit_expr_mut(&mut self, expr: &mut HirExpr) {
         self.repair_expr(expr);
+    }
+}
+
+fn for_of_element_ty(iter: &HirExpr, types: &TypeTable) -> Option<TypeId> {
+    let ty = match types.resolve(iter.ty()) {
+        Some(Type::Optional { inner, .. }) => *inner,
+        _ => iter.ty(),
+    };
+    match types.resolve(ty) {
+        Some(Type::Array { element }) => Some(*element),
+        Some(Type::Generator { inner, .. }) => Some(*inner),
+        _ => None,
     }
 }
 
@@ -806,6 +852,7 @@ fn repair_specialized_call_types(
     by_owner: &HashMap<(TypeId, Atom, bool), TypeParamMap>,
     class_types: &HashMap<Atom, TypeId>,
     ret_by_fid: &HashMap<FunctionId, TypeId>,
+    generator_by_fid: &HashMap<FunctionId, TypeId>,
     converter: &ExprConverter,
     struct_shapes: &mut StructShapes,
 ) {
@@ -819,6 +866,7 @@ fn repair_specialized_call_types(
                 by_owner,
                 class_types,
                 ret_by_fid,
+                generator_by_fid,
                 converter,
                 struct_shapes,
             );
@@ -831,6 +879,7 @@ fn repair_specialized_call_types(
             by_owner,
             class_types,
             ret_by_fid,
+            generator_by_fid,
             converter,
             struct_shapes,
             local_tys: HashMap::new(),
@@ -933,6 +982,7 @@ fn infer_for_callee(
     explicit_type_args: &[TypeId],
     converter: &ExprConverter,
     types: &mut TypeTable,
+    program: &HirProgram,
 ) -> Vec<TypeId> {
     if !explicit_type_args.is_empty() && explicit_type_args.len() == generic_fn.type_params.len() {
         return explicit_type_args.to_vec();
@@ -950,9 +1000,23 @@ fn infer_for_callee(
         let mut all = Vec::with_capacity(args.len() + 1);
         all.push(owner.as_ref().clone());
         all.extend(args.iter().cloned());
-        return infer_type_args(generic_fn, &all, explicit_type_args, types, converter);
+        return infer_type_args(
+            generic_fn,
+            &all,
+            explicit_type_args,
+            types,
+            converter,
+            program,
+        );
     }
-    infer_type_args(generic_fn, args, explicit_type_args, types, converter)
+    infer_type_args(
+        generic_fn,
+        args,
+        explicit_type_args,
+        types,
+        converter,
+        program,
+    )
 }
 
 fn expr_writes_local(expr: &HirExpr, id: ts_aot_core::LocalId) -> bool {
@@ -1097,6 +1161,7 @@ fn push_specialization(
         explicit_type_args,
         converter,
         types,
+        converter.program(),
     );
     if type_args_resolved(&type_args, types) {
         worklist.push_back((fid, type_args));

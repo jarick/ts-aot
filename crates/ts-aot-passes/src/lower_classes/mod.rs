@@ -43,7 +43,7 @@ pub fn lower_classes(
 ) -> LowerClassesStats {
     let mut stats = LowerClassesStats::default();
 
-    widen_numeric_places(program, types);
+    widen_numeric_places(program, types, ctx);
     let class_index = collect_class_index(&program.declarations);
     let parents = parent_map(&class_index);
     retype_upcasts(program, &class_index, types, ctx);
