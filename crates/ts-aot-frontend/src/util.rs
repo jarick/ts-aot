@@ -1,12 +1,125 @@
-use oxc_ast::ast::{BindingPattern, Directive, FormalParameter, FormalParameters, FunctionBody};
+use oxc_ast::ast::{
+    BindingPattern, Directive, FormalParameter, FormalParameters, FunctionBody, TSType, TSTypeName,
+};
 use oxc_span::{SourceType, Span as OxcSpan};
 use ts_aot_core::{
     Atom, Diagnostic, FieldId, LocalId, NullishKinds, Span as CoreSpan, Type, TypeId, TypeTable,
 };
-use ts_aot_ir_hir::{HirCallee, HirDecl, HirExpr, HirParam, HirProgram, HirStmt};
+use ts_aot_ir_hir::{
+    HirCallee, HirDecl, HirExpr, HirParam, HirProgram, HirStmt, Visitor, walk_expr,
+};
 
+use crate::scope::BodyScope;
 use crate::skeleton::{SkeletonBuilder, SkeletonEnv};
 use crate::type_resolver::TypeParamMap;
+
+fn generator_wrapper_name_is_shadowed(
+    builder: &SkeletonBuilder,
+    scope: Option<&BodyScope>,
+    name: &str,
+) -> bool {
+    builder.resolved_aliases.contains_key(name)
+        || builder.class_types.contains_key(name)
+        || scope.is_some_and(|scope| scope.visible_class(name).is_some())
+        || builder
+            .merged_type_params()
+            .is_some_and(|params| params.get(name).is_some())
+}
+
+fn generator_wrapper_reference_name<'a>(
+    ty: &'a TSType<'a>,
+    builder: &SkeletonBuilder,
+    scope: Option<&BodyScope>,
+) -> Option<&'a str> {
+    match ty {
+        TSType::TSTypeReference(reference) => {
+            let TSTypeName::IdentifierReference(id) = &reference.type_name else {
+                return None;
+            };
+            let name = id.name.as_str();
+            let is_wrapper = matches!(
+                name,
+                "Generator"
+                    | "IterableIterator"
+                    | "Iterator"
+                    | "AsyncGenerator"
+                    | "AsyncIterableIterator"
+                    | "AsyncIterator"
+            ) && !generator_wrapper_name_is_shadowed(builder, scope, name);
+            (is_wrapper
+                && reference
+                    .type_arguments
+                    .as_ref()
+                    .is_some_and(|arguments| !arguments.params.is_empty()))
+            .then_some(name)
+        }
+        TSType::TSUnionType(union) => union
+            .types
+            .iter()
+            .find_map(|ty| generator_wrapper_reference_name(ty, builder, scope)),
+        _ => None,
+    }
+}
+
+fn body_mentions_local(body: &[HirStmt], id: LocalId) -> bool {
+    struct LocalUseScan {
+        id: LocalId,
+        used: bool,
+    }
+    impl Visitor for LocalUseScan {
+        fn visit_expr(&mut self, expr: &HirExpr) {
+            if self.used {
+                return;
+            }
+            if matches!(expr, HirExpr::Local { id, .. } if *id == self.id) {
+                self.used = true;
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut scan = LocalUseScan { id, used: false };
+    for stmt in body {
+        scan.visit_stmt(stmt);
+    }
+    scan.used
+}
+
+pub(crate) fn report_generator_wrapper_parameters(
+    builder: &SkeletonBuilder,
+    scope: Option<&BodyScope>,
+    senv: &mut SkeletonEnv<'_>,
+    items: &[FormalParameter<'_>],
+    params: &[HirParam],
+    item_offset: usize,
+    body: &[HirStmt],
+) {
+    for (index, item) in items.iter().enumerate() {
+        let Some(annotation) = item.type_annotation.as_deref() else {
+            continue;
+        };
+        let Some(name) =
+            generator_wrapper_reference_name(&annotation.type_annotation, builder, scope)
+        else {
+            continue;
+        };
+        let Some(param) = params.get(index + item_offset) else {
+            continue;
+        };
+        if !body_mentions_local(body, param.id) {
+            continue;
+        }
+        senv.diagnostics.push(Diagnostic::error(
+            "E0401",
+            format!(
+                "a `{name}<...>` parameter is not supported: a generator value has no clone, so the \
+                 AOT target cannot pass one into a function; consume the generator where it is created \
+                 with `.next()` or `for...of`, and pass the values it yields instead"
+            ),
+            core_span_from_oxc(item.span),
+        ));
+    }
+}
 
 pub(crate) fn binding_pattern_name(pattern: &BindingPattern<'_>) -> Option<oxc_str::CompactStr> {
     match pattern {

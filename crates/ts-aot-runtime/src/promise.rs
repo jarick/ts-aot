@@ -303,7 +303,7 @@ where
     })
     .into();
     let mut cx = Context::from_waker(&waker);
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     loop {
         if let Poll::Ready(v) = future.as_mut().poll(&mut cx) {
             drain_microtasks();

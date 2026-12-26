@@ -533,6 +533,10 @@ impl ExprConverter {
         self.throws_by_name = OnceLock::new();
     }
 
+    pub fn program(&self) -> &HirProgram {
+        &self.program
+    }
+
     pub(super) fn ensure_throws_types(&mut self, types: &mut TypeTable) {
         if self.throws_by_name.get().is_none() {
             let map = module_throws(&self.program, types);

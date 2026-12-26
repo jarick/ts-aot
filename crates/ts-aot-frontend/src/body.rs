@@ -202,6 +202,15 @@ impl SkeletonBuilder {
         }
         let local_generators = self.generator_alias_stack.pop().unwrap_or_default();
         Self::report_local_generators_before_declaration(senv, &result, &local_generators);
+        crate::util::report_generator_wrapper_parameters(
+            self,
+            Some(&scope),
+            senv,
+            input.items,
+            params,
+            input.item_offset,
+            &result,
+        );
         self.finish_capture_check_frame(senv, &result, &body.statements);
         if fresh_class_values {
             self.verify_capture_class_value_reads(senv);

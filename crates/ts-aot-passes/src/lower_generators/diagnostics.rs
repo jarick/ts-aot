@@ -3,6 +3,7 @@ use ts_aot_ir_hir::{HirExpr, HirStmt, ObjectLiteralField, Visitor, walk_expr, wa
 
 pub(crate) const GENERATOR_DIAG_UNSUPPORTED_YIELD: &str = "E0501";
 pub(crate) const GENERATOR_DIAG_UNRESOLVED_YIELD_TYPE: &str = "E0505";
+pub(crate) const GENERATOR_DIAG_VALUE_PLACE_MISMATCH: &str = "E0517";
 pub const GENERATOR_DIAG_DEFERRED_METHOD: &str = "E0502";
 
 #[derive(Debug, Default, Clone, Copy)]

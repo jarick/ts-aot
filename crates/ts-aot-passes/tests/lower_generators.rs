@@ -1931,8 +1931,59 @@ fn propagate_generator_types_resolves_chained_call_next() {
 }
 
 #[test]
-fn propagate_generator_types_records_local_on_assignment() {
+fn propagate_generator_types_refuses_reassigning_a_generator_place() {
     let src = r"
+        type G = Generator<i64>;
+        function* gen(): i64 {
+            yield 1;
+            return 0;
+        }
+        function main(g: G): i64 {
+            g = gen();
+            return g.next();
+        }
+        ";
+    let (mir, _types, diags, _hir) = convert(src);
+    let refusal = diags
+        .iter()
+        .find(|diagnostic| diagnostic.code.as_str() == "E0517")
+        .unwrap_or_else(|| {
+            panic!(
+                "a `Generator<i64>` place reassigned from a generator must be refused before \
+                 codegen, because the assignment lowers to `g = __tmp.clone()` and \
+                 `Generator<T>` has no `Clone`; got: {diags:?}"
+            )
+        });
+    assert!(
+        refusal.message.contains("reassigned"),
+        "the refusal must name the reassignment; got: {refusal:?}"
+    );
+    assert_eq!(
+        count_runtime_ops(&mir, RuntimeOp::GeneratorNext),
+        0,
+        "a refused reassignment must not lower the read at all; got: {diags:?}"
+    );
+
+    let inferred = r"
+        function* gen(): i64 {
+            yield 1;
+            return 0;
+        }
+        function main(): i64 {
+            let g = gen();
+            g = gen();
+            return g.next();
+        }
+        ";
+    let (_mir, _types, inferred_diags, _hir) = convert(inferred);
+    assert!(
+        inferred_diags
+            .iter()
+            .any(|diagnostic| diagnostic.code.as_str() == "E0517"),
+        "the inferred `let g = gen(); g = gen();` form must be refused too; got: {inferred_diags:?}"
+    );
+
+    let scalar = r"
         function* gen(): i64 {
             yield 1;
             return 0;
@@ -1940,22 +1991,22 @@ fn propagate_generator_types_records_local_on_assignment() {
         function main(): i64 {
             let g: i64 = 0;
             g = gen();
-            return g.next();
+            return 0;
         }
         ";
-    let (mir, _types, diags, _hir) = convert(src);
+    let (_mir, _types, scalar_diags, _hir) = convert(scalar);
+    let refusal = scalar_diags
+        .iter()
+        .find(|diagnostic| diagnostic.code.as_str() == "E0517")
+        .unwrap_or_else(|| {
+            panic!(
+                "assigning a generator to a declared `i64` place must be refused the same way \
+                 `let g: i64 = gen()` is; got: {scalar_diags:?}"
+            )
+        });
     assert!(
-        !has_errors(&diags),
-        "local reassigned to a generator then `.next()` must compile without errors, \
-         got: {diags:?}"
-    );
-    let count = count_runtime_ops(&mir, RuntimeOp::GeneratorNext);
-    assert_eq!(
-        count, 1,
-        "`g = gen(); g.next();` must lower to exactly one RuntimeOp::GeneratorNext \
-         (a local reassigned to a generator must be recorded in generator_locals so \
-         the subsequent `.next()` call resolves the owner type to `Generator<...>`), \
-         got count={count}, diags={diags:?}"
+        refusal.message.contains("Generator") && refusal.message.contains("for...of"),
+        "the refusal must explain how to consume the generator; got: {refusal:?}"
     );
 }
 

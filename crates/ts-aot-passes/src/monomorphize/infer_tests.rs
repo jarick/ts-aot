@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use ts_aot_core::{Atom, GenericParamId, LocalId, Span, StructId, Type, TypeId, TypeTable};
-use ts_aot_ir_hir::{HirExpr, HirFunction, HirParam};
+use ts_aot_core::{
+    Atom, GenericParamId, LocalId, ModuleId, Span, StructId, Type, TypeId, TypeTable,
+};
+use ts_aot_ir_hir::{HirExpr, HirFunction, HirParam, HirProgram};
 
 use super::infer::{
     bind_param_ty_resolved, build_mapping, format_type_args, hir_expr_ty, infer_type_args,
@@ -479,7 +481,14 @@ fn infer_type_args_with_multiple_type_params() {
         HirExpr::Int(1, Span::default()),
         HirExpr::Bool(true, Span::default()),
     ];
-    let inferred = infer_type_args(&f, &args, &[], &mut types, &ExprConverter::new());
+    let inferred = infer_type_args(
+        &f,
+        &args,
+        &[],
+        &mut types,
+        &ExprConverter::new(),
+        &HirProgram::new(ModuleId::from_raw(0)),
+    );
     assert_eq!(inferred.len(), 2);
     let expected_i64 = types.intern(&Type::I64);
     let expected_bool = types.intern(&Type::Bool);
@@ -562,7 +571,14 @@ fn infer_type_args_conflict_blocks_single_param_arg_fallback() {
         HirExpr::Int(1, Span::default()),
         HirExpr::String(Atom::from("x"), Span::default()),
     ];
-    let inferred = infer_type_args(&f, &args, &[], &mut types, &ExprConverter::new());
+    let inferred = infer_type_args(
+        &f,
+        &args,
+        &[],
+        &mut types,
+        &ExprConverter::new(),
+        &HirProgram::new(ModuleId::from_raw(0)),
+    );
     assert_eq!(inferred.len(), 1);
     let expected_gp = types.intern(&Type::GenericParam { id: gp });
     assert_eq!(

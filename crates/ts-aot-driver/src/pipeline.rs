@@ -25,7 +25,7 @@ pub(crate) fn run(name: &str, source: &str, opts: &CompileOptions) -> DriverOutp
     lower_object_literals(&mut hir, &mut types, &mut ctx);
     lower_classes(&mut hir, &mut types, &mut ctx);
     monomorphize(&mut hir, &mut types, &mut ctx);
-    widen_numeric_places_after_specialization(&mut hir, &mut types);
+    widen_numeric_places_after_specialization(&mut hir, &mut types, &mut ctx);
     lower_closures(&mut hir, &mut types, &mut ctx);
     let _ = lower_async(&mut hir, &mut types, &mut ctx);
     let _ = lower_generators(&mut hir, &mut types, &mut ctx);

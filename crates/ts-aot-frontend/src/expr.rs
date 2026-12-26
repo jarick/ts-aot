@@ -296,6 +296,8 @@ pub(crate) fn literal_hir_ty(types: &mut TypeTable, e: &HirExpr) -> Option<TypeI
         HirExpr::Float(..) => types.intern(&Type::F64),
         HirExpr::String(..) => types.intern(&Type::String),
         HirExpr::Bool(..) => types.intern(&Type::Bool),
+        HirExpr::Null(_) => types.intern(&Type::Null),
+        HirExpr::Undefined(_) => types.intern(&Type::Void),
         _ => return None,
     })
 }
@@ -927,7 +929,11 @@ impl SkeletonBuilder {
             }
             Expression::TSNonNullExpression(non_null) => {
                 let expr = self.walk_expr(senv, &non_null.expression, scope);
-                let target = strip_nullish(expr.ty(), senv.types);
+                let target = if expr.has_static_type() {
+                    strip_nullish(expr.ty(), senv.types)
+                } else {
+                    literal_hir_ty(senv.types, &expr).unwrap_or_else(|| senv.error_ty())
+                };
                 HirExpr::TypeAssertion {
                     expr: Box::new(expr),
                     target,
@@ -2016,7 +2022,11 @@ impl SkeletonBuilder {
         self.merge_unknown_class_value_locals(saved_unknown);
         let op = map_logical_op(l.operator);
         let ty = if op == HirBinaryOp::Coalesce {
-            let lhs_ty = lhs.ty();
+            let lhs_ty = if lhs.has_static_type() {
+                lhs.ty()
+            } else {
+                literal_hir_ty(senv.types, &lhs).unwrap_or_else(|| senv.error_ty())
+            };
             let lhs_resolved = senv.types.resolve(lhs_ty).cloned();
             match lhs_resolved {
                 Some(Type::Optional { inner, .. }) => {
@@ -2033,7 +2043,11 @@ impl SkeletonBuilder {
                     if let Some(nullish) = literal_kinds {
                         senv.types.intern(&Type::Optional { inner, nullish })
                     } else {
-                        let rhs_resolved = senv.types.resolve(rhs.ty()).cloned();
+                        let rhs_resolved = if rhs.has_static_type() {
+                            senv.types.resolve(rhs.ty()).cloned()
+                        } else {
+                            None
+                        };
                         let fallback_nullish = match rhs_resolved {
                             Some(Type::Optional {
                                 inner: rhs_inner,
@@ -2050,6 +2064,13 @@ impl SkeletonBuilder {
                             Some(nullish) => senv.types.intern(&Type::Optional { inner, nullish }),
                             None => inner,
                         }
+                    }
+                }
+                Some(Type::Null | Type::Void) => {
+                    if rhs.has_static_type() {
+                        rhs.ty()
+                    } else {
+                        literal_hir_ty(senv.types, &rhs).unwrap_or_else(|| senv.error_ty())
                     }
                 }
                 _ => lhs_ty,

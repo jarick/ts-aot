@@ -276,7 +276,7 @@ fn generator_type_propagation_does_not_corrupt_other_functions_locals() {
 
 #[test]
 fn generator_copy_propagates_type_through_fixpoint() {
-    let (mir, _types, diags, _hir) = convert(
+    let (_mir, _types, diags, _hir) = convert(
         r"
         function* gen(): i64 {
             yield 1;
@@ -290,11 +290,12 @@ fn generator_copy_propagates_type_through_fixpoint() {
         }
         ",
     );
-    assert!(!has_errors(&diags), "errors in: {diags:?}");
-    let count = count_runtime_ops(&mir, RuntimeOp::GeneratorNext);
-    assert_eq!(
-        count, 2,
-        "both g.next() and g2.next() must dispatch (copy must propagate Generator type), got {count}, diags: {diags:?}"
+    assert!(
+        has_code(&diags, "E0517"),
+        "copying a generator into another place must be refused: the emitted Rust \
+         clones the generator, and Generator<T> has no Clone, so the crate would not \
+         build (node runs this program, so the refusal is a documented divergence), \
+         got: {diags:?}"
     );
 }
 

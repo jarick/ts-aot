@@ -9,7 +9,24 @@ use ts_aot_ir_hir::{
 use crate::PassContext;
 use crate::hir_to_mir::qualified_name;
 
-use super::diagnostics::GENERATOR_DIAG_UNSUPPORTED_YIELD;
+use super::diagnostics::{GENERATOR_DIAG_UNSUPPORTED_YIELD, GENERATOR_DIAG_VALUE_PLACE_MISMATCH};
+
+const GENERATOR_VALUE_PLACE_MESSAGE: &str = "a call to a generator function produces a \
+                                             `Generator<...>` value, which this AOT target cannot \
+                                             store in a place of the declared type; iterate the \
+                                             call with `for...of`, operate on it with `.next()`, \
+                                             or declare the local place as `Generator<...>`";
+
+const GENERATOR_REASSIGNMENT_MESSAGE: &str = "a `Generator<...>` place cannot be reassigned: the \
+                                              AOT target consumes the generator state machine when \
+                                              it is stored, and a generator value has no clone; \
+                                              declare a separate `const` place for each generator";
+
+const GENERATOR_COPY_MESSAGE: &str = "a `Generator<...>` value cannot be copied into another \
+                                      place: the AOT target consumes the generator state machine \
+                                      when it is stored, and a generator value has no clone; \
+                                      consume the original place with `.next()` or `for...of`, or \
+                                      call the generator function again";
 
 pub(super) fn propagate_generator_types(
     program: &mut HirProgram,
@@ -28,6 +45,7 @@ pub(super) fn propagate_generator_types(
     for (f, namespace_path) in functions {
         let mut generator_locals: HashMap<LocalId, TypeId> = HashMap::new();
         let mut reported_generator_value_uses: HashSet<(Atom, Span)> = HashSet::new();
+        let mut reported_value_place_uses: HashSet<Span> = HashSet::new();
         let mut converged = false;
         for _ in 0..MAX_PROPAGATION_PASSES {
             let before = generator_locals.clone();
@@ -40,6 +58,7 @@ pub(super) fn propagate_generator_types(
                 namespace_path: &namespace_path,
                 generator_locals: std::mem::take(&mut generator_locals),
                 reported_generator_value_uses: std::mem::take(&mut reported_generator_value_uses),
+                reported_value_place_uses: std::mem::take(&mut reported_value_place_uses),
                 retyped: 0,
                 types: &mut *types,
                 ctx: &mut *ctx,
@@ -47,6 +66,7 @@ pub(super) fn propagate_generator_types(
             walker.run(&mut f.body);
             generator_locals = walker.generator_locals;
             reported_generator_value_uses = walker.reported_generator_value_uses;
+            reported_value_place_uses = walker.reported_value_place_uses;
             if generator_locals == before && reported_generator_value_uses == before_reported {
                 converged = true;
                 break;
@@ -157,6 +177,7 @@ struct GenTypeWalker<'a> {
     namespace_path: &'a [String],
     generator_locals: HashMap<LocalId, TypeId>,
     reported_generator_value_uses: HashSet<(Atom, Span)>,
+    reported_value_place_uses: HashSet<Span>,
     retyped: usize,
     types: &'a mut TypeTable,
     ctx: &'a mut PassContext,
@@ -230,6 +251,73 @@ impl<'a> GenTypeWalker<'a> {
         matches!(self.types.resolve(ty), Some(Type::Error) | None)
     }
 
+    fn generator_place_fits(&self, declared: TypeId, value: TypeId) -> bool {
+        if declared == value
+            || matches!(
+                self.types.resolve(declared),
+                None | Some(Type::Error | Type::GenericParam { .. })
+            )
+        {
+            return true;
+        }
+        match self.types.resolve(declared) {
+            Some(
+                Type::Generator { .. } | Type::GeneratorResult { .. } | Type::AsyncGenYield { .. },
+            ) => true,
+            Some(Type::Optional { inner, .. }) => self.generator_place_fits(*inner, value),
+            Some(Type::Union { variants }) => variants.iter().any(|variant| {
+                !matches!(self.types.resolve(*variant), Some(Type::Null | Type::Void))
+                    && self.generator_place_fits(*variant, value)
+            }),
+            _ => false,
+        }
+    }
+
+    fn copies_a_generator_value(&self, init: &HirExpr, init_ty: TypeId) -> bool {
+        is_generator_type_id(self.types, init_ty) && matches!(init, HirExpr::Local { .. })
+    }
+
+    fn identity_generator_assignment(&self, target: &HirExpr, value: &HirExpr) -> bool {
+        match (target, value) {
+            (HirExpr::Local { id: target_id, .. }, HirExpr::Local { id: value_id, .. }) => {
+                target_id == value_id
+                    && (is_generator_type_id(self.types, value.ty())
+                        || self.generator_locals.contains_key(value_id))
+            }
+            _ => false,
+        }
+    }
+
+    fn refuse_value_place(&mut self, span: Span) {
+        if self.reported_value_place_uses.insert(span) {
+            self.ctx.error(
+                GENERATOR_DIAG_VALUE_PLACE_MISMATCH,
+                GENERATOR_VALUE_PLACE_MESSAGE,
+                span,
+            );
+        }
+    }
+
+    fn refuse_generator_copy(&mut self, span: Span) {
+        if self.reported_value_place_uses.insert(span) {
+            self.ctx.error(
+                GENERATOR_DIAG_VALUE_PLACE_MISMATCH,
+                GENERATOR_COPY_MESSAGE,
+                span,
+            );
+        }
+    }
+
+    fn refuse_generator_reassignment(&mut self, span: Span) {
+        if self.reported_value_place_uses.insert(span) {
+            self.ctx.error(
+                GENERATOR_DIAG_VALUE_PLACE_MISMATCH,
+                GENERATOR_REASSIGNMENT_MESSAGE,
+                span,
+            );
+        }
+    }
+
     fn coalesce_result_ty(&mut self, lhs_ty: TypeId, rhs: &HirExpr) -> Option<TypeId> {
         let Some(Type::Optional { inner, .. }) = self.types.resolve(lhs_ty) else {
             return None;
@@ -254,14 +342,18 @@ impl<'a> GenTypeWalker<'a> {
         if let Some(nullish) = literal_kinds {
             return Some(self.types.intern(&Type::Optional { inner, nullish }));
         }
-        let fallback_kinds = match self.types.resolve(rhs.ty()) {
-            Some(Type::Optional {
-                inner: rhs_inner,
-                nullish,
-            }) if *rhs_inner == inner => Some(*nullish),
-            Some(Type::Null) => Some(ts_aot_core::NullishKinds::NULL_ONLY),
-            Some(Type::Void) => Some(ts_aot_core::NullishKinds::UNDEFINED_ONLY),
-            _ => None,
+        let fallback_kinds = if rhs.has_static_type() {
+            match self.types.resolve(rhs.ty()) {
+                Some(Type::Optional {
+                    inner: rhs_inner,
+                    nullish,
+                }) if *rhs_inner == inner => Some(*nullish),
+                Some(Type::Null) => Some(ts_aot_core::NullishKinds::NULL_ONLY),
+                Some(Type::Void) => Some(ts_aot_core::NullishKinds::UNDEFINED_ONLY),
+                _ => None,
+            }
+        } else {
+            None
         };
         Some(match fallback_kinds {
             Some(nullish) => self.types.intern(&Type::Optional { inner, nullish }),
@@ -272,7 +364,21 @@ impl<'a> GenTypeWalker<'a> {
 
 impl<'a> VisitorMut for GenTypeWalker<'a> {
     fn visit_stmt_mut(&mut self, stmt: &mut HirStmt) {
-        if let HirStmt::Let { id, ty, init, .. } = stmt {
+        if let HirStmt::Expr { expr } = stmt
+            && let HirExpr::Assignment { target, value, .. } = expr
+            && self.identity_generator_assignment(target, value)
+        {
+            *stmt = HirStmt::Block(Vec::new());
+            return;
+        }
+        if let HirStmt::Let {
+            id,
+            ty,
+            init,
+            inferred,
+            ..
+        } = stmt
+        {
             if let Some(init_expr) = init {
                 let retyped_before = self.retyped;
                 self.visit_expr_mut(init_expr);
@@ -285,7 +391,11 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
                 let stale_generator_init = self.retyped != retyped_before
                     && self.unknown_ty(*ty)
                     && !self.unknown_ty(init_ty);
-                if generator_init || stale_generator_init {
+                if generator_init && !*inferred && !self.generator_place_fits(*ty, init_ty) {
+                    self.refuse_value_place(init_expr.span());
+                } else if generator_init && self.copies_a_generator_value(init_expr, init_ty) {
+                    self.refuse_generator_copy(init_expr.span());
+                } else if generator_init || stale_generator_init {
                     *ty = init_ty;
                     self.record_local_ty(*id, init_ty);
                 }
@@ -428,18 +538,22 @@ impl<'a> VisitorMut for GenTypeWalker<'a> {
                 self.visit_expr_mut(rhs);
                 if self.retyped != retyped_before
                     && self.unknown_ty(*ty)
-                    && let Some(result_ty) = self.coalesce_result_ty(lhs.ty(), rhs)
+                    && let Some(lhs_ty) = crate::monomorphize::infer::hir_expr_ty(lhs, self.types)
+                    && let Some(result_ty) = self.coalesce_result_ty(lhs_ty, rhs)
                 {
                     self.set_known_ty(ty, result_ty);
                 }
             }
             HirExpr::Assignment { target, value, .. } => {
                 self.visit_expr_mut(value);
-                if let HirExpr::Local { id: target_id, .. } = target.as_ref()
-                    && is_generator_type_id(self.types, value.ty())
-                {
-                    let gen_ty = value.ty();
-                    self.record_local_ty(*target_id, gen_ty);
+                if is_generator_type_id(self.types, value.ty()) {
+                    if self.generator_place_fits(target.ty(), value.ty()) {
+                        let span = value.span();
+                        self.refuse_generator_reassignment(span);
+                    } else {
+                        let span = value.span();
+                        self.refuse_value_place(span);
+                    }
                 }
                 self.visit_expr_mut(target);
             }

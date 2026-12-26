@@ -41,6 +41,24 @@ fn known_type(ty: Option<TypeId>, types: &TypeTable) -> Option<TypeId> {
     ty.filter(|t| !matches!(types.resolve(*t), None | Some(Type::Error)))
 }
 
+fn operand_type_label(expr: &HirExpr, types: &TypeTable) -> Option<Type> {
+    match expr {
+        HirExpr::Int(value, _) => Some(if ts_aot_core::integer_literal_needs_f64(*value) {
+            Type::F64
+        } else {
+            Type::I64
+        }),
+        HirExpr::Float(..) => Some(Type::F64),
+        HirExpr::String(..) => Some(Type::String),
+        HirExpr::Bool(..) => Some(Type::Bool),
+        HirExpr::Null(_) => Some(Type::Null),
+        HirExpr::Unit(_) | HirExpr::Undefined(_) => Some(Type::Void),
+        other => hir_expr_type_id(other)
+            .and_then(|ty| types.resolve(ty))
+            .cloned(),
+    }
+}
+
 impl ExprConverter {
     pub(super) fn mir_expr_static_ty(&self, expr: &MirExpr, types: &TypeTable) -> Option<TypeId> {
         let ty = match expr {
@@ -988,8 +1006,8 @@ impl ExprConverter {
                     "mixed BigInt and non-BigInt operands in `{}`; the operation is lowered \
                      using the left operand as-is; rhs was {:?}, lhs was {:?}",
                     op_name_for_bigint(op),
-                    types.resolve(rhs.ty()),
-                    types.resolve(lhs.ty()),
+                    operand_type_label(rhs, types),
+                    operand_type_label(lhs, types),
                 ),
                 lhs.span(),
             );
