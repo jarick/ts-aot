@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
+use crate::caught::CaughtValue;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromiseState {
     Pending,
@@ -17,12 +19,14 @@ enum PromiseState {
 
 pub struct Promise<T> {
     inner: Rc<RefCell<PromiseInner<T>>>,
+    identity: Rc<()>,
 }
 
 impl<T> Clone for Promise<T> {
     fn clone(&self) -> Self {
         Self {
             inner: Rc::clone(&self.inner),
+            identity: Rc::clone(&self.identity),
         }
     }
 }
@@ -30,12 +34,12 @@ impl<T> Clone for Promise<T> {
 struct PromiseInner<T> {
     state: PromiseState,
     value: Option<T>,
-    error: Option<String>,
+    error: Option<CaughtValue>,
     callbacks: Vec<PromiseCallback<T>>,
     wakers: Vec<Waker>,
 }
 
-type PromiseCallback<T> = Box<dyn FnOnce(Result<T, String>)>;
+type PromiseCallback<T> = Box<dyn FnOnce(Result<T, CaughtValue>)>;
 
 #[must_use]
 pub fn __ts_aot_promise_create<T>() -> Promise<T> {
@@ -47,6 +51,7 @@ pub fn __ts_aot_promise_create<T>() -> Promise<T> {
             callbacks: Vec::new(),
             wakers: Vec::new(),
         })),
+        identity: Rc::new(()),
     }
 }
 
@@ -56,12 +61,22 @@ impl<T> Promise<T> {
     pub fn waker_count(&self) -> usize {
         self.inner.borrow().wakers.len()
     }
+
+    #[must_use]
+    pub fn identity(&self) -> *const () {
+        Rc::as_ptr(&self.identity).cast::<()>()
+    }
+
+    #[must_use]
+    pub fn identity_token(&self) -> Rc<()> {
+        Rc::clone(&self.identity)
+    }
 }
 
 type SettleResult<T> = (
     Vec<PromiseCallback<T>>,
     Vec<Waker>,
-    Option<Result<T, String>>,
+    Option<Result<T, CaughtValue>>,
 );
 
 fn settle_with<T: Clone + 'static>(
@@ -77,7 +92,7 @@ fn settle_with<T: Clone + 'static>(
         PromiseState::Fulfilled => inner
             .value
             .clone()
-            .map(|v| Ok::<T, String>(v))
+            .map(|v| Ok::<T, CaughtValue>(v))
             .expect("fulfilled promise must have a value"),
         PromiseState::Rejected => Err(inner
             .error
@@ -116,7 +131,11 @@ pub fn __ts_aot_promise_resolve_value<T: Clone + 'static>(value: T) -> Promise<T
     p
 }
 
-pub fn __ts_aot_promise_reject<T: Clone + 'static>(promise: &Promise<T>, reason: String) {
+pub fn __ts_aot_promise_reject<T: Clone + 'static>(
+    promise: &Promise<T>,
+    reason: impl Into<CaughtValue>,
+) {
+    let reason: CaughtValue = reason.into();
     {
         let mut inner = promise.inner.borrow_mut();
         if inner.state != PromiseState::Pending {
@@ -136,7 +155,9 @@ pub fn __ts_aot_promise_reject<T: Clone + 'static>(promise: &Promise<T>, reason:
 }
 
 #[must_use]
-pub fn __ts_aot_promise_reject_value<T: Clone + 'static>(reason: String) -> Promise<T> {
+pub fn __ts_aot_promise_reject_value<T: Clone + 'static>(
+    reason: impl Into<CaughtValue>,
+) -> Promise<T> {
     let p = __ts_aot_promise_create::<T>();
     __ts_aot_promise_reject(&p, reason);
     p
@@ -145,7 +166,7 @@ pub fn __ts_aot_promise_reject_value<T: Clone + 'static>(reason: String) -> Prom
 pub fn __ts_aot_promise_then<T, F>(promise: &Promise<T>, callback: F)
 where
     T: Clone + 'static,
-    F: FnOnce(Result<T, String>) + 'static,
+    F: FnOnce(Result<T, CaughtValue>) + 'static,
 {
     let state = promise.inner.borrow().state;
     match state {
@@ -183,7 +204,7 @@ pub struct AwaitFuture<T> {
 }
 
 impl<T: Clone + 'static> Future for AwaitFuture<T> {
-    type Output = Result<T, String>;
+    type Output = Result<T, CaughtValue>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -341,14 +362,14 @@ pub(crate) fn __ts_aot_panic_message(payload: &(dyn Any + Send)) -> String {
         s.clone()
     } else if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<crate::string::JsString>() {
-        s.to_string_lossy()
     } else if let Some(n) = payload.downcast_ref::<i64>() {
         n.to_string()
     } else if let Some(n) = payload.downcast_ref::<i32>() {
         n.to_string()
     } else if let Some(n) = payload.downcast_ref::<f64>() {
         n.to_string()
+    } else if let Some(error) = payload.downcast_ref::<crate::bigint::BigIntSyntaxError>() {
+        format!("SyntaxError: {}", error.message)
     } else if let Some(n) = payload.downcast_ref::<crate::bigint::BigIntHandle>() {
         crate::bigint::__ts_aot_bigint_to_string(n, None)
     } else if let Some(b) = payload.downcast_ref::<bool>() {
@@ -518,7 +539,7 @@ pub fn __ts_aot_promise_any<T: Clone + 'static>(promises: Vec<Promise<T>>) -> Pr
                         let agg = s
                             .errors
                             .iter_mut()
-                            .map(|o| o.take().unwrap_or_default())
+                            .map(|o| o.take().map_or_default(|e| e.to_string()))
                             .collect::<Vec<_>>();
                         let agg_err = AggregateError::new(agg).to_string();
                         drop(s);
@@ -532,16 +553,16 @@ pub fn __ts_aot_promise_any<T: Clone + 'static>(promises: Vec<Promise<T>>) -> Pr
 }
 
 struct AnyState {
-    errors: Vec<Option<String>>,
+    errors: Vec<Option<CaughtValue>>,
     pending: usize,
     settled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PromiseSettledResult<T> {
     pub status: &'static str,
     pub value: Option<T>,
-    pub reason: Option<String>,
+    pub reason: Option<CaughtValue>,
 }
 
 impl<T> PromiseSettledResult<T> {
@@ -555,7 +576,7 @@ impl<T> PromiseSettledResult<T> {
     }
 
     #[must_use]
-    pub fn rejected(reason: String) -> Self {
+    pub fn rejected(reason: CaughtValue) -> Self {
         Self {
             status: "rejected",
             value: None,
@@ -567,7 +588,7 @@ impl<T> PromiseSettledResult<T> {
 pub fn __ts_aot_promise_catch<T, F>(promise: &Promise<T>, on_rejected: F)
 where
     T: Clone + 'static,
-    F: FnOnce(String) + 'static,
+    F: FnOnce(CaughtValue) + 'static,
 {
     __ts_aot_promise_then(
         promise,
@@ -616,7 +637,7 @@ where
 pub fn __ts_aot_promise_catch_value<T, F>(promise: &Promise<T>, handler: F) -> Promise<T>
 where
     T: Clone + 'static,
-    F: FnOnce(String) -> T + 'static,
+    F: FnOnce(CaughtValue) -> T + 'static,
 {
     let out = __ts_aot_promise_create::<T>();
     let out_for_cb = out.clone();
@@ -655,7 +676,7 @@ where
 
 fn await_value_settle<T: Clone + 'static>(
     promise: &Promise<T>,
-    on_reject: impl FnOnce(String) -> T,
+    on_reject: impl FnOnce(CaughtValue) -> T,
 ) -> T {
     match __ts_aot_run_or_poll(__ts_aot_await(promise)) {
         Ok(v) => v,
@@ -665,7 +686,7 @@ fn await_value_settle<T: Clone + 'static>(
 
 #[must_use]
 pub fn __ts_aot_await_value<T: Clone + 'static>(promise: &Promise<T>) -> T {
-    await_value_settle(promise, |e| panic!("await on rejected promise: {e}"))
+    await_value_settle(promise, |e| crate::host::__ts_aot_throw(e))
 }
 
 #[must_use]

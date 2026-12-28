@@ -580,8 +580,8 @@ fn shared_string_capture_env_declares_lifetime() {
         "a scope env with a lifetime-bearing capture must declare the `'a` lifetime; got:\n{source}"
     );
     assert!(
-        norm.contains("RefCell<Option<ts_aot_runtime::JsString<'a>>>"),
-        "the captured string must be stored as JsString<'a>; got:\n{source}"
+        norm.contains("RefCell<Option<ts_aot_runtime::JsString>>"),
+        "the captured string must be stored as JsString; got:\n{source}"
     );
     assert!(
         norm.contains("Rc<__ScopeEnv0<'a>>"),

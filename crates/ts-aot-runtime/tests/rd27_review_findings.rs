@@ -9,8 +9,8 @@ fn with_ctx<R>(f: impl for<'a> FnOnce(&Ctx<'a>) -> R) -> R {
     run_in_arena(&H, f)
 }
 
-fn key(text: &str) -> JsString<'_> {
-    JsString::Valid(text)
+fn key(text: &str) -> JsString {
+    JsString::from(text)
 }
 
 #[test]
@@ -96,11 +96,8 @@ fn truncating_shrinks_and_extends_to_the_previous_length() {
 fn char_at_optional_keeps_a_lone_surrogate_unit() {
     let lone = [0xD800_u16];
     let out = with_ctx(|ctx| {
-        let s = JsString::Raw(&lone);
-        __ts_aot_string_char_at_optional(ctx, &s, 0.0).map(|c| match c {
-            JsString::Raw(units) => units.to_vec(),
-            JsString::Valid(text) => text.encode_utf16().collect(),
-        })
+        let s = JsString::from(&lone[..]);
+        __ts_aot_string_char_at_optional(ctx, &s, 0.0).map(|c| c.to_vec())
     });
     assert_eq!(
         out,
@@ -113,15 +110,9 @@ fn char_at_optional_keeps_a_lone_surrogate_unit() {
 fn char_at_optional_reads_units_of_a_paired_surrogate() {
     let pair = [0xD83D_u16, 0xDE00];
     let out = with_ctx(|ctx| {
-        let s = JsString::Raw(&pair);
-        let first = __ts_aot_string_char_at_optional(ctx, &s, 0.0).map(|c| match c {
-            JsString::Raw(units) => units.to_vec(),
-            JsString::Valid(text) => text.encode_utf16().collect(),
-        });
-        let second = __ts_aot_string_char_at_optional(ctx, &s, 1.0).map(|c| match c {
-            JsString::Raw(units) => units.to_vec(),
-            JsString::Valid(text) => text.encode_utf16().collect(),
-        });
+        let s = JsString::from(&pair[..]);
+        let first = __ts_aot_string_char_at_optional(ctx, &s, 0.0).map(|c| c.to_vec());
+        let second = __ts_aot_string_char_at_optional(ctx, &s, 1.0).map(|c| c.to_vec());
         let missing = __ts_aot_string_char_at_optional(ctx, &s, 2.0).is_none();
         let fractional = __ts_aot_string_char_at_optional(ctx, &s, 0.5).is_none();
         (first, second, missing, fractional)
@@ -132,8 +123,8 @@ fn char_at_optional_reads_units_of_a_paired_surrogate() {
 #[test]
 fn char_at_optional_reads_a_valid_string() {
     let out = with_ctx(|ctx| {
-        let s = JsString::Valid("ab");
-        let first = __ts_aot_string_char_at_optional(ctx, &s, 0.0).map(|c| c.to_string_lossy());
+        let s = JsString::from("ab");
+        let first = __ts_aot_string_char_at_optional(ctx, &s, 0.0).map(|c| c.to_std_string_lossy());
         let missing = __ts_aot_string_char_at_optional(ctx, &s, 2.0).is_none();
         let negative = __ts_aot_string_char_at_optional(ctx, &s, -1.0).is_none();
         (first, missing, negative)

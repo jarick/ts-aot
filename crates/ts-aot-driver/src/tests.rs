@@ -1922,7 +1922,7 @@ fn e2e_json_stringify_string_borrows_and_types_string() {
     assert!(!out.has_errors(), "got {:?}", out.diagnostics);
     let rust = out.rust_source.expect("rust_source");
     assert!(
-        rust.contains("JsString < 'a > = __ts_aot_json_stringify_string (__ctx , & s)"),
+        rust.contains("JsString = __ts_aot_json_stringify_string (__ctx , & s)"),
         "`JSON.stringify(str)` must borrow its argument and bind a `JsString` result, got:\n{rust}"
     );
 }

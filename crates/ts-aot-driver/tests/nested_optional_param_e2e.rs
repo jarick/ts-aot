@@ -50,12 +50,12 @@ fn main() {
     assert_eq!(nested_optional_param::run3(&ctx), Some(7.0));
     // withDefaultStr("x") -> JS "x"
     assert_eq!(
-        nested_optional_param::run4(&ctx).map(|s| s.to_string_lossy()),
+        nested_optional_param::run4(&ctx).map(|s| s.to_std_string_lossy()),
         Some("x".to_string())
     );
     // withDefaultStr(null) -> JS null, *not* the default "d"
     assert_eq!(
-        nested_optional_param::run5(&ctx).map(|s| s.to_string_lossy()),
+        nested_optional_param::run5(&ctx).map(|s| s.to_std_string_lossy()),
         None
     );
     // a non-nullable defaulted parameter is unchanged
@@ -170,7 +170,7 @@ fn main() {
     let r = optional_chain_field::mkR(&ctx);
     // the cloned field still holds its value
     let q = optional_chain_field::f(&ctx, Some(r)).expect("r?.q on a present receiver");
-    assert_eq!(q.s.borrow().to_string_lossy(), "hello");
+    assert_eq!(q.s.borrow().to_std_string_lossy(), "hello");
     // and `null` still short-circuits to `undefined`
     assert!(optional_chain_field::f(&ctx, None).is_none());
     println!("ok");

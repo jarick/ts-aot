@@ -43,7 +43,7 @@ fn emit_type_array_resolves_element_via_table() {
     let tokens = emit_type_id(arr_id, &types);
     assert_eq!(
         tokens.to_string(),
-        "ts_aot_runtime :: Array < 'a , ts_aot_runtime :: JsString < 'a > >"
+        "ts_aot_runtime :: Array < 'a , ts_aot_runtime :: JsString >"
     );
 }
 
@@ -59,7 +59,7 @@ fn emit_type_result_resolves_ok_and_err_via_table() {
     let tokens = emit_type_id(res_id, &types);
     assert_eq!(
         tokens.to_string(),
-        "Result < i32 , ts_aot_runtime :: JsString < 'a > >"
+        "Result < i32 , ts_aot_runtime :: JsString >"
     );
 }
 
@@ -128,7 +128,7 @@ fn function_returning_result_emits_result_type_with_ok_and_err_stmts() {
     let tokens = emit_function(&f, &types).expect("function should emit");
     let s = tokens.to_string();
     assert!(
-        s.contains("-> Result < i32 , ts_aot_runtime :: JsString < 'a > >"),
+        s.contains("-> Result < i32 , ts_aot_runtime :: JsString >"),
         "ret type must be Result<i32, JsString>, got: {s}"
     );
     assert!(

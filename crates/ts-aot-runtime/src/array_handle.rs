@@ -16,6 +16,7 @@ use crate::string::JsString;
 
 pub struct Array<'a, T> {
     cell: &'a RefCell<BumpVec<'a, T>>,
+    identity: &'a (),
 }
 
 impl<T> Clone for Array<'_, T> {
@@ -63,9 +64,16 @@ fn slice_bound(index: i64, len: i64) -> i64 {
 impl<'a, T> Array<'a, T> {
     #[must_use]
     pub fn new(ctx: &Ctx<'a>, elements: BumpVec<'a, T>) -> Self {
+        let identity: &'a () = ctx.arena.alloc(());
         Self {
             cell: ctx.arena.alloc(RefCell::new(elements)),
+            identity,
         }
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> *const () {
+        std::ptr::from_ref(self.identity).cast::<()>()
     }
 
     #[must_use]
@@ -86,7 +94,14 @@ impl<'a, T> Array<'a, T> {
     where
         T: Clone,
     {
-        __ts_aot_array_from(ctx, self)
+        let elements = {
+            let source = self.cell.borrow();
+            BumpVec::from_iter_in(source.iter().cloned(), ctx.arena)
+        };
+        Self {
+            cell: ctx.arena.alloc(RefCell::new(elements)),
+            identity: self.identity,
+        }
     }
 
     #[must_use]
@@ -187,7 +202,7 @@ impl<'a, T> Array<'a, T> {
     }
 
     #[must_use]
-    pub fn has_key(&self, key: &JsString<'_>) -> bool {
+    pub fn has_key(&self, key: &JsString) -> bool {
         __ts_aot_array_has_key(self, key)
     }
 
@@ -198,7 +213,7 @@ impl<'a, T> Array<'a, T> {
     }
 
     #[must_use]
-    pub fn own_keys(&self, ctx: &Ctx<'a>, include_length: bool) -> Array<'a, JsString<'a>> {
+    pub fn own_keys(&self, ctx: &Ctx<'a>, include_length: bool) -> Array<'a, JsString> {
         __ts_aot_array_own_keys(ctx, self, include_length)
     }
 
@@ -233,7 +248,7 @@ impl<'a, T> Array<'a, T> {
     }
 
     #[must_use]
-    pub fn join_with<F>(&self, ctx: &Ctx<'a>, separator: &str, mut format: F) -> JsString<'a>
+    pub fn join_with<F>(&self, _ctx: &Ctx<'a>, separator: &str, mut format: F) -> JsString
     where
         F: FnMut(&T) -> String,
     {
@@ -242,7 +257,7 @@ impl<'a, T> Array<'a, T> {
             let parts: Vec<String> = source.iter().map(&mut format).collect();
             parts.join(separator)
         };
-        JsString::Valid(ctx.arena.alloc_str(&text))
+        JsString::from(text)
     }
 
     #[must_use]
@@ -274,9 +289,9 @@ impl<'a, T> Array<'a, T> {
     }
 }
 
-impl<'a> Array<'a, JsString<'a>> {
+impl<'a> Array<'a, JsString> {
     #[must_use]
-    pub fn from_string(ctx: &Ctx<'a>, text: &JsString<'_>) -> Self {
+    pub fn from_string(ctx: &Ctx<'a>, text: &JsString) -> Self {
         __ts_aot_array_from_string(ctx, text)
     }
 }
@@ -518,10 +533,10 @@ mod tests {
             assert!(a.has_index(2));
             assert!(!a.has_index(3));
             assert!(!a.has_index(-1));
-            assert!(a.has_key(&JsString::Valid("length")));
-            assert!(a.has_key(&JsString::Valid("1")));
-            assert!(!a.has_key(&JsString::Valid("3")));
-            assert!(!a.has_key(&JsString::Valid("name")));
+            assert!(a.has_key(&JsString::from("length")));
+            assert!(a.has_key(&JsString::from("1")));
+            assert!(!a.has_key(&JsString::from("3")));
+            assert!(!a.has_key(&JsString::from("name")));
         });
     }
 
@@ -541,10 +556,9 @@ mod tests {
             assert_eq!(concatenated.own_keys(ctx, true).len(), 5);
             let hole = Array::<i64>::hole(ctx);
             assert_eq!(hole.len(), 1);
-            let from_string: Array<'_, JsString<'_>> =
-                Array::from_string(ctx, &JsString::Valid("ab"));
+            let from_string: Array<'_, JsString> = Array::from_string(ctx, &JsString::from("ab"));
             assert_eq!(from_string.len(), 2);
-            assert_eq!(from_string.read(0), JsString::Valid("a"));
+            assert_eq!(from_string.read(0), JsString::from("a"));
         });
     }
 
@@ -554,7 +568,7 @@ mod tests {
         run_in_arena(&host, |ctx: &Ctx| {
             let a = Array::from_slice(ctx, &[1_i64, 2, 3]);
             let joined = a.join_with(ctx, "-", ToString::to_string);
-            assert_eq!(joined, JsString::Valid("1-2-3"));
+            assert_eq!(joined, JsString::from("1-2-3"));
             let empty = Array::<i64>::hole(ctx);
             assert_eq!(empty.get_or_default(5), 0);
         });

@@ -105,8 +105,8 @@ fn main() {
     assert!(!backend_compare_neg_string::cmp(&ctx, None, Some(1.0)));
     // The same for a string inner type.
     let s = Some(ts_aot_runtime::JsString::from("x"));
-    assert!(backend_compare_neg_string::cmpStr(&ctx, s, s));
-    assert!(!backend_compare_neg_string::cmpStr(&ctx, s, None));
+    assert!(backend_compare_neg_string::cmpStr(&ctx, s.clone(), s.clone()));
+    assert!(!backend_compare_neg_string::cmpStr(&ctx, s.clone(), None));
     assert!(backend_compare_neg_string::cmpStr(&ctx, None, None));
     println!("ok");
 }
@@ -120,6 +120,56 @@ fn main() {
     assert!(
         flat.contains("Option<f64>") && flat.contains("Option<ts_aot_runtime::JsString"),
         "the same-inner optionals stay `Option<T>`; got:\n{rust}"
+    );
+    check_generated_crate("backend_compare_neg_string", &rust);
+
+    let stdout = run_generated_crate("backend_compare_neg_string", &rust, MAIN);
+    assert!(stdout.contains("ok"), "got stdout:\n{stdout}");
+}
+
+#[test]
+fn optional_string_call_arguments_are_owned_at_generated_call_sites() {
+    const SOURCE: &str = "export function eq(a: string | null, b: string | null): boolean { return a === b; } \
+         export function twice(a: string | null): boolean { return eq(a, a); } \
+         export function both(a: string | null): boolean { let s = a; return eq(s, s); } \
+         export function one(a: string | null): boolean { return eq(a, null); }";
+    const MAIN: &str = r#"
+use ts_aot_runtime::{Bump, Ctx, Host, JsString};
+
+struct NoHost;
+impl Host for NoHost {}
+
+fn main() {
+    let host = NoHost;
+    let bump = Bump::new();
+    let ctx = Ctx { arena: &bump, host: &host };
+    let s = Some(JsString::from("x"));
+    assert!(backend_compare_neg_string::twice(&ctx, s.clone()));
+    assert!(backend_compare_neg_string::twice(&ctx, None));
+    assert!(backend_compare_neg_string::both(&ctx, s.clone()));
+    assert!(backend_compare_neg_string::both(&ctx, None));
+    assert!(!backend_compare_neg_string::one(&ctx, s.clone()));
+    assert!(backend_compare_neg_string::one(&ctx, None));
+    assert!(backend_compare_neg_string::eq(&ctx, s.clone(), s.clone()));
+    assert!(!backend_compare_neg_string::eq(
+        &ctx,
+        s.clone(),
+        Some(JsString::from("y"))
+    ));
+    assert!(!backend_compare_neg_string::eq(&ctx, None, s));
+    assert!(backend_compare_neg_string::eq(&ctx, None, None));
+    println!("ok");
+}
+"#;
+    let rust = rust_of(SOURCE);
+    let flat = norm(&rust);
+    assert!(
+        flat.contains("returneq(__ctx,a.clone(),a.clone())"),
+        "a forwarded optional string parameter must be cloned for each use; got:\n{rust}"
+    );
+    assert!(
+        flat.contains("returneq(__ctx,s.clone(),s.clone())"),
+        "a copied optional string local must be cloned for each use; got:\n{rust}"
     );
     check_generated_crate("backend_compare_neg_string", &rust);
 
@@ -240,6 +290,7 @@ fn main() {
             &ctx,
             backend_compare_neg_string::Box {
                 v: ::std::rc::Rc::new(::core::cell::RefCell::new(7)),
+                __ts_aot_identity: ::std::rc::Rc::new(()),
             },
         ),
         -7.0
@@ -277,7 +328,7 @@ fn main() {
     // undefined (one `Option::None` here).
     let hello = Some(ts_aot_runtime::JsString::from("hello"));
     assert_eq!(
-        backend_compare_neg_string::idx(&ctx, hello, 1.0).map(|c| c.to_string_lossy()),
+        backend_compare_neg_string::idx(&ctx, hello, 1.0).map(|c| c.to_std_string_lossy()),
         Some("e".to_owned())
     );
     assert_eq!(backend_compare_neg_string::idx(&ctx, None, 1.0), None);

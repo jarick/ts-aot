@@ -21,6 +21,8 @@ pub enum RuntimeFeature {
     TypedArray,
     Generator,
     WeakMap,
+    WeakSet,
+    WeakRef,
 }
 
 impl RuntimeFeature {
@@ -44,6 +46,8 @@ impl RuntimeFeature {
             Self::TypedArray => "typed_array",
             Self::Generator => "generator",
             Self::WeakMap => "weak_map",
+            Self::WeakSet => "weak_set",
+            Self::WeakRef => "weak_ref",
         }
     }
 }
@@ -91,6 +95,7 @@ fn features_for(op: RuntimeOp) -> &'static [RuntimeFeature] {
     use RuntimeFeature::{
         Array, ArrayBuffer, BigInt, Console, Date, Generator, HostIo, Json, Map, Math, Promise,
         Result as ResultFeat, Scheduler, String as StringFeat, Symbol, TypedArray, WeakMap,
+        WeakRef, WeakSet,
     };
     match op {
         RuntimeOp::StringConcat
@@ -98,8 +103,18 @@ fn features_for(op: RuntimeOp) -> &'static [RuntimeFeature] {
         | RuntimeOp::StringLen
         | RuntimeOp::StringIndexOf
         | RuntimeOp::StringCharAt
+        | RuntimeOp::StringCharCodeAt
+        | RuntimeOp::StringCodePointAt
+        | RuntimeOp::StringSubstring
+        | RuntimeOp::StringSlice
+        | RuntimeOp::StringNormalize
+        | RuntimeOp::StringToUpperCase
+        | RuntimeOp::StringToLowerCase
+        | RuntimeOp::StringToLocaleUpperCase
+        | RuntimeOp::StringToLocaleLowerCase
         | RuntimeOp::StringFromCharCode
-        | RuntimeOp::StringFromCodePoint => &[StringFeat],
+        | RuntimeOp::StringFromCodePoint
+        | RuntimeOp::StringToNumber => &[StringFeat],
         RuntimeOp::ArrayCreate
         | RuntimeOp::ArrayCreateWithLen
         | RuntimeOp::ArrayGet
@@ -189,6 +204,7 @@ fn features_for(op: RuntimeOp) -> &'static [RuntimeFeature] {
         | RuntimeOp::JsonStringifyString => &[Json],
         RuntimeOp::SymbolNew | RuntimeOp::SymbolFor | RuntimeOp::SymbolKeyFor => &[Symbol],
         RuntimeOp::BigIntNew
+        | RuntimeOp::BigIntFromNumber
         | RuntimeOp::BigIntAdd
         | RuntimeOp::BigIntSub
         | RuntimeOp::BigIntMul
@@ -209,7 +225,10 @@ fn features_for(op: RuntimeOp) -> &'static [RuntimeFeature] {
         | RuntimeOp::BigIntEq
         | RuntimeOp::BigIntNeq
         | RuntimeOp::BigIntToString
-        | RuntimeOp::BigIntToNumber => &[BigInt],
+        | RuntimeOp::BigIntToNumber
+        | RuntimeOp::BigIntAsIntN
+        | RuntimeOp::BigIntAsUintN
+        | RuntimeOp::BigIntInvalidBits => &[BigInt],
         RuntimeOp::ArrayBufferNew | RuntimeOp::ArrayBufferSlice => &[ArrayBuffer],
         RuntimeOp::TypedArrayNew => &[TypedArray],
         RuntimeOp::WeakMapNew
@@ -218,6 +237,11 @@ fn features_for(op: RuntimeOp) -> &'static [RuntimeFeature] {
         | RuntimeOp::WeakMapHas
         | RuntimeOp::WeakMapDelete
         | RuntimeOp::WeakMapClear => &[WeakMap],
+        RuntimeOp::WeakSetNew
+        | RuntimeOp::WeakSetAdd
+        | RuntimeOp::WeakSetHas
+        | RuntimeOp::WeakSetDelete => &[WeakSet],
+        RuntimeOp::WeakRefNew | RuntimeOp::WeakRefDeref => &[WeakRef],
         RuntimeOp::NumberToString
         | RuntimeOp::NumberToFixed
         | RuntimeOp::NumberToExponential

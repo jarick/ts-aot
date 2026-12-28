@@ -293,7 +293,7 @@ pub(crate) fn is_supported_weakmap_key(key: TypeId, types: &TypeTable) -> bool {
     if key.raw() == 0 {
         return true;
     }
-    matches!(types.resolve(key), Some(Type::Struct { .. }))
+    crate::hir_to_mir::convert_expr::util::is_weak_object_type(key, types)
 }
 
 fn is_supported_weakmap_value(value: TypeId, types: &TypeTable) -> bool {

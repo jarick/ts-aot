@@ -52,7 +52,13 @@ pub(super) fn emit_runtime_call(
         | RuntimeOp::WeakMapSet
         | RuntimeOp::WeakMapHas
         | RuntimeOp::WeakMapDelete
-        | RuntimeOp::WeakMapClear => self::collections::emit_collections_runtime_call(
+        | RuntimeOp::WeakMapClear
+        | RuntimeOp::WeakSetNew
+        | RuntimeOp::WeakSetAdd
+        | RuntimeOp::WeakSetHas
+        | RuntimeOp::WeakSetDelete
+        | RuntimeOp::WeakRefNew
+        | RuntimeOp::WeakRefDeref => self::collections::emit_collections_runtime_call(
             op, args, ty, target_ty, ctx, emit_env, body_ctx,
         ),
         RuntimeOp::JsonParseString
@@ -62,6 +68,16 @@ pub(super) fn emit_runtime_call(
         | RuntimeOp::StringLen
         | RuntimeOp::StringIndexOf
         | RuntimeOp::StringCharAt
+        | RuntimeOp::StringCharCodeAt
+        | RuntimeOp::StringCodePointAt
+        | RuntimeOp::StringToNumber
+        | RuntimeOp::StringSubstring
+        | RuntimeOp::StringSlice
+        | RuntimeOp::StringNormalize
+        | RuntimeOp::StringToUpperCase
+        | RuntimeOp::StringToLowerCase
+        | RuntimeOp::StringToLocaleUpperCase
+        | RuntimeOp::StringToLocaleLowerCase
         | RuntimeOp::ArrayFromString
         | RuntimeOp::HostConsoleLog
         | RuntimeOp::SymbolFor
@@ -82,6 +98,7 @@ pub(super) fn emit_runtime_call(
         | RuntimeOp::NumberToExponential
         | RuntimeOp::NumberToPrecision
         | RuntimeOp::BigIntNew
+        | RuntimeOp::BigIntFromNumber
         | RuntimeOp::BigIntAdd
         | RuntimeOp::BigIntSub
         | RuntimeOp::BigIntMul
@@ -98,7 +115,10 @@ pub(super) fn emit_runtime_call(
         | RuntimeOp::BigIntGt
         | RuntimeOp::BigIntGe
         | RuntimeOp::BigIntEq
-        | RuntimeOp::BigIntNeq => self::numbers::emit_numbers_runtime_call(
+        | RuntimeOp::BigIntNeq
+        | RuntimeOp::BigIntAsIntN
+        | RuntimeOp::BigIntAsUintN
+        | RuntimeOp::BigIntInvalidBits => self::numbers::emit_numbers_runtime_call(
             op, args, ty, target_ty, ctx, emit_env, body_ctx,
         ),
         RuntimeOp::ArrayIsArray

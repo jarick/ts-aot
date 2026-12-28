@@ -63,8 +63,8 @@ fn a_bitwise_result_composes_with_the_surrounding_numeric_context() {
     assert_eq!(bitwise_context::nested(&ctx), 3.0_f64);
     assert_eq!(bitwise_context::callArgument(&ctx), 1.0_f64);
     assert_eq!(bitwise_context::arrayElement(&ctx), 1.0_f64);
-    assert_eq!(bitwise_context::template(&ctx).to_string_lossy(), "v=1");
-    assert_eq!(bitwise_context::concat(&ctx).to_string_lossy(), "v=1");
+    assert_eq!(bitwise_context::template(&ctx).to_std_string_lossy(), "v=1");
+    assert_eq!(bitwise_context::concat(&ctx).to_std_string_lossy(), "v=1");
     assert_eq!(bitwise_context::compound(&ctx), 1.0_f64);
     assert_eq!(bitwise_context::negated(&ctx), -1.0_f64);
     assert_eq!(bitwise_context::ternary(&ctx, true), 0.5_f64);

@@ -297,7 +297,7 @@ pub fn __ts_aot_date_new_from_ms(ms: i64) -> i64 {
 
 #[must_use]
 pub fn __ts_aot_date_parse(s: &JsString) -> i64 {
-    parse_iso8601_to_ms(&s.to_string_lossy()).unwrap_or(INVALID_DATE_MS)
+    parse_iso8601_to_ms(&s.to_std_string_lossy()).unwrap_or(INVALID_DATE_MS)
 }
 
 #[must_use]
@@ -371,11 +371,11 @@ pub fn __ts_aot_date_get_milliseconds(ms: i64) -> i64 {
 }
 
 #[must_use]
-pub fn __ts_aot_date_to_iso_string<'a>(ctx: &Ctx<'a>, ms: i64) -> JsString<'a> {
+pub fn __ts_aot_date_to_iso_string(_ctx: &Ctx<'_>, ms: i64) -> JsString {
     if ms == INVALID_DATE_MS {
-        return JsString::Valid("");
+        return JsString::from("");
     }
-    JsString::Valid(ctx.arena.alloc_str(&format_iso(ms)))
+    JsString::from(format_iso(ms))
 }
 
 #[must_use]

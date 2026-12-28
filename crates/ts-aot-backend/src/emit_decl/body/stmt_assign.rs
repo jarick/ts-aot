@@ -15,7 +15,7 @@ use crate::error::BackendError;
 use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 use ts_aot_core::{Type, TypeId};
-use ts_aot_ir_mir::{MirDecl, MirExpr, MirPlace, MirStmt};
+use ts_aot_ir_mir::{MirExpr, MirPlace, MirStmt};
 
 pub(super) fn shared_write_capture(
     value: &MirExpr,
@@ -52,15 +52,10 @@ fn struct_identity_field(
     let struct_id = emit_env
         .types
         .struct_id(body_ctx.local_ty(id).or_else(|| body_ctx.capture_ty(id))?)?;
-    let field = emit_env
-        .program
-        .declarations
-        .iter()
-        .find_map(|decl| match decl {
-            MirDecl::Struct(s) if s.id == struct_id => s.fields.first(),
-            _ => None,
-        })?;
-    Some(ctx.struct_field_ident(struct_id, field.id))
+    if !ctx.struct_has_fields(struct_id) {
+        return None;
+    }
+    Some(ctx.struct_identity_ident(struct_id))
 }
 
 fn struct_field_identity(
@@ -242,7 +237,7 @@ pub(super) fn emit_assign_stmt(
             ) {
                 optional_coerce(value, coerced, target_ty, ctx, emit_env, body_ctx, true)?
             } else {
-                quote!(#coerced.to_string_lossy())
+                quote!(#coerced.to_std_string_lossy())
             }
         }
         MirPlace::Global(name) => {

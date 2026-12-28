@@ -67,7 +67,7 @@ fn node_ts(label: &str, source: &str) -> String {
 
 fn main_source(package: &str, string_result: bool) -> String {
     let print = if string_result {
-        format!("println!(\"{{}}\", {package}::got(&ctx).to_string_lossy());")
+        format!("println!(\"{{}}\", {package}::got(&ctx).to_std_string_lossy());")
     } else {
         format!("println!(\"{{}}\", {package}::got(&ctx));")
     };

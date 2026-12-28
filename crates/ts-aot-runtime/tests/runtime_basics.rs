@@ -16,7 +16,7 @@ use ts_aot_runtime::{
     __ts_aot_typeof_null, __ts_aot_typeof_unit, Ctx, Host, JsString, TsArrayMarker, run_in_arena,
 };
 
-fn js(s: &str) -> JsString<'_> {
+fn js(s: &str) -> JsString {
     JsString::from(s)
 }
 
@@ -26,42 +26,34 @@ fn with_ctx<R>(f: impl for<'a> FnOnce(&Ctx<'a>) -> R) -> R {
     run_in_arena(&H, f)
 }
 
-fn leak(s: JsString<'_>) -> JsString<'static> {
-    match s {
-        JsString::Valid(t) => JsString::Valid(Box::leak(t.to_owned().into_boxed_str())),
-        JsString::Raw(u) => JsString::Raw(Box::leak(u.to_owned().into_boxed_slice())),
-    }
+fn from_units(v: Vec<u16>) -> JsString {
+    JsString::from(&v[..])
 }
 
-fn from_units(v: Vec<u16>) -> JsString<'static> {
-    JsString::Raw(Box::leak(v.into_boxed_slice()))
-}
-
-fn array_from_string(s: &JsString<'_>) -> Vec<JsString<'static>> {
+fn array_from_string(s: &JsString) -> Vec<JsString> {
     with_ctx(|ctx| {
         __ts_aot_array_from_string(ctx, s)
             .contents()
             .iter()
-            .copied()
-            .map(leak)
+            .cloned()
             .collect()
     })
 }
 
-fn char_at(s: &JsString<'_>, i: i64) -> JsString<'static> {
-    with_ctx(|ctx| leak(__ts_aot_string_char_at(ctx, s, i)))
+fn char_at(s: &JsString, i: i64) -> JsString {
+    with_ctx(|ctx| __ts_aot_string_char_at(ctx, s, i))
 }
 
-fn substring_utf16(s: &JsString<'_>, a: i64, b: i64) -> JsString<'static> {
-    with_ctx(|ctx| leak(__ts_aot_string_substring_utf16(ctx, s, a, b)))
+fn substring_utf16(s: &JsString, a: i64, b: i64) -> JsString {
+    with_ctx(|ctx| __ts_aot_string_substring_utf16(ctx, s, a, b))
 }
 
-fn from_char_code(codes: &[i64]) -> JsString<'static> {
-    with_ctx(|ctx| leak(__ts_aot_string_from_char_code(ctx, codes)))
+fn from_char_code(codes: &[i64]) -> JsString {
+    with_ctx(|ctx| __ts_aot_string_from_char_code(ctx, codes))
 }
 
-fn from_code_point(points: &[i64]) -> JsString<'static> {
-    with_ctx(|ctx| leak(__ts_aot_string_from_code_point(ctx, points)))
+fn from_code_point(points: &[i64]) -> JsString {
+    with_ctx(|ctx| __ts_aot_string_from_code_point(ctx, points))
 }
 
 fn assert_f64_exact(actual: f64, expected: f64) {
@@ -762,22 +754,22 @@ fn runtime_string_from_char_code_preserves_lone_surrogates_as_raw_units() {
 }
 
 #[test]
-fn runtime_jsstring_to_string_lossy_returns_inner_string_for_valid() {
-    assert_eq!(js("hello").to_string_lossy(), "hello");
-    assert_eq!(js("").to_string_lossy(), "");
-    assert_eq!(js("😀").to_string_lossy(), "😀");
+fn runtime_jsstring_to_std_string_lossy_returns_inner_string_for_valid() {
+    assert_eq!(js("hello").to_std_string_lossy(), "hello");
+    assert_eq!(js("").to_std_string_lossy(), "");
+    assert_eq!(js("😀").to_std_string_lossy(), "😀");
 }
 
 #[test]
-fn runtime_jsstring_to_string_lossy_decodes_raw_via_from_utf16_lossy() {
+fn runtime_jsstring_to_std_string_lossy_decodes_raw_via_from_utf16_lossy() {
     let raw_valid_pair = from_units(vec![0xD83D, 0xDE00]);
-    assert_eq!(raw_valid_pair.to_string_lossy(), "\u{1F600}");
+    assert_eq!(raw_valid_pair.to_std_string_lossy(), "\u{1F600}");
     let raw_lone_high = from_units(vec![0xD83D]);
-    assert_eq!(raw_lone_high.to_string_lossy(), "\u{FFFD}");
+    assert_eq!(raw_lone_high.to_std_string_lossy(), "\u{FFFD}");
     let raw_lone_low = from_units(vec![0xDE00]);
-    assert_eq!(raw_lone_low.to_string_lossy(), "\u{FFFD}");
+    assert_eq!(raw_lone_low.to_std_string_lossy(), "\u{FFFD}");
     let raw_bmp = from_units(vec![u16::from(b'a'), u16::from(b'b')]);
-    assert_eq!(raw_bmp.to_string_lossy(), "ab");
+    assert_eq!(raw_bmp.to_std_string_lossy(), "ab");
 }
 
 #[test]
@@ -898,8 +890,12 @@ fn runtime_string_index_of_and_char_at_compose_on_non_ascii() {
         let haystack = js("é=value\u{1F600}");
         let eq_idx = __ts_aot_string_index_of(&haystack, &js("="), 0);
         assert_eq!(eq_idx, 1);
-        let value =
-            __ts_aot_string_substring_utf16(ctx, &haystack, eq_idx + 1, haystack.len_code_units());
+        let value = __ts_aot_string_substring_utf16(
+            ctx,
+            &haystack,
+            eq_idx + 1,
+            i64::try_from(haystack.len()).expect("test string length fits in i64"),
+        );
         assert_eq!(value, js("value\u{1F600}"));
         let emoji_idx = __ts_aot_string_index_of(&value, &js("\u{1F600}"), 0);
         assert_eq!(emoji_idx, 5);

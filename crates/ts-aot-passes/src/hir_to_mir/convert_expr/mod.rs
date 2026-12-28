@@ -30,6 +30,7 @@ mod symbol_dispatch;
 mod template;
 mod typed_array_dispatch;
 pub(super) mod util;
+mod weak_builtins_dispatch;
 pub(crate) mod weakmap_dispatch;
 
 pub(super) const ARRAY_INDEX_DIAG: &str = "E0424";

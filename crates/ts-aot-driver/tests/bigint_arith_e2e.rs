@@ -136,19 +136,18 @@ fn bigint_constructor_from_string_emits_bigint_new_runtime() {
 }
 
 #[test]
-fn bigint_constructor_from_int_emits_p0005_diagnostic() {
+fn bigint_constructor_from_number_emits_bigint_from_number_runtime() {
     let out = compile_mir("function f(n: i64): bigint { return BigInt(n); }");
     assert!(
-        out.diagnostics.iter().any(|d| d.code.as_str() == "P0005"),
-        "BigInt(i64) must emit a P0005 diagnostic (number arg currently unsupported); \
-         got: {:?}",
+        !out.diagnostics.iter().any(|d| d.code.as_str() == "P0005"),
+        "BigInt(i64) must be supported; got: {:?}",
         out.diagnostics
     );
-    let diag_codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
-    assert!(
-        diag_codes.contains(&"P0005"),
-        "expected P0005 for BigInt(i64) unsupported, got codes: {diag_codes:?}"
+    let normalized = normalize_rust(
+        &out.mir_text
+            .expect("emit-mir must populate mir_text for bigint e2e"),
     );
+    assert_runtime_call(&normalized, "bigint_from_number", "BigInt(n) on a number");
 }
 
 #[test]

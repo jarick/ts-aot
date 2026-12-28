@@ -165,7 +165,7 @@ fn a_string_default_gives_the_parameter_the_string_type() {
     let rust = rust_of(SOURCE);
     let norm: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("x:Option<ts_aot_runtime::JsString<'a>>)"),
+        norm.contains("x:Option<ts_aot_runtime::JsString>)"),
         "`x = \"s\"` must infer the string type; got:\n{rust}"
     );
     check_generated_crate("param_infer_default_str", &rust);
@@ -727,7 +727,7 @@ fn main() {
     let host = NoHost;
     let bump = Bump::new();
     let ctx = Ctx { arena: &bump, host: &host };
-    println!(\"f={}\", param_infer_call_through::f(&ctx).to_string_lossy());
+    println!(\"f={}\", param_infer_call_through::f(&ctx).to_std_string_lossy());
 }
 ";
     let rust = rust_of(SOURCE);

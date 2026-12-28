@@ -213,12 +213,10 @@ pub(super) fn emit_global_access(
         };
         match kind {
             DurableGlobal::OptionalString => quote!(
-                #base.as_ref().map(|__s| ts_aot_runtime::JsString::Valid(
-                    __ctx.arena.alloc_str(__s.as_str())
-                ))
+                #base.as_ref().map(|__s| ts_aot_runtime::JsString::from(__s.as_str()))
             ),
             DurableGlobal::String => {
-                quote!(ts_aot_runtime::JsString::Valid(__ctx.arena.alloc_str(#base.as_str())))
+                quote!(ts_aot_runtime::JsString::from(#base.as_str()))
             }
         }
     } else if is_owned_global(name, ctx, emit_env) {

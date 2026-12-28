@@ -183,7 +183,7 @@ fn string_prototype_index_of_matches_node() {
         "rd66_str::variableReceiver(&ctx)",
         "rd66_str::inferredLocal(&ctx)",
         "rd66_str::arrayElementInferred(&ctx)",
-        "rd66_str::inferredCharAt(&ctx).to_string_lossy()",
+        "rd66_str::inferredCharAt(&ctx).to_std_string_lossy()",
         "rd66_str::parameterised(&ctx, ts_aot_runtime::JsString::from(\"abcabc\"), 2.0)",
         "rd66_str::parameterised(&ctx, ts_aot_runtime::JsString::from(\"abcabc\"), -1.0)",
         "rd66_str::parameterised(&ctx, ts_aot_runtime::JsString::from(\"abcabc\"), 1.5)",
@@ -371,6 +371,7 @@ fn ternary_struct_branches_match_node() {
         body,
         "        v: ::std::rc::Rc::new(::core::cell::RefCell::new(3.0)),"
     );
+    let _ = writeln!(body, "        __ts_aot_identity: ::std::rc::Rc::new(()),");
     let _ = writeln!(body, "    }});");
     let _ = writeln!(body, "    let none: Option<rd66_tern::N__I> = None;");
     let _ = writeln!(body, "    for c in [true, false] {{");

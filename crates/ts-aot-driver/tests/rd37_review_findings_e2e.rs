@@ -110,7 +110,7 @@ fn integer_arithmetic_is_computed_in_the_javascript_number_domain() {
     assert_eq!(rd37_i64arith::callId(&ctx, 2, 3), 5);
     assert_eq!(rd37_i64arith::arr(&ctx, 2, 3).read(0), 5);
     assert_eq!(
-        rd37_i64arith::strCat(&ctx, 2, 3).to_string_lossy().to_string(),
+        rd37_i64arith::strCat(&ctx, 2, 3).to_std_string_lossy().to_string(),
         "5"
     );
     assert_eq!(rd37_i64arith::smallAdd(&ctx), 6.0_f64);

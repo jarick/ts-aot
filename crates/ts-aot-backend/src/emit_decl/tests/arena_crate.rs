@@ -188,7 +188,7 @@ fn generated_arena_crate_passes_cargo_check() {
         .to_string();
     let compact: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        compact.contains("ts_aot_runtime::Array<'a,ts_aot_runtime::JsString<'a>>"),
+        compact.contains("ts_aot_runtime::Array<'a,ts_aot_runtime::JsString>"),
         "a `string[]` array type must be qualified through the runtime crate with its element \
          type, so consumers need no direct bumpalo dependency; got:\n{rust}"
     );

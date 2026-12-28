@@ -302,7 +302,7 @@ fn main() {
     ));
     assert!(!compatible_cmp::same(
         &ctx,
-        ::core::option::Option::None::<JsString<'_>>,
+        ::core::option::Option::None::<JsString>,
         text.clone()
     ));
     assert!(compatible_cmp::isZero(&ctx, some(0.0)));
@@ -315,7 +315,7 @@ fn main() {
     ));
     assert!(!compatible_cmp::lit(
         &ctx,
-        ::core::option::Option::None::<JsString<'_>>
+        ::core::option::Option::None::<JsString>
     ));
     assert!(compatible_cmp::flag(&ctx, ::core::option::Option::Some(true)));
     assert!(!compatible_cmp::flag(&ctx, ::core::option::Option::None::<bool>));
@@ -411,6 +411,7 @@ fn main() {
     assert_eq!(existing_logical::bothOpt(&ctx, some(2.0), some(3.0)), some(2.0));
     let c = existing_logical::C {
         f: ::std::rc::Rc::new(::core::cell::RefCell::new(3.0)),
+        __ts_aot_identity: ::std::rc::Rc::new(()),
     };
     assert_eq!(existing_logical::field(&ctx, none, c.clone()), 3.0);
     assert_eq!(existing_logical::field(&ctx, some(0.0), c.clone()), 3.0);

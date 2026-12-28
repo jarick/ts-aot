@@ -1,13 +1,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use ts_aot_runtime::{
-    __ts_aot_await, __ts_aot_dynamic_import, __ts_aot_module_register, __ts_aot_promise_all,
-    __ts_aot_promise_all_settled, __ts_aot_promise_any, __ts_aot_promise_catch,
-    __ts_aot_promise_catch_value, __ts_aot_promise_create, __ts_aot_promise_finally,
-    __ts_aot_promise_finally_value, __ts_aot_promise_race, __ts_aot_promise_reject,
-    __ts_aot_promise_reject_value, __ts_aot_promise_resolve, __ts_aot_promise_resolve_value,
-    __ts_aot_promise_then, __ts_aot_promise_then_value, __ts_aot_runtime_run, AggregateError,
-    Promise,
+    __ts_aot_await, __ts_aot_await_value, __ts_aot_dynamic_import, __ts_aot_module_register,
+    __ts_aot_promise_all, __ts_aot_promise_all_settled, __ts_aot_promise_any,
+    __ts_aot_promise_catch, __ts_aot_promise_catch_value, __ts_aot_promise_create,
+    __ts_aot_promise_finally, __ts_aot_promise_finally_value, __ts_aot_promise_race,
+    __ts_aot_promise_reject, __ts_aot_promise_reject_value, __ts_aot_promise_resolve,
+    __ts_aot_promise_resolve_value, __ts_aot_promise_then, __ts_aot_promise_then_value,
+    __ts_aot_runtime_run, AggregateError, CaughtValue, Promise,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,7 +42,7 @@ fn promise_then_on_resolved_fires_callback_via_microtask() {
     let captured_clone = Rc::clone(&captured);
     __ts_aot_promise_then(
         &p,
-        Box::new(move |r: Result<i64, String>| {
+        Box::new(move |r: Result<i64, CaughtValue>| {
             if let Ok(v) = r {
                 *captured_clone.borrow_mut() = Some(v);
             }
@@ -65,7 +65,7 @@ fn promise_then_on_pending_queues_callback_for_resolve() {
     let captured_clone = Rc::clone(&captured);
     __ts_aot_promise_then(
         &p,
-        Box::new(move |r: Result<String, String>| {
+        Box::new(move |r: Result<String, CaughtValue>| {
             if let Ok(v) = r {
                 *captured_clone.borrow_mut() = Some(v);
             }
@@ -84,24 +84,40 @@ fn promise_reject_transitions_to_rejected_and_await_returns_err() {
     __ts_aot_promise_reject(&p, "boom".to_owned());
     let result = block(__ts_aot_await(&p));
     let err = result.expect_err("await on rejected promise must return Err");
-    assert!(err.contains("boom"), "Err must carry reason, got: {err}");
+    assert!(
+        err.to_string().contains("boom"),
+        "Err must carry reason, got: {err}"
+    );
+}
+
+#[test]
+fn await_value_reject_preserves_the_caught_value_payload() {
+    let p: Promise<i64> = __ts_aot_promise_create();
+    __ts_aot_promise_reject(&p, 42_i64);
+    let result =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| __ts_aot_await_value(&p)));
+    let payload = result.expect_err("await_value must unwind on a rejected promise");
+    let caught = payload
+        .downcast_ref::<CaughtValue>()
+        .expect("the unwind payload must be the original CaughtValue");
+    assert_eq!(caught, &CaughtValue::Number(42.0));
 }
 
 #[test]
 fn promise_reject_then_fires_callback_with_reason() {
     let p: Promise<i64> = __ts_aot_promise_create();
-    let captured: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let captured: Rc<RefCell<Option<CaughtValue>>> = Rc::new(RefCell::new(None));
     let captured_clone = Rc::clone(&captured);
     __ts_aot_promise_then(
         &p,
-        Box::new(move |r: Result<i64, String>| {
+        Box::new(move |r: Result<i64, CaughtValue>| {
             *captured_clone.borrow_mut() = r.err();
         }),
     );
     __ts_aot_promise_reject(&p, "nope".to_owned());
     let result = block(__ts_aot_await(&p));
     assert!(result.is_err());
-    assert_eq!(captured.borrow().as_deref(), Some("nope"));
+    assert_eq!(captured.borrow().as_ref(), Some(&CaughtValue::from("nope")));
 }
 
 #[test]
@@ -111,7 +127,10 @@ fn promise_resolve_after_reject_is_no_op() {
     __ts_aot_promise_resolve(&p, "second".to_owned());
     let result = block(__ts_aot_await(&p));
     let err = result.expect_err("first reject must win, second resolve is no-op");
-    assert!(err.contains("first"), "first reject must win, got: {err}");
+    assert!(
+        err.to_string().contains("first"),
+        "first reject must win, got: {err}"
+    );
 }
 
 #[test]
@@ -171,7 +190,9 @@ fn dynamic_import_unknown_specifier_rejects_promise() {
     let p: Promise<ModAlpha> = __ts_aot_dynamic_import("nonexistent.ts");
     let result = block(__ts_aot_await(&p));
     let err = result.expect_err("await on missing-module promise must return Err");
-    assert!(err.contains("nonexistent.ts") && err.contains("not registered"));
+    assert!(
+        err.to_string().contains("nonexistent.ts") && err.to_string().contains("not registered")
+    );
 }
 
 #[test]
@@ -198,7 +219,7 @@ fn dynamic_import_wrong_type_rejects_promise() {
     let p: Promise<String> = __ts_aot_dynamic_import("./fixtures/beta.ts");
     let result = block(__ts_aot_await(&p));
     let err = result.expect_err("wrong-type await must return Err");
-    assert!(err.contains("beta.ts") && err.contains("does not match"));
+    assert!(err.to_string().contains("beta.ts") && err.to_string().contains("does not match"));
 }
 
 #[test]
@@ -224,7 +245,10 @@ fn promise_all_rejects_on_first_rejection() {
     let combined = __ts_aot_promise_all(vec![p1, p2, p3]);
     let result = block(__ts_aot_await(&combined));
     let err = result.expect_err("await on rejected promise must return Err");
-    assert!(err.contains("p2-failed"), "expected p2 failure, got: {err}");
+    assert!(
+        err.to_string().contains("p2-failed"),
+        "expected p2 failure, got: {err}"
+    );
 }
 
 #[test]
@@ -259,7 +283,7 @@ fn promise_all_settled_collects_fulfilled_and_rejected_results() {
     assert_eq!(result[0].reason, None);
     assert_eq!(result[1].status, "rejected");
     assert_eq!(result[1].value, None);
-    assert_eq!(result[1].reason.as_deref(), Some("boom"));
+    assert_eq!(result[1].reason.as_ref(), Some(&CaughtValue::from("boom")));
     assert_eq!(result[2].status, "fulfilled");
     assert_eq!(result[2].value, Some(30));
     assert_eq!(result[2].reason, None);
@@ -289,12 +313,12 @@ fn promise_any_rejects_with_aggregate_error_when_every_input_rejects() {
     let err =
         block(__ts_aot_await(&any)).expect_err("Promise.any of all-rejected inputs must reject");
     assert!(
-        err.contains("AggregateError"),
+        err.to_string().contains("AggregateError"),
         "all-rejected Promise.any must surface AggregateError; got: {err}"
     );
     for reason in ["first-fail", "second-fail", "third-fail"] {
         assert!(
-            err.contains(reason),
+            err.to_string().contains(reason),
             "AggregateError must include rejection reason `{reason}`; got: {err}"
         );
     }
@@ -312,7 +336,10 @@ fn promise_catch_invokes_handler_on_rejection_only() {
         });
     }
     flush_microtasks();
-    assert_eq!(captured.borrow().as_deref(), Some("rejected"));
+    assert_eq!(
+        captured.borrow().as_ref(),
+        Some(&CaughtValue::from("rejected"))
+    );
 }
 
 #[test]
@@ -373,7 +400,10 @@ fn promise_reject_value_returns_rejected_promise_with_reason() {
     let p: Promise<i64> = __ts_aot_promise_reject_value("nope".to_owned());
     let result = block(__ts_aot_await(&p));
     let err = result.expect_err("await on rejected promise must return Err");
-    assert!(err.contains("nope"), "Err must carry reason, got: {err}");
+    assert!(
+        err.to_string().contains("nope"),
+        "Err must carry reason, got: {err}"
+    );
 }
 
 #[test]
@@ -407,7 +437,7 @@ fn microtask_runs_then_callback_after_sync_code() {
     let order_for_then = Rc::clone(&order);
     __ts_aot_promise_then(
         &p,
-        Box::new(move |_r: Result<i64, String>| {
+        Box::new(move |_r: Result<i64, CaughtValue>| {
             order_for_then.borrow_mut().push("then");
         }),
     );
@@ -447,7 +477,7 @@ fn promise_then_value_changes_fulfilled_type_number_to_string() {
     let mapped: Promise<String> =
         __ts_aot_promise_then_value(&p, move |v: i64| -> String { v.to_string() });
     __ts_aot_promise_resolve(&p, 42);
-    let result: Result<String, String> = block(__ts_aot_await(&mapped));
+    let result: Result<String, CaughtValue> = block(__ts_aot_await(&mapped));
     assert_eq!(
         result.unwrap(),
         "42",
@@ -482,7 +512,7 @@ fn promise_catch_value_invokes_named_handler_only_on_rejection() {
     {
         let invoked = Rc::clone(&invoked);
         let p: Promise<i64> = __ts_aot_promise_create();
-        __ts_aot_promise_catch_value(&p, move |_e: String| -> i64 {
+        __ts_aot_promise_catch_value(&p, move |_e: CaughtValue| -> i64 {
             *invoked.borrow_mut() = true;
             0
         });
@@ -497,18 +527,21 @@ fn promise_catch_value_invokes_named_handler_only_on_rejection() {
 
 #[test]
 fn promise_catch_value_runs_handler_on_rejection() {
-    let captured: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let captured: Rc<RefCell<Option<CaughtValue>>> = Rc::new(RefCell::new(None));
     {
         let captured = Rc::clone(&captured);
         let p: Promise<i64> = __ts_aot_promise_create();
-        __ts_aot_promise_catch_value(&p, move |e: String| -> i64 {
+        __ts_aot_promise_catch_value(&p, move |e: CaughtValue| -> i64 {
             *captured.borrow_mut() = Some(e);
             0
         });
         __ts_aot_promise_reject(&p, "captured-error".to_owned());
     }
     flush_microtasks();
-    assert_eq!(captured.borrow().as_deref(), Some("captured-error"));
+    assert_eq!(
+        captured.borrow().as_ref(),
+        Some(&CaughtValue::from("captured-error"))
+    );
 }
 
 #[test]
@@ -552,7 +585,7 @@ fn microtask_chains_run_in_order() {
     let order_c1 = Rc::clone(&order);
     __ts_aot_promise_then(
         &p1,
-        Box::new(move |_r: Result<i64, String>| {
+        Box::new(move |_r: Result<i64, CaughtValue>| {
             order_c1.borrow_mut().push(1);
             __ts_aot_promise_resolve(&p2_for_resolve, 2);
         }),
@@ -560,7 +593,7 @@ fn microtask_chains_run_in_order() {
     let order_c2 = Rc::clone(&order);
     __ts_aot_promise_then(
         &p2,
-        Box::new(move |_r: Result<i64, String>| {
+        Box::new(move |_r: Result<i64, CaughtValue>| {
             order_c2.borrow_mut().push(2);
         }),
     );

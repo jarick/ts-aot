@@ -78,6 +78,53 @@ pub(super) fn emit_owned_value(
     }
 }
 
+fn type_is_copy_value(ty: TypeId, types: &TypeTable) -> bool {
+    match types.resolve(ty) {
+        Some(
+            Type::Void
+            | Type::Null
+            | Type::Error
+            | Type::Bool
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Date
+            | Type::Symbol
+            | Type::Array { .. }
+            | Type::Union { .. }
+            | Type::Intersection { .. }
+            | Type::Tuple { .. },
+        ) => true,
+        Some(Type::Optional { inner, .. }) => type_is_copy_value(*inner, types),
+        Some(Type::Result { ok, err }) => {
+            type_is_copy_value(*ok, types) && type_is_copy_value(*err, types)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn emit_binding_value(
+    expr: &MirExpr,
+    ctx: &EmitCtx,
+    emit_env: &EmitEnv,
+    body_ctx: &BodyCtx,
+) -> Result<TokenStream, BackendError> {
+    if value_ty(expr, ctx, emit_env, body_ctx)
+        .is_some_and(|ty| type_is_copy_value(ty, emit_env.types))
+    {
+        emit_expr(expr, ctx, emit_env, body_ctx)
+    } else {
+        emit_owned_value(expr, ctx, emit_env, body_ctx)
+    }
+}
+
 pub(super) fn emit_owned_exprs(
     exprs: &[MirExpr],
     ctx: &EmitCtx,
@@ -396,13 +443,15 @@ fn optional_string_coerce(
         return tokens;
     }
     match value_ty(expr, ctx, emit_env, body_ctx).and_then(|ty| emit_env.types.resolve(ty)) {
-        Some(Type::Optional { .. }) if owned => quote!(#tokens.map(|__s| __s.to_string_lossy())),
+        Some(Type::Optional { .. }) if owned => {
+            quote!(#tokens.map(|__s| __s.to_std_string_lossy()))
+        }
         Some(Type::Optional { .. }) => tokens,
         Some(Type::String) if owned => {
-            quote!(::core::option::Option::Some(#tokens.to_string_lossy()))
+            quote!(::core::option::Option::Some(#tokens.to_std_string_lossy()))
         }
         Some(Type::String) => quote!(::core::option::Option::Some(#tokens)),
-        _ if owned => quote!(#tokens.map(|__s| __s.to_string_lossy())),
+        _ if owned => quote!(#tokens.map(|__s| __s.to_std_string_lossy())),
         _ => tokens,
     }
 }
@@ -430,6 +479,19 @@ pub(super) fn optional_coerce(
     body_ctx: &BodyCtx,
     owned: bool,
 ) -> Result<TokenStream, BackendError> {
+    if matches!(emit_env.types.resolve(target), Some(Type::String))
+        && let Some(Type::Optional { inner, nullish }) = value_ty(expr, ctx, emit_env, body_ctx)
+            .and_then(|ty| emit_env.types.resolve(ty))
+            .cloned()
+        && matches!(emit_env.types.resolve(inner), Some(Type::String))
+        && nullish.undefined
+        && !nullish.null
+    {
+        return Ok(quote!(match #tokens {
+            ::core::option::Option::Some(__ts_value) => __ts_value,
+            ::core::option::Option::None => ts_aot_runtime::JsString::from("undefined"),
+        }));
+    }
     let Some(Type::Optional { inner, .. }) = emit_env.types.resolve(target) else {
         return Ok(tokens);
     };

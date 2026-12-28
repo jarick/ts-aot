@@ -91,7 +91,7 @@ pub fn __ts_aot_op_in<L: 'static, R: 'static>(value: &L, object: &R) -> bool {
                     .to_owned(),
             );
         };
-        let Some(idx) = canonical_integer_index(&needle.to_string_lossy()) else {
+        let Some(idx) = canonical_integer_index(&needle.to_std_string_lossy()) else {
             return false;
         };
         return usize::try_from(idx).is_ok_and(|i| i < arr.len());

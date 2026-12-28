@@ -1,198 +1,13 @@
-use std::hash::{Hash, Hasher};
-
 use num_traits::ToPrimitive;
-use serde::{Serialize, Serializer};
 
 use crate::arena::Ctx;
 use crate::host::__ts_aot_throw;
 
-#[derive(Debug, Clone, Copy)]
-pub enum JsString<'a> {
-    Valid(&'a str),
-    Raw(&'a [u16]),
-}
-
-pub(crate) enum JsStringUnits<'a> {
-    Valid(std::str::EncodeUtf16<'a>),
-    Raw(std::iter::Copied<std::slice::Iter<'a, u16>>),
-}
-
-impl Iterator for JsStringUnits<'_> {
-    type Item = u16;
-    fn next(&mut self) -> Option<u16> {
-        match self {
-            JsStringUnits::Valid(it) => it.next(),
-            JsStringUnits::Raw(it) => it.next(),
-        }
-    }
-}
-
-impl Default for JsString<'_> {
-    fn default() -> Self {
-        JsString::Valid("")
-    }
-}
-
-impl JsString<'_> {
-    pub(crate) fn units_iter(&self) -> JsStringUnits<'_> {
-        match self {
-            JsString::Valid(s) => JsStringUnits::Valid(s.encode_utf16()),
-            JsString::Raw(units) => JsStringUnits::Raw(units.iter().copied()),
-        }
-    }
-
-    #[must_use]
-    pub fn to_string_lossy(&self) -> String {
-        match self {
-            JsString::Valid(s) => (*s).to_owned(),
-            JsString::Raw(units) => String::from_utf16_lossy(units),
-        }
-    }
-}
-
-impl PartialEq for JsString<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        let a = self.units_iter();
-        let mut b = other.units_iter();
-        a.eq(b.by_ref())
-    }
-}
-
-impl Eq for JsString<'_> {}
-
-impl Hash for JsString<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        for cu in self.units_iter() {
-            cu.hash(state);
-        }
-    }
-}
-
-impl<'a> From<&'a str> for JsString<'a> {
-    fn from(s: &'a str) -> Self {
-        JsString::Valid(s)
-    }
-}
-
-impl<'a> JsString<'a> {
-    #[must_use]
-    pub fn from_units(units: &'a [u16]) -> Self {
-        JsString::Raw(units)
-    }
-
-    #[must_use]
-    pub fn as_valid(&self) -> Option<&str> {
-        match self {
-            JsString::Valid(s) => Some(s),
-            JsString::Raw(_) => None,
-        }
-    }
-
-    #[must_use]
-    pub fn to_units(&self) -> Vec<u16> {
-        match self {
-            JsString::Valid(s) => s.encode_utf16().collect(),
-            JsString::Raw(units) => units.to_vec(),
-        }
-    }
-
-    #[must_use]
-    pub fn len_code_units(&self) -> i64 {
-        match self {
-            JsString::Valid(s) => i64::try_from(s.encode_utf16().count()).unwrap_or(0),
-            JsString::Raw(units) => i64::try_from(units.len()).unwrap_or(0),
-        }
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len_code_units() == 0
-    }
-}
-
-impl Serialize for JsString<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            JsString::Valid(s) => serializer.serialize_str(s),
-            JsString::Raw(units) => {
-                let s = String::from_utf16_lossy(units);
-                serializer.serialize_str(&s)
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn bytes_to_utf16_lossy(bytes: &[u8]) -> Vec<u16> {
-    let mut units = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b0 = bytes[i];
-        if b0 < 0x80 {
-            units.push(u16::from(b0));
-            i += 1;
-        } else if (0xC2..=0xDF).contains(&b0) && i + 1 < bytes.len() {
-            let b1 = bytes[i + 1];
-            if (b1 & 0xC0) == 0x80 {
-                let cp = (u32::from(b0 & 0x1F) << 6) | u32::from(b1 & 0x3F);
-                let unit = u16::try_from(cp).unwrap_or(0xFFFD);
-                units.push(unit);
-                i += 2;
-            } else {
-                units.push(0xFFFD);
-                i += 1;
-            }
-        } else if (0xE0..=0xEF).contains(&b0) && i + 2 < bytes.len() {
-            let b1 = bytes[i + 1];
-            let b2 = bytes[i + 2];
-            if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 {
-                let cp = (u32::from(b0 & 0x0F) << 12)
-                    | (u32::from(b1 & 0x3F) << 6)
-                    | u32::from(b2 & 0x3F);
-                let unit = u16::try_from(cp).unwrap_or(0xFFFD);
-                units.push(unit);
-                i += 3;
-            } else {
-                units.push(0xFFFD);
-                i += 1;
-            }
-        } else if (0xF0..=0xF7).contains(&b0) && i + 3 < bytes.len() {
-            let b1 = bytes[i + 1];
-            let b2 = bytes[i + 2];
-            let b3 = bytes[i + 3];
-            if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80 {
-                let cp = (u32::from(b0 & 0x07) << 18)
-                    | (u32::from(b1 & 0x3F) << 12)
-                    | (u32::from(b2 & 0x3F) << 6)
-                    | u32::from(b3 & 0x3F);
-                if (0x0001_0000..=0x0010_FFFF).contains(&cp) {
-                    let adjusted = cp - 0x10000;
-                    let high = 0xD800 + u16::try_from(adjusted >> 10).unwrap_or(0);
-                    let low = 0xDC00 + u16::try_from(adjusted & 0x3FF).unwrap_or(0);
-                    units.push(high);
-                    units.push(low);
-                    i += 4;
-                } else {
-                    units.push(0xFFFD);
-                    i += 1;
-                }
-            } else {
-                units.push(0xFFFD);
-                i += 1;
-            }
-        } else {
-            units.push(0xFFFD);
-            i += 1;
-        }
-    }
-    units
-}
+pub use boa_string::JsString;
 
 #[must_use]
-pub fn __ts_aot_string_concat<'a>(ctx: &Ctx<'a>, a: &JsString, b: &JsString) -> JsString<'a> {
-    let mut units = a.to_units();
-    units.extend(b.to_units());
-    JsString::Raw(ctx.arena.alloc_slice_copy(&units))
+pub fn __ts_aot_string_concat(_ctx: &Ctx<'_>, a: &JsString, b: &JsString) -> JsString {
+    JsString::concat(a.as_str(), b.as_str())
 }
 
 #[must_use]
@@ -202,48 +17,43 @@ pub fn __ts_aot_string_equals(a: &JsString, b: &JsString) -> bool {
 
 #[must_use]
 pub fn __ts_aot_string_index_of(haystack: &JsString, needle: &JsString, from_index: i64) -> i64 {
-    let haystack_units = haystack.to_units();
-    let len_utf16 = haystack_units.len();
     if from_index < 0 {
         return __ts_aot_string_index_of(haystack, needle, 0);
     }
     let start = usize::try_from(from_index)
-        .unwrap_or(len_utf16)
-        .min(len_utf16);
-    let needle_units = needle.to_units();
-    if needle_units.is_empty() {
+        .unwrap_or(usize::MAX)
+        .min(haystack.len());
+    if needle.is_empty() {
         return i64::try_from(start).unwrap_or(-1);
     }
-    if start >= len_utf16 {
+    if start >= haystack.len() {
         return -1;
     }
-    haystack_units[start..]
-        .windows(needle_units.len())
-        .position(|w| w == needle_units.as_slice())
-        .map_or(-1, |i| i64::try_from(start + i).unwrap_or(-1))
+    haystack
+        .index_of(needle.as_str(), start)
+        .map_or(-1, |i| i64::try_from(i).unwrap_or(-1))
 }
 
 #[must_use]
-pub fn __ts_aot_string_char_at<'a>(ctx: &Ctx<'a>, s: &JsString, idx: i64) -> JsString<'a> {
+pub fn __ts_aot_string_char_at(_ctx: &Ctx<'_>, s: &JsString, idx: i64) -> JsString {
     if idx < 0 {
-        return JsString::Valid("");
+        return JsString::from("");
     }
     let Ok(i) = usize::try_from(idx) else {
-        return JsString::Valid("");
+        return JsString::from("");
     };
-    let units = s.to_units();
-    match units.get(i) {
-        Some(&code) => JsString::Raw(ctx.arena.alloc_slice_copy(&[code])),
-        None => JsString::Valid(""),
+    match s.code_unit_at(i) {
+        Some(code) => JsString::from(&[code][..]),
+        None => JsString::from(""),
     }
 }
 
 #[must_use]
-pub fn __ts_aot_string_char_at_optional<'a>(
-    ctx: &Ctx<'a>,
+pub fn __ts_aot_string_char_at_optional(
+    _ctx: &Ctx<'_>,
     s: &JsString,
     index: f64,
-) -> Option<JsString<'a>> {
+) -> Option<JsString> {
     if !index.is_finite()
         || index.fract() != 0.0
         || index < 0.0
@@ -252,119 +62,106 @@ pub fn __ts_aot_string_char_at_optional<'a>(
         return None;
     }
     let i = index.to_usize()?;
-    s.units_iter()
-        .nth(i)
-        .map(|code| JsString::Raw(ctx.arena.alloc_slice_copy(&[code])))
+    s.code_unit_at(i).map(|code| JsString::from(&[code][..]))
 }
 
 #[must_use]
-pub fn __ts_aot_string_substring_utf16<'a>(
-    ctx: &Ctx<'a>,
+pub fn __ts_aot_string_substring_utf16(
+    _ctx: &Ctx<'_>,
     s: &JsString,
     start: i64,
     end: i64,
-) -> JsString<'a> {
-    let units = s.to_units();
-    let len = units.len();
+) -> JsString {
+    let len = s.len();
     let clamp = |n: i64| -> usize { usize::try_from(n.max(0)).unwrap_or(len).min(len) };
     let lo = clamp(start);
     let hi = clamp(end);
     let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-    JsString::Raw(ctx.arena.alloc_slice_copy(&units[lo..hi]))
+    s.slice(lo, hi)
 }
 
 #[must_use]
-pub fn __ts_aot_string_from_char_code<'a>(ctx: &Ctx<'a>, codes: &[i64]) -> JsString<'a> {
+pub fn __ts_aot_string_slice_utf16(_ctx: &Ctx<'_>, s: &JsString, start: i64, end: i64) -> JsString {
+    let len = i64::try_from(s.len()).unwrap_or(i64::MAX);
+    let clamp = |n: i64| -> usize {
+        let resolved = if n < 0 {
+            len.saturating_add(n).max(0)
+        } else {
+            n.min(len)
+        };
+        usize::try_from(resolved).unwrap_or(0)
+    };
+    let lo = clamp(start);
+    let hi = clamp(end);
+    if lo < hi {
+        s.slice(lo, hi)
+    } else {
+        JsString::from("")
+    }
+}
+
+#[must_use]
+pub fn __ts_aot_string_char_code_at(s: &JsString, idx: i64) -> f64 {
+    if idx < 0 {
+        return f64::NAN;
+    }
+    let Ok(i) = usize::try_from(idx) else {
+        return f64::NAN;
+    };
+    s.code_unit_at(i).map_or(f64::NAN, f64::from)
+}
+
+#[must_use]
+pub fn __ts_aot_string_code_point_at(s: &JsString, idx: i64) -> Option<f64> {
+    if idx < 0 {
+        return None;
+    }
+    let Ok(i) = usize::try_from(idx) else {
+        return None;
+    };
+    let unit = s.code_unit_at(i)?;
+    if (0xD800..=0xDBFF).contains(&unit)
+        && let Some(low) = s.code_unit_at(i.saturating_add(1))
+        && (0xDC00..=0xDFFF).contains(&low)
+    {
+        let high_offset = u32::from(unit) - 0xD800;
+        let low_offset = u32::from(low) - 0xDC00;
+        return Some(f64::from(0x10000 + (high_offset << 10) + low_offset));
+    }
+    Some(f64::from(unit))
+}
+
+#[must_use]
+pub fn __ts_aot_string_from_char_code(_ctx: &Ctx<'_>, codes: &[i64]) -> JsString {
     let units: Vec<u16> = codes.iter().map(|&c| i64_to_char_code_u16(c)).collect();
-    JsString::Raw(ctx.arena.alloc_slice_copy(&units))
+    JsString::from(&units[..])
 }
 
 #[must_use]
-pub fn __ts_aot_string_from_code_point<'a>(ctx: &Ctx<'a>, points: &[i64]) -> JsString<'a> {
-    let mut has_surrogate = false;
+pub fn __ts_aot_string_from_code_point(_ctx: &Ctx<'_>, points: &[i64]) -> JsString {
+    let mut units: Vec<u16> = Vec::with_capacity(points.len());
     for &p in points {
         if !(0..=0x10_FFFF).contains(&p) {
             __ts_aot_throw(format!("RangeError: Invalid code point {p}"));
         }
         if (0xD800..=0xDFFF).contains(&p) {
-            has_surrogate = true;
-        }
-    }
-    if has_surrogate {
-        let mut units: Vec<u16> = Vec::with_capacity(points.len());
-        for &p in points {
-            if (0xD800..=0xDFFF).contains(&p) {
-                units.push(u16::try_from(p).expect("validated surrogate range above"));
-            } else {
-                let as_u32 = u32::try_from(p).expect("validated in-range above");
-                let c = char::from_u32(as_u32).expect("validated non-surrogate above");
-                let mut buf = [0u16; 2];
-                let encoded = c.encode_utf16(&mut buf);
-                units.extend_from_slice(encoded);
-            }
-        }
-        JsString::Raw(ctx.arena.alloc_slice_copy(&units))
-    } else {
-        let mut s = String::new();
-        for &p in points {
+            units.push(u16::try_from(p).expect("validated surrogate range above"));
+        } else {
             let as_u32 = u32::try_from(p).expect("validated in-range above");
             let c = char::from_u32(as_u32).expect("validated non-surrogate above");
-            s.push(c);
+            let mut buf = [0u16; 2];
+            let encoded = c.encode_utf16(&mut buf);
+            units.extend_from_slice(encoded);
         }
-        JsString::Valid(ctx.arena.alloc_str(&s))
     }
+    JsString::from(&units[..])
 }
 
 #[must_use]
 pub fn __ts_aot_string_len(s: &JsString) -> f64 {
-    f64::from(u32::try_from(s.len_code_units()).unwrap_or(u32::MAX))
+    f64::from(u32::try_from(s.len()).unwrap_or(u32::MAX))
 }
 
 fn i64_to_char_code_u16(c: i64) -> u16 {
     u16::try_from(c & 0xFFFF_i64).expect("0..=0xFFFF fits in u16")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::bytes_to_utf16_lossy;
-
-    #[test]
-    fn bytes_to_utf16_lossy_valid_4byte_min_codepoint() {
-        let units = bytes_to_utf16_lossy(&[0xF0, 0x90, 0x80, 0x80]);
-        assert_eq!(
-            units,
-            vec![0xD800, 0xDC00],
-            "U+10000 must encode as surrogate pair high=0xD800 low=0xDC00"
-        );
-    }
-
-    #[test]
-    fn bytes_to_utf16_lossy_valid_4byte_max_codepoint() {
-        let units = bytes_to_utf16_lossy(&[0xF4, 0x8F, 0xBF, 0xBF]);
-        assert_eq!(
-            units,
-            vec![0xDBFF, 0xDFFF],
-            "U+10FFFF must encode as surrogate pair high=0xDBFF low=0xDFFF"
-        );
-    }
-
-    #[test]
-    fn bytes_to_utf16_lossy_rejects_4byte_overlong() {
-        let units = bytes_to_utf16_lossy(&[0xF0, 0x80, 0x80, 0x80]);
-        assert_eq!(
-            units,
-            vec![0xFFFD; 4],
-            "overlong 4-byte (cp < 0x10000) must yield 0xFFFD per byte (existing maximal-bad-subpart policy), not underflow at cp - 0x10000"
-        );
-    }
-
-    #[test]
-    fn bytes_to_utf16_lossy_rejects_4byte_out_of_range() {
-        let units = bytes_to_utf16_lossy(&[0xF5, 0x80, 0x80, 0x80]);
-        assert_eq!(
-            units,
-            vec![0xFFFD; 4],
-            "cp > 0x10FFFF (0xF5+ prefix) must yield 0xFFFD per byte, not invalid surrogate units from cp - 0x10000"
-        );
-    }
 }

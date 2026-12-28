@@ -69,6 +69,8 @@ fn is_mutable_reference_type(types: &TypeTable, ty: TypeId) -> bool {
             | Type::Array { .. }
             | Type::Date
             | Type::WeakMap { .. }
+            | Type::WeakSet { .. }
+            | Type::WeakRef { .. }
             | Type::ArrayBuffer,
         ) => true,
         Some(Type::Optional { inner, .. }) => is_mutable_reference_type(types, *inner),
@@ -3388,6 +3390,16 @@ impl SkeletonBuilder {
                 ClassLookup::Missing => {}
             }
         }
+        if let Expression::Identifier(id) = expr {
+            let shadowed = senv.value_declaration_defines(id.name.as_str());
+            if senv.refuse_finalization_registry_value(
+                id.name.as_str(),
+                shadowed,
+                core_span_from_oxc(id.span),
+            ) {
+                return None;
+            }
+        }
         senv.resolve_superclass_name(expr)
     }
 
@@ -4043,11 +4055,15 @@ impl SkeletonBuilder {
             Some(merged)
         });
         let class_types = scoped_classes.as_ref().unwrap_or(&self.class_types);
+        let finalization_registry_shadowed = senv.value_declaration_defines("FinalizationRegistry")
+            || senv.capture_type("FinalizationRegistry").is_some()
+            || scope.is_some_and(|scope| scope.lookup("FinalizationRegistry").is_some());
         if let Some(id) = {
             let lookup = TypeLookup {
                 aliases: Some(&self.resolved_aliases),
                 class_types: Some(class_types),
                 type_params,
+                finalization_registry_shadowed,
             };
             let diagnostics = report.then_some(&mut *senv.diagnostics);
             resolve_simple_type(ty, senv.types, &lookup, diagnostics)

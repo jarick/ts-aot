@@ -372,15 +372,30 @@ fn is_bigint_type(types: &TypeTable, ty: TypeId) -> bool {
 }
 
 fn expr_yields_bigint(expr: &HirExpr, types: &TypeTable) -> bool {
-    if is_bigint_type(types, expr.ty()) {
+    if expr.has_static_type() && is_bigint_type(types, expr.ty()) {
         return true;
     }
     match expr {
-        HirExpr::Binary { lhs, rhs, .. } => {
-            expr_yields_bigint(lhs, types) && expr_yields_bigint(rhs, types)
+        HirExpr::Binary {
+            op:
+                HirBinaryOp::Add
+                | HirBinaryOp::Sub
+                | HirBinaryOp::Mul
+                | HirBinaryOp::Div
+                | HirBinaryOp::Mod
+                | HirBinaryOp::BitAnd
+                | HirBinaryOp::BitOr
+                | HirBinaryOp::BitXor
+                | HirBinaryOp::Shl
+                | HirBinaryOp::Shr
+                | HirBinaryOp::Exp,
+            lhs,
+            rhs,
+            ..
+        } => expr_yields_bigint(lhs, types) && expr_yields_bigint(rhs, types),
+        HirExpr::Unary { op, expr, .. } => {
+            matches!(op, HirUnaryOp::Neg | HirUnaryOp::BitNot) && expr_yields_bigint(expr, types)
         }
-        HirExpr::Unary { expr, .. } => expr_yields_bigint(expr, types),
-        HirExpr::Call { args, .. } => args.iter().any(|a| expr_yields_bigint(a, types)),
         _ => false,
     }
 }
@@ -1145,11 +1160,16 @@ impl ExprConverter {
                     types,
                     ctx,
                 );
+                let result_ty = if is_comparison_op(op) {
+                    types.intern(&Type::Bool)
+                } else {
+                    ty
+                };
                 MirExpr::Binary {
                     op: convert_binop(op, ctx),
                     left: Box::new(left),
                     right: Box::new(right),
-                    ty,
+                    ty: result_ty,
                 }
             }
         }
@@ -2823,6 +2843,45 @@ impl ExprConverter {
                 _ => {}
             }
         }
+        if op == HirUnaryOp::Neg {
+            let operand_ty = self
+                .operand_static_ty(expr, types)
+                .unwrap_or_else(|| expr.ty());
+            if matches!(types.resolve(operand_ty), Some(Type::Bool)) {
+                let inner =
+                    self.convert_expr(expr, out, shared_struct_ids, shared_next_struct, types, ctx);
+                let f64_ty = types.intern(&Type::F64);
+                let dest = self.fresh_local();
+                self.push_temp_local(dest, f64_ty);
+                out.push(MirStmt::Let {
+                    local: dest,
+                    ty: f64_ty,
+                    init: Some(MirExpr::Float {
+                        value: 0.0,
+                        ty: f64_ty,
+                    }),
+                    mutable: true,
+                });
+                out.push(MirStmt::If {
+                    cond: inner,
+                    then_block: MirBlock::with(MirStmt::Assign {
+                        target: MirPlace::Local { id: dest },
+                        value: MirExpr::Float {
+                            value: -1.0,
+                            ty: f64_ty,
+                        },
+                    }),
+                    else_block: Some(MirBlock::with(MirStmt::Assign {
+                        target: MirPlace::Local { id: dest },
+                        value: MirExpr::Float {
+                            value: -0.0,
+                            ty: f64_ty,
+                        },
+                    })),
+                });
+                return MirExpr::Local(dest);
+            }
+        }
         match op {
             HirUnaryOp::TypeOf => {
                 let inner =
@@ -2947,7 +3006,7 @@ impl ExprConverter {
         &mut self,
         bigint_op: RuntimeOp,
         expr: &HirExpr,
-        ty: TypeId,
+        _ty: TypeId,
         out: &mut Vec<MirStmt>,
         shared_struct_ids: &mut HashMap<TypeId, StructId>,
         shared_next_struct: &mut u32,
@@ -2956,13 +3015,14 @@ impl ExprConverter {
     ) -> MirExpr {
         let inner_mir =
             self.convert_expr(expr, out, shared_struct_ids, shared_next_struct, types, ctx);
+        let result_ty = types.intern(&Type::BigInt);
         let dest = self.fresh_local();
-        self.push_temp_local(dest, ty);
+        self.push_temp_local(dest, result_ty);
         out.push(MirStmt::Runtime {
             op: bigint_op,
             args: vec![inner_mir],
             dest: Some(dest),
-            ty,
+            ty: result_ty,
             target_ty: None,
         });
         MirExpr::Local(dest)

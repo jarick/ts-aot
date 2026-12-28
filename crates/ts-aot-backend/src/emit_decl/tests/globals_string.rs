@@ -74,14 +74,14 @@ fn assignment_to_string_global_converts_to_owned_string() {
     let s = tokens.to_string();
     let norm: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("unsafe{greeting=") && norm.contains(".to_string_lossy()"),
-        "assigning a borrowed `JsString` to a `String`-backed global must convert through \
-         `to_string_lossy` inside the `unsafe` write; got: {s}"
+        norm.contains("unsafe{greeting=") && norm.contains(".to_std_string_lossy()"),
+        "assigning a `JsString` to a `String`-backed global must convert through \
+         `to_std_string_lossy` inside the `unsafe` write; got: {s}"
     );
 }
 
 #[test]
-fn read_of_string_global_reallocates_in_arena() {
+fn read_of_string_global_builds_owned_string() {
     let mut types = TypeTable::new();
     let string_ty = types.intern(&Type::String);
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -108,9 +108,9 @@ fn read_of_string_global_reallocates_in_arena() {
     let s = tokens.to_string();
     let norm: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("JsString::Valid(__ctx.arena.alloc_str("),
-        "reading a `String`-backed global must reallocate a `JsString` in the current arena; \
-         got: {s}"
+        norm.contains("JsString::from((*::core::ptr::addr_of!(greeting)).as_str())"),
+        "reading a `String`-backed global must build an owned `JsString` from the stored \
+         `String`; got: {s}"
     );
     assert!(
         norm.contains("addr_of!(greeting)"),
@@ -198,9 +198,9 @@ fn assignment_to_optional_string_global_converts_to_owned_string() {
     assert!(
         norm.contains("unsafe{greeting=")
             && norm.contains(".map(")
-            && norm.contains(".to_string_lossy()"),
+            && norm.contains(".to_std_string_lossy()"),
         "assigning an `Option<JsString>` to an `Option<String>`-backed global must convert the \
-         inner value through `to_string_lossy` inside the `unsafe` write; got: {s}"
+         inner value through `to_std_string_lossy` inside the `unsafe` write; got: {s}"
     );
 }
 
@@ -247,9 +247,9 @@ fn assignment_of_string_to_optional_string_global_wraps_in_some_owned() {
     assert!(
         norm.contains("unsafe{greeting=")
             && norm.contains("::core::option::Option::Some(")
-            && norm.contains(".to_string_lossy()"),
-        "assigning a borrowed `JsString` to an `Option<String>`-backed global must wrap it in \
-         `Some(..to_string_lossy())` inside the `unsafe` write; got: {s}"
+            && norm.contains(".to_std_string_lossy()"),
+        "assigning a `JsString` to an `Option<String>`-backed global must wrap it in \
+         `Some(..to_std_string_lossy())` inside the `unsafe` write; got: {s}"
     );
     assert!(
         !norm.contains(".map("),
@@ -297,7 +297,7 @@ fn assignment_of_null_to_optional_string_global_writes_none() {
 }
 
 #[test]
-fn read_of_optional_string_global_reallocates_in_arena() {
+fn read_of_optional_string_global_builds_owned_string() {
     let mut types = TypeTable::new();
     let string_ty = types.intern(&Type::String);
     let opt_ty = types.intern(&Type::Optional {
@@ -328,9 +328,9 @@ fn read_of_optional_string_global_reallocates_in_arena() {
     let s = tokens.to_string();
     let norm: String = s.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        norm.contains("as_ref().map(") && norm.contains("alloc_str("),
-        "reading an `Option<String>`-backed global must reallocate the inner `JsString` in the \
-         current arena; got: {s}"
+        norm.contains("as_ref().map(") && norm.contains("JsString::from(__s.as_str())"),
+        "reading an `Option<String>`-backed global must build an owned `JsString` from the \
+         stored `String`; got: {s}"
     );
     assert!(
         norm.contains("addr_of!(greeting)"),

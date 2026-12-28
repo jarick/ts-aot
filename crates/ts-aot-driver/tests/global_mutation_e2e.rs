@@ -1385,15 +1385,15 @@ fn mutable_string_global_uses_owned_storage_that_outlives_the_arena() {
     assert!(
         norm.contains("::std::string::String"),
         "a string global must use the owned `String` representation (the arena-borrowing \
-         `JsString<'static>` cannot store a value past the call's arena); got:\n{source}"
+         `JsString` cannot store a value past the call's arena); got:\n{source}"
     );
     assert!(
         !source.contains("'static"),
         "a string global must not extend the arena borrow to `'static`; got:\n{source}"
     );
     assert!(
-        source.contains("to_string_lossy ()"),
-        "assigning a borrowed string to the global must convert through `to_string_lossy`; \
+        source.contains("to_std_string_lossy ()"),
+        "assigning a borrowed string to the global must convert through `to_std_string_lossy`; \
          got:\n{source}"
     );
     check_generated_crate("mutable_string_global", &source);
@@ -1413,7 +1413,7 @@ fn main() {
         let ctx = Ctx { arena: &bump, host: &host };
         arena_string_global::setGreeting(&ctx, JsString::from("hello"));
         assert_eq!(
-            arena_string_global::getGreeting(&ctx).to_string_lossy(),
+            arena_string_global::getGreeting(&ctx).to_std_string_lossy(),
             "hello",
             "the greeting must be readable before the arena resets"
         );
@@ -1424,7 +1424,7 @@ fn main() {
     {
         let ctx = Ctx { arena: &bump, host: &host };
         assert_eq!(
-            arena_string_global::getGreeting(&ctx).to_string_lossy(),
+            arena_string_global::getGreeting(&ctx).to_std_string_lossy(),
             "hello",
             "a string global must keep its value after the arena resets"
         );
@@ -1475,7 +1475,7 @@ fn optional_string_global_accepts_a_parameter_write() {
     assert!(
         norm.contains("Option<::std::string::String>"),
         "a `string | null` global must use the owned `Option<String>` representation so a write \
-         from a `string | null` parameter is accepted (a borrowed `Option<JsString<'static>>` \
+         from a `string | null` parameter is accepted (a borrowed `Option<JsString>` \
          would reject it); got:\n{source}"
     );
     assert!(
@@ -1499,7 +1499,7 @@ fn main() {
         let ctx = Ctx { arena: &bump, host: &host };
         optional_string_global::set(&ctx, Some(JsString::from("hello")));
         assert_eq!(
-            optional_string_global::get(&ctx).map(|s| s.to_string_lossy()),
+            optional_string_global::get(&ctx).map(|s| s.to_std_string_lossy()),
             Some("hello".to_string()),
             "the optional greeting must be readable before the arena resets"
         );
@@ -1510,7 +1510,7 @@ fn main() {
     {
         let ctx = Ctx { arena: &bump, host: &host };
         assert_eq!(
-            optional_string_global::get(&ctx).map(|s| s.to_string_lossy()),
+            optional_string_global::get(&ctx).map(|s| s.to_std_string_lossy()),
             Some("hello".to_string()),
             "an optional string global must keep its value after the arena resets"
         );
@@ -1600,25 +1600,25 @@ fn main() {
     {
         let ctx = Ctx { arena: &bump, host: &host };
         assert_eq!(
-            optional_string_writes::get(&ctx).map(|s| s.to_string_lossy()),
+            optional_string_writes::get(&ctx).map(|s| s.to_std_string_lossy()),
             None,
             "the optional global must start as null"
         );
         optional_string_writes::setStr(&ctx, JsString::from("plain"));
         assert_eq!(
-            optional_string_writes::get(&ctx).map(|s| s.to_string_lossy()),
+            optional_string_writes::get(&ctx).map(|s| s.to_std_string_lossy()),
             Some("plain".to_string()),
             "writing a plain `string` must set the optional global"
         );
         optional_string_writes::setLit(&ctx);
         assert_eq!(
-            optional_string_writes::get(&ctx).map(|s| s.to_string_lossy()),
+            optional_string_writes::get(&ctx).map(|s| s.to_std_string_lossy()),
             Some("lit".to_string()),
             "writing a string literal must set the optional global"
         );
         optional_string_writes::setNull(&ctx);
         assert_eq!(
-            optional_string_writes::get(&ctx).map(|s| s.to_string_lossy()),
+            optional_string_writes::get(&ctx).map(|s| s.to_std_string_lossy()),
             None,
             "writing `null` must clear the optional global"
         );
@@ -1631,7 +1631,7 @@ fn main() {
         let ctx = Ctx { arena: &bump, host: &host };
         optional_string_writes::setStr(&ctx, JsString::from("after_reset"));
         assert_eq!(
-            optional_string_writes::get(&ctx).map(|s| s.to_string_lossy()),
+            optional_string_writes::get(&ctx).map(|s| s.to_std_string_lossy()),
             Some("after_reset".to_string()),
             "an optional string global must accept a write and keep its value after the arena \
              resets"

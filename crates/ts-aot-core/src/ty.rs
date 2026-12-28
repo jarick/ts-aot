@@ -76,6 +76,12 @@ pub enum Type {
         key: TypeId,
         value: TypeId,
     },
+    WeakSet {
+        key: TypeId,
+    },
+    WeakRef {
+        target: TypeId,
+    },
     Int8Array,
     Uint8Array,
     Uint8ClampedArray,
@@ -167,6 +173,7 @@ impl Type {
                 | Type::Union { .. }
                 | Type::Intersection { .. }
                 | Type::WeakMap { .. }
+                | Type::WeakSet { .. }
         )
     }
 }

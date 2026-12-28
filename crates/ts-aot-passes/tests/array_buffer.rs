@@ -153,10 +153,16 @@ fn array_buffer_slice_method_with_no_args_lowers_to_slice_with_end_default() {
 #[test]
 fn array_buffer_slice_method_on_non_arraybuffer_does_not_dispatch() {
     let (mir, diags) = convert("function f(b: string): string { return b.slice(0, 1); }");
+    assert!(diags.is_empty(), "diags: {diags:?}");
     assert!(
-        !diags.is_empty(),
-        "b.slice(0, 1) on string receiver must surface diagnostics (E0406 or similar), \
-         not silently pass; got: {diags:?} / mir:\n{mir}"
+        !mir.contains("array_buffer_slice"),
+        "b.slice(0, 1) on a string receiver must not lower to the ArrayBuffer runtime op; \
+         got:\n{mir}"
+    );
+    assert!(
+        mir.contains("string_slice"),
+        "b.slice(0, 1) on a string receiver must lower to the string slice runtime op; \
+         got:\n{mir}"
     );
 }
 

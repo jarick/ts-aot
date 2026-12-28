@@ -1,6 +1,6 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv, shared_write_tokens};
 use super::super::types::emit_type_id_with_ctx;
-use super::helpers::{is_integer_type, loop_label, type_requires_arena};
+use super::helpers::{is_integer_type, loop_label, type_is_send_safe};
 use super::stmt::emit_block_stmts;
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
@@ -172,11 +172,18 @@ pub(super) fn emit_try(
                                 }
                             };
                     }
-                } else if param_ty_id.is_some_and(|t| type_requires_arena(t, ctx, emit_env)) {
+                } else if is_object_class {
                     return Err(BackendError::NotImplemented(
-                        "catch binding: this type borrows the arena and cannot be recovered from \
-                         the `'static` panic boundary of `try`/`catch`; catch a primitive, a \
-                         string, or a type that owns its data instead",
+                        "catch binding: a class instance or an object literal cannot cross the \
+                         `'static` panic boundary of `try`/`catch`, so a catch parameter of this \
+                         type could never receive a value; catch a primitive, a string, or a \
+                         bigint instead",
+                    ));
+                } else if param_ty_id.is_some_and(|t| !type_is_send_safe(t, emit_env)) {
+                    return Err(BackendError::NotImplemented(
+                        "catch binding: this type cannot cross the `'static` panic boundary of \
+                         `try`/`catch` (its Rust representation is not `Send`, or it borrows the \
+                         arena); catch a primitive, a string, or a type that owns its data instead",
                     ));
                 } else if is_bigint {
                     quote! {
@@ -189,13 +196,6 @@ pub(super) fn emit_try(
                                 }
                             };
                     }
-                } else if is_object_class {
-                    return Err(BackendError::NotImplemented(
-                        "catch binding: a class instance or an object literal cannot cross the \
-                         `'static` panic boundary of `try`/`catch`, so a catch parameter of this \
-                         type could never receive a value; catch a primitive, a string, or a \
-                         bigint instead",
-                    ));
                 } else {
                     quote! {
                         let #bind_mut #param_ident: #param_ty = match __e.downcast::<#param_ty>() {

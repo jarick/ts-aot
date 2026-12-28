@@ -2,7 +2,8 @@ use std::any::Any;
 use std::fmt;
 
 use crate::arena::Ctx;
-use crate::bigint::{__ts_aot_bigint_to_string, BigIntHandle};
+use crate::bigint::{__ts_aot_bigint_to_string, BigIntHandle, f64_to_bigint};
+use crate::numbers::decimal_to_string;
 use crate::promise::__ts_aot_panic_message;
 use crate::string::JsString;
 
@@ -12,7 +13,7 @@ pub enum CaughtValue {
     Null,
     Bool(bool),
     Number(f64),
-    Str(String),
+    Str(Vec<u16>),
     BigInt(BigIntHandle),
 }
 
@@ -44,8 +45,11 @@ impl CaughtValue {
     }
 
     #[must_use]
-    pub fn to_js_string<'a>(&self, ctx: &Ctx<'a>) -> JsString<'a> {
-        JsString::Valid(ctx.arena.alloc_str(&self.to_string()))
+    pub fn to_js_string(&self, _ctx: &Ctx<'_>) -> JsString {
+        match self {
+            CaughtValue::Str(units) => JsString::from(&units[..]),
+            _ => JsString::from(self.to_string()),
+        }
     }
 }
 
@@ -55,63 +59,11 @@ impl fmt::Display for CaughtValue {
             CaughtValue::Undefined => f.write_str("undefined"),
             CaughtValue::Null => f.write_str("null"),
             CaughtValue::Bool(b) => write!(f, "{b}"),
-            CaughtValue::Number(n) => f.write_str(&js_number_to_string(*n)),
-            CaughtValue::Str(s) => f.write_str(s),
+            CaughtValue::Number(n) => f.write_str(&decimal_to_string(*n)),
+            CaughtValue::Str(s) => f.write_str(&String::from_utf16_lossy(s)),
             CaughtValue::BigInt(value) => f.write_str(&__ts_aot_bigint_to_string(value, None)),
         }
     }
-}
-
-fn js_number_to_string(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".to_owned();
-    }
-    if value == 0.0 {
-        return "0".to_owned();
-    }
-    if value.is_infinite() {
-        return if value.is_sign_negative() {
-            "-Infinity".to_owned()
-        } else {
-            "Infinity".to_owned()
-        };
-    }
-    let negative = value.is_sign_negative();
-    let scientific = format!("{:e}", value.abs());
-    let (mantissa, exponent) = scientific
-        .split_once('e')
-        .expect("Rust exponential formatting writes an exponent");
-    let exponent: i32 = exponent
-        .parse()
-        .expect("Rust exponential formatting writes a decimal exponent");
-    let digits = mantissa.replace('.', "");
-    let k = i32::try_from(digits.len()).expect("a floating-point mantissa is short");
-    let n = exponent + 1;
-    let body = if k <= n && n <= 21 {
-        let mut body = digits;
-        for _ in 0..(n - k) {
-            body.push('0');
-        }
-        body
-    } else if 0 < n && n <= 21 {
-        let split = usize::try_from(n).expect("0 < n <= 21 fits a usize");
-        let (head, tail) = digits.split_at(split);
-        format!("{head}.{tail}")
-    } else if -6 < n && n <= 0 {
-        let zeros = "0".repeat(usize::try_from(-n).expect("n is negative here"));
-        format!("0.{zeros}{digits}")
-    } else {
-        let power = n - 1;
-        let sign = if power < 0 { "-" } else { "+" };
-        let magnitude = power.unsigned_abs();
-        if k == 1 {
-            format!("{digits}e{sign}{magnitude}")
-        } else {
-            let (head, tail) = digits.split_at(1);
-            format!("{head}.{tail}e{sign}{magnitude}")
-        }
-    };
-    if negative { format!("-{body}") } else { body }
 }
 
 macro_rules! impl_from_int {
@@ -147,21 +99,27 @@ impl From<bool> for CaughtValue {
     }
 }
 
-impl From<JsString<'_>> for CaughtValue {
-    fn from(value: JsString<'_>) -> Self {
-        CaughtValue::Str(value.to_string_lossy())
+impl From<JsString> for CaughtValue {
+    fn from(value: JsString) -> Self {
+        CaughtValue::Str(value.to_vec())
     }
 }
 
 impl From<&str> for CaughtValue {
     fn from(value: &str) -> Self {
-        CaughtValue::Str(value.to_owned())
+        CaughtValue::Str(value.encode_utf16().collect())
     }
 }
 
 impl From<String> for CaughtValue {
     fn from(value: String) -> Self {
-        CaughtValue::Str(value)
+        CaughtValue::Str(value.encode_utf16().collect())
+    }
+}
+
+impl From<BigIntHandle> for CaughtValue {
+    fn from(value: BigIntHandle) -> Self {
+        CaughtValue::BigInt(value)
     }
 }
 
@@ -197,9 +155,9 @@ pub fn __ts_aot_caught_eq_dyn<T: 'static>(caught: &CaughtValue, other: &T) -> bo
     } else if let Some(v) = any.downcast_ref::<u8>() {
         CaughtValue::Number(f64::from(*v))
     } else if let Some(v) = any.downcast_ref::<String>() {
-        CaughtValue::Str(v.clone())
+        CaughtValue::from(v.clone())
     } else if let Some(v) = any.downcast_ref::<&str>() {
-        CaughtValue::Str((*v).to_owned())
+        CaughtValue::from(*v)
     } else {
         return false;
     };
@@ -212,13 +170,13 @@ fn caught_from_payload(payload: &(dyn Any + Send)) -> Option<CaughtValue> {
         return Some(c.clone());
     }
     if let Some(s) = payload.downcast_ref::<String>() {
-        return Some(CaughtValue::Str(s.clone()));
+        return Some(CaughtValue::from(s.clone()));
     }
     if let Some(s) = payload.downcast_ref::<&str>() {
-        return Some(CaughtValue::Str((*s).to_owned()));
+        return Some(CaughtValue::from(*s));
     }
-    if let Some(s) = payload.downcast_ref::<JsString<'static>>() {
-        return Some(CaughtValue::Str(s.to_string_lossy()));
+    if let Some(error) = payload.downcast_ref::<crate::bigint::BigIntSyntaxError>() {
+        return Some(CaughtValue::from(format!("SyntaxError: {}", error.message)));
     }
     if let Some(value) = payload.downcast_ref::<BigIntHandle>() {
         return Some(CaughtValue::BigInt(value.clone()));
@@ -265,7 +223,7 @@ fn caught_from_payload(payload: &(dyn Any + Send)) -> Option<CaughtValue> {
 #[must_use]
 pub fn __ts_aot_catch_bind(payload: &(dyn Any + Send)) -> CaughtValue {
     caught_from_payload(payload)
-        .unwrap_or_else(|| CaughtValue::Str(__ts_aot_panic_message(payload)))
+        .unwrap_or_else(|| CaughtValue::from(__ts_aot_panic_message(payload)))
 }
 
 pub trait FromCaught: Sized {
@@ -315,32 +273,29 @@ impl FromCaught for BigIntHandle {
         match caught {
             CaughtValue::BigInt(value) => Some(value.clone()),
             CaughtValue::Bool(b) => Some(BigIntHandle::new(if *b { "1" } else { "0" })),
-            CaughtValue::Number(n) => {
-                if !n.is_finite() || n.fract() != 0.0 {
-                    None
-                } else {
-                    Some(BigIntHandle::new(&format!("{n:.0}")))
-                }
+            CaughtValue::Number(n) => f64_to_bigint(*n).map(BigIntHandle::from_bigint),
+            CaughtValue::Str(s) => {
+                let text = String::from_utf16_lossy(s);
+                crate::bigint::parse_string_integer_literal(&text)
+                    .ok()
+                    .map(BigIntHandle::from_bigint)
             }
-            CaughtValue::Str(s) => crate::bigint::parse_string_integer_literal(s)
-                .ok()
-                .map(BigIntHandle::from_bigint),
             CaughtValue::Undefined | CaughtValue::Null => None,
         }
     }
 }
 
-pub fn __ts_aot_catch_string<'a>(
-    ctx: &Ctx<'a>,
+pub fn __ts_aot_catch_string(
+    _ctx: &Ctx<'_>,
     payload: Box<dyn Any + Send>,
-) -> Result<JsString<'a>, Box<dyn Any + Send>> {
+) -> Result<JsString, Box<dyn Any + Send>> {
     match payload.downcast::<CaughtValue>() {
         Ok(caught) => match &*caught {
-            CaughtValue::Str(s) => Ok(JsString::Valid(ctx.arena.alloc_str(s))),
+            CaughtValue::Str(s) => Ok(JsString::from(&s[..])),
             _ => Err(caught),
         },
         Err(payload) => match caught_from_payload(&*payload) {
-            Some(CaughtValue::Str(s)) => Ok(JsString::Valid(ctx.arena.alloc_str(&s))),
+            Some(CaughtValue::Str(s)) => Ok(JsString::from(&s[..])),
             _ => Err(payload),
         },
     }
@@ -435,6 +390,9 @@ fn js_string_to_number(text: &str) -> f64 {
     }
     if let Some((radix, digits)) = radix_prefix(trimmed) {
         use num_traits::{Num, ToPrimitive};
+        if digits.is_empty() || !digits.bytes().all(|byte| (byte as char).is_digit(radix)) {
+            return f64::NAN;
+        }
         return match num_bigint::BigInt::from_str_radix(digits, radix) {
             Ok(value) => value.to_f64().unwrap_or(f64::NAN),
             Err(_) => f64::NAN,
@@ -444,6 +402,11 @@ fn js_string_to_number(text: &str) -> f64 {
         return f64::NAN;
     }
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+#[must_use]
+pub fn __ts_aot_string_to_number(value: &JsString) -> f64 {
+    js_string_to_number(&value.to_std_string_lossy())
 }
 
 #[must_use]
@@ -459,13 +422,13 @@ pub fn __ts_aot_caught_number(caught: &CaughtValue) -> f64 {
             }
         }
         CaughtValue::Number(value) => *value,
-        CaughtValue::Str(text) => js_string_to_number(text),
+        CaughtValue::Str(text) => js_string_to_number(&String::from_utf16_lossy(text)),
         CaughtValue::BigInt(value) => value.to_f64(),
     }
 }
 
 #[must_use]
-pub fn __ts_aot_caught_string<'a>(ctx: &Ctx<'a>, caught: &CaughtValue) -> JsString<'a> {
+pub fn __ts_aot_caught_string(ctx: &Ctx<'_>, caught: &CaughtValue) -> JsString {
     caught.to_js_string(ctx)
 }
 
@@ -503,7 +466,7 @@ mod tests {
         );
         assert_eq!(
             __ts_aot_catch_bind(&"boom".to_owned()),
-            CaughtValue::Str("boom".to_owned()),
+            CaughtValue::from("boom"),
             "a thrown string must stay a string"
         );
         assert_eq!(
@@ -537,12 +500,12 @@ mod tests {
     }
 
     #[test]
-    fn catch_bind_recovers_arena_string_payload() {
-        let payload: Box<dyn Any + Send> = Box::new(JsString::Valid("boom"));
+    fn catch_bind_recovers_string_payload() {
+        let payload: Box<dyn Any + Send> = Box::new(CaughtValue::from(JsString::from("boom")));
         assert_eq!(
             __ts_aot_catch_bind(&*payload),
-            CaughtValue::Str("boom".to_owned()),
-            "a thrown arena string (`JsString<'static>`) must recover its text, not fall back to \
+            CaughtValue::from("boom"),
+            "a thrown string must recover its text, not fall back to \
              `__ts_aot_panic_message`"
         );
     }
@@ -597,7 +560,7 @@ mod tests {
 
     #[test]
     fn caught_number_conversion_follows_javascript() {
-        let number = |text: &str| __ts_aot_caught_number(&CaughtValue::Str(text.to_owned()));
+        let number = |text: &str| __ts_aot_caught_number(&CaughtValue::from(text));
         assert_eq!(__ts_aot_caught_number(&CaughtValue::Null), 0.0);
         assert!(__ts_aot_caught_number(&CaughtValue::Undefined).is_nan());
         assert_eq!(__ts_aot_caught_number(&CaughtValue::Bool(true)), 1.0);
@@ -624,6 +587,10 @@ mod tests {
         );
         assert!(number("12px").is_nan());
         assert!(number("-0x10").is_nan());
+        assert!(number("0x+1").is_nan());
+        assert!(number("0x-1").is_nan());
+        assert!(number("0b+1").is_nan());
+        assert!(number("0o+7").is_nan());
         assert!(number("infinity").is_nan());
         assert!(number("1e").is_nan());
         assert!(number("0x").is_nan());
@@ -656,7 +623,7 @@ mod tests {
             BigIntHandle::new("1")
         );
         assert_eq!(
-            __ts_aot_caught_to::<BigIntHandle>(&CaughtValue::Str("0x10".to_owned())),
+            __ts_aot_caught_to::<BigIntHandle>(&CaughtValue::from("0x10")),
             BigIntHandle::new("16")
         );
         assert_eq!(
@@ -739,21 +706,21 @@ mod tests {
             assert_eq!(
                 __ts_aot_catch_string(ctx, payload)
                     .expect("string recovers as JsString")
-                    .to_string_lossy(),
+                    .to_std_string_lossy(),
                 "x"
             );
         });
     }
 
     #[test]
-    fn catch_typed_string_recovers_raw_arena_string_payload() {
+    fn catch_typed_string_recovers_string_payload() {
         let host = NoHost;
         crate::arena::run_in_arena(&host, |ctx| {
-            let payload: Box<dyn Any + Send> = Box::new(JsString::Valid("boom"));
+            let payload: Box<dyn Any + Send> = Box::new(CaughtValue::from(JsString::from("boom")));
             assert_eq!(
                 __ts_aot_catch_string(ctx, payload)
-                    .expect("a typed string catch must recover a raw arena string payload")
-                    .to_string_lossy(),
+                    .expect("a typed string catch must recover a string payload")
+                    .to_std_string_lossy(),
                 "boom"
             );
         });
@@ -767,7 +734,31 @@ mod tests {
             let rejected =
                 __ts_aot_catch_string(ctx, payload).expect_err("a bigint is not a string");
             let caught = __ts_aot_catch_bind(&*rejected);
-            assert_eq!(__ts_aot_caught_string(ctx, &caught).to_string_lossy(), "1");
+            assert_eq!(
+                __ts_aot_caught_string(ctx, &caught).to_std_string_lossy(),
+                "1"
+            );
+        });
+    }
+
+    #[test]
+    fn thrown_strings_preserve_lone_surrogates() {
+        let units = vec![0x0061, 0xD800, 0x0062];
+        let string = JsString::from(&units[..]);
+        let payload = CaughtValue::from(string.clone());
+        let caught = __ts_aot_catch_bind(&payload);
+        let CaughtValue::Str(caught_units) = caught else {
+            panic!("a thrown string must recover as a string");
+        };
+        assert_eq!(caught_units, units);
+        let host = NoHost;
+        crate::arena::run_in_arena(&host, |ctx| {
+            let payload: Box<dyn Any + Send> = Box::new(CaughtValue::from(string));
+            let recovered = __ts_aot_catch_string(ctx, payload)
+                .expect("a typed string catch must recover the surrogate units");
+            assert_eq!(recovered.to_vec(), units);
+            let caught = CaughtValue::from(JsString::from(&units[..]));
+            assert_eq!(__ts_aot_caught_string(ctx, &caught).to_vec(), units);
         });
     }
 

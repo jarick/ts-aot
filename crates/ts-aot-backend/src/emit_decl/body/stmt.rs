@@ -4,7 +4,8 @@ use super::super::ctx::{
 };
 use super::super::types::emit_type_id_with_ctx;
 use super::coerce::{
-    array_copy_tokens, dynamic_string_coerce, emit_owned_value, numeric_coerce, optional_coerce,
+    array_copy_tokens, dynamic_string_coerce, emit_binding_value, emit_owned_value, numeric_coerce,
+    optional_coerce,
 };
 use super::expr::emit_expr;
 use super::globals::check_fn_value_init;
@@ -418,7 +419,7 @@ pub(super) fn emit_stmt(
                 _ => None,
             };
             let concrete = optional_inner.clone().or_else(|| object_ty.clone());
-            let object = emit_expr(object, ctx, emit_env, body_ctx)?;
+            let object = emit_binding_value(object, ctx, emit_env, body_ctx)?;
             let (loop_label_lt, mut body_stmts) = with_loop_body(body_ctx, "for_in", || {
                 emit_block_stmts(body, ctx, emit_env, body_ctx)
             })?;
@@ -428,9 +429,7 @@ pub(super) fn emit_stmt(
             let owner_ident = body_ctx.alloc_hoist_ident("__ts_for_in_owner");
             let index_ident = body_ctx.alloc_hoist_ident("__ts_for_in_index");
             let len_ident = body_ctx.alloc_hoist_ident("__ts_for_in_len");
-            let key_value = quote!(ts_aot_runtime::JsString::Valid(
-                __ctx.arena.alloc_str(&#index_ident.to_string())
-            ));
+            let key_value = quote!(ts_aot_runtime::JsString::from((#index_ident).to_string()));
             let indexed_loop = |length: &TokenStream, shrink_guard: bool| {
                 let guard = shrink_guard.then(|| {
                     quote! {
@@ -464,7 +463,7 @@ pub(super) fn emit_stmt(
                     }
                 }
                 Some(Type::String) => {
-                    let inner = indexed_loop(&quote!(#owner_ident.len_code_units()), false);
+                    let inner = indexed_loop(&quote!(#owner_ident.len()), false);
                     if optional_inner.is_some() {
                         quote!(match #object {
                             Some(#owner_ident) => { #inner }
@@ -485,11 +484,11 @@ pub(super) fn emit_stmt(
                         .iter()
                         .map(|name| {
                             let name = name.as_str();
-                            quote!(ts_aot_runtime::JsString::Valid(#name))
+                            quote!(ts_aot_runtime::JsString::from(#name))
                         })
                         .collect();
                     let iterable = if keys.is_empty() {
-                        quote!(::std::iter::empty::<ts_aot_runtime::JsString<'static>>())
+                        quote!(::std::iter::empty::<ts_aot_runtime::JsString>())
                     } else {
                         quote!([#(#keys),*].into_iter())
                     };

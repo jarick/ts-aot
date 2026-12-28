@@ -349,7 +349,7 @@ fn e2e_promise_reject_emits_runtime_call() {
     );
     assert!(
         !rust.contains("into_owned"),
-        "`JsString::to_string_lossy` already returns `String`, so `.into_owned()` must not be \
+        "`JsString::to_std_string_lossy` already returns `String`, so `.into_owned()` must not be \
          emitted (it does not compile); got:\n{rust}"
     );
 }
@@ -532,10 +532,9 @@ fn e2e_promise_reject_with_string_local_emits_jsstring_conversion_not_bare_tostr
         "Promise.reject must lower to runtime call, got:\n{rust}"
     );
     assert!(
-        rust.contains("to_string_lossy"),
-        "Promise.reject with a string-typed Local must convert via JsString::to_string_lossy \
-         (regression: shape-based guard matched only MirExpr::Local, missing Field/Index; \
-         bare `.to_string()` on a JsString does not compile); got:\n{rust}"
+        !rust.contains("to_std_string_lossy"),
+        "Promise.reject with a string-typed Local must pass the JsString reason directly so lone \
+         surrogates survive the promise error channel; got:\n{rust}"
     );
     assert!(
         !rust.contains("s . to_string ()"),
@@ -562,11 +561,9 @@ fn e2e_promise_reject_with_string_index_access_emits_jsstring_conversion() {
         .expect("emit-rust must populate rust_source");
     let rust = common::normalize_rust(&rust);
     assert!(
-        rust.contains("to_string_lossy"),
-        "Promise.reject with a string-typed Index access must convert via JsString::to_string_lossy \
-         (regression: HIR Index ty was Type::Error placeholder, never resolved; \
-         guard never matched, emitted bare `.to_string()` on JsString which doesn't compile); \
-         got:\n{rust}"
+        !rust.contains("to_std_string_lossy"),
+        "Promise.reject with a string-typed Index access must pass the JsString reason directly so \
+         lone surrogates survive the promise error channel; got:\n{rust}"
     );
     assert!(
         !rust.contains("[0].to_string()"),

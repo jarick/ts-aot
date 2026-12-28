@@ -170,7 +170,7 @@ fn main() {
         ::core::option::Option::None
     );
     assert_eq!(
-        optional_return_coercion::fromString(&ctx).map(|s| s.to_string_lossy()),
+        optional_return_coercion::fromString(&ctx).map(|s| s.to_std_string_lossy()),
         ::core::option::Option::Some("a".to_string())
     );
     assert_eq!(

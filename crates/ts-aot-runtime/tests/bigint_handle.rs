@@ -1,12 +1,13 @@
 use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
 use ts_aot_runtime::{
-    __ts_aot_bigint_add, __ts_aot_bigint_div, __ts_aot_bigint_eq, __ts_aot_bigint_ge,
-    __ts_aot_bigint_gt, __ts_aot_bigint_le, __ts_aot_bigint_lt, __ts_aot_bigint_mul,
+    __ts_aot_bigint_add, __ts_aot_bigint_as_int_n, __ts_aot_bigint_as_uint_n, __ts_aot_bigint_div,
+    __ts_aot_bigint_eq, __ts_aot_bigint_from_number, __ts_aot_bigint_ge, __ts_aot_bigint_gt,
+    __ts_aot_bigint_invalid_bits, __ts_aot_bigint_le, __ts_aot_bigint_lt, __ts_aot_bigint_mul,
     __ts_aot_bigint_neg, __ts_aot_bigint_neq, __ts_aot_bigint_new, __ts_aot_bigint_not,
     __ts_aot_bigint_pow, __ts_aot_bigint_rem, __ts_aot_bigint_shl, __ts_aot_bigint_shr,
-    __ts_aot_bigint_sub, __ts_aot_bigint_to_number, __ts_aot_bigint_to_string, BigIntHandle,
-    BigIntSyntaxError, parse_string_integer_literal,
+    __ts_aot_bigint_sub, __ts_aot_bigint_to_number, __ts_aot_bigint_to_string, __ts_aot_catch_bind,
+    BigIntHandle, BigIntSyntaxError, CaughtValue, parse_string_integer_literal,
 };
 
 fn b(s: &str) -> BigIntHandle {
@@ -120,7 +121,7 @@ fn parse_string_integer_literal_accepts_decimal_with_leading_zero() {
 #[test]
 fn parse_string_integer_literal_signed_hex_is_syntax_error() {
     let err = parse_string_integer_literal("-0x10").err().unwrap();
-    assert!(err.message.contains("-0x10"));
+    assert_eq!(err.message, "Cannot convert -0x10 to a BigInt");
 }
 
 #[test]
@@ -139,13 +140,18 @@ fn parse_string_integer_literal_rejects_underscore_in_prefixed_hex() {
 }
 
 #[test]
-fn parse_string_integer_literal_returns_syntax_error_with_message() {
-    let err = parse_string_integer_literal("abc").err().unwrap();
-    assert!(
-        err.message.contains("abc"),
-        "syntax error message must quote the offending literal; got: {:?}",
-        err.message
-    );
+fn parse_string_integer_literal_returns_node_syntax_error_message() {
+    for (text, expected) in [
+        ("abc", "Cannot convert abc to a BigInt"),
+        ("0x", "Cannot convert 0x to a BigInt"),
+        ("12.5", "Cannot convert 12.5 to a BigInt"),
+        (" abc ", "Cannot convert  abc  to a BigInt"),
+        ("1_0", "Cannot convert 1_0 to a BigInt"),
+        ("0b2", "Cannot convert 0b2 to a BigInt"),
+    ] {
+        let err = parse_string_integer_literal(text).err().unwrap();
+        assert_eq!(err.message, expected, "literal {text:?}");
+    }
 }
 
 #[test]
@@ -172,10 +178,25 @@ fn bigint_new_invalid_string_panics_with_bigint_syntax_error() {
     let syntax_err = payload
         .downcast_ref::<BigIntSyntaxError>()
         .expect("panic payload must be BigIntSyntaxError");
-    assert!(
-        syntax_err.message.contains("not-a-number"),
-        "syntax error message must quote the offending literal; got: {:?}",
-        syntax_err.message
+    assert_eq!(
+        syntax_err.message,
+        "Cannot convert not-a-number to a BigInt"
+    );
+}
+
+#[test]
+fn bigint_parse_syntax_error_is_catchable_as_a_node_syntax_error() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_new("abc");
+    });
+    let payload = result.expect_err("invalid BigInt literal must panic");
+    let caught = __ts_aot_catch_bind(&*payload);
+    let CaughtValue::Str(units) = caught else {
+        panic!("BigInt syntax error must recover as a string payload");
+    };
+    assert_eq!(
+        String::from_utf16(&units).expect("error message is valid UTF-16"),
+        "SyntaxError: Cannot convert abc to a BigInt"
     );
 }
 
@@ -202,11 +223,28 @@ fn bigint_shr_by_positive_count_preserves_sign() {
 }
 
 #[test]
-fn bigint_shl_by_u32_max_count_yields_large_value() {
-    let r = __ts_aot_bigint_shl(&b("1234567890"), &b("4294967295"));
-    assert!(
-        !r.value().is_zero(),
-        "u32::MAX shift must yield a non-zero value"
+fn bigint_shl_rejects_result_bits_above_the_node_limit() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_shl(&b("1"), &b("1073741824"));
+    });
+    let msg = panic_text(result.expect_err("result above 2^30 bits must panic"));
+    assert_eq!(msg, "RangeError: Maximum BigInt size exceeded");
+    assert_eq!(
+        *__ts_aot_bigint_shl(&b("0"), &b("1073741824")).value(),
+        bi("0"),
+        "the zero short-circuit must still accept counts above the result limit"
+    );
+}
+
+#[test]
+fn bigint_shl_accepts_small_results_below_the_node_limit() {
+    assert_eq!(
+        *__ts_aot_bigint_shl(&b("1"), &b("1000")).value(),
+        bi("1") << 1000u32
+    );
+    assert_eq!(
+        *__ts_aot_bigint_shl(&b("-3"), &b("17")).value(),
+        bi("-393216")
     );
 }
 
@@ -239,45 +277,53 @@ fn bigint_shl_by_negative_count_at_min_i64_uses_magnitude_safely() {
 }
 
 #[test]
-fn bigint_shl_by_count_above_u64_wraps_modulo() {
-    let r = __ts_aot_bigint_shl(&b("1"), &b("18446744073709551617"));
-    assert_eq!(
-        *r.value(),
-        bi("2"),
-        "shift count u64::MAX+1 wraps to 1 via modulo, shl by 1"
-    );
+fn bigint_shl_by_huge_positive_count_throws_range_error() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_shl(&b("1"), &b("1267650600228229401496703205376"));
+    });
+    let msg = panic_text(result.expect_err("huge shift must panic"));
+    assert_eq!(msg, "RangeError: Maximum BigInt size exceeded");
 }
 
 #[test]
-fn bigint_shr_by_count_above_u64_wraps_modulo() {
-    let r = __ts_aot_bigint_shr(&b("256"), &b("18446744073709551617"));
-    assert_eq!(
-        *r.value(),
-        bi("128"),
-        "shift count u64::MAX+1 wraps to 1 via modulo, shr by 1"
-    );
+fn bigint_shr_by_huge_positive_count_is_zero_for_positive() {
+    let r = __ts_aot_bigint_shr(&b("1"), &b("1267650600228229401496703205376"));
+    assert_eq!(*r.value(), bi("0"));
 }
 
 #[test]
-fn bigint_shl_by_very_large_positive_count_wraps_modulo() {
+fn bigint_shr_by_huge_positive_count_is_minus_one_for_negative() {
+    let r = __ts_aot_bigint_shr(&b("-1"), &b("1267650600228229401496703205376"));
+    assert_eq!(*r.value(), bi("-1"));
+}
+
+#[test]
+fn bigint_shr_by_huge_negative_count_throws_range_error() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_shr(&b("1"), &b("-1267650600228229401496703205376"));
+    });
+    let msg = panic_text(result.expect_err("huge negative shift must panic"));
+    assert_eq!(msg, "RangeError: Maximum BigInt size exceeded");
+}
+
+#[test]
+fn bigint_shl_by_huge_negative_count_is_zero() {
+    let r = __ts_aot_bigint_shl(&b("1"), &b("-1267650600228229401496703205376"));
+    assert_eq!(*r.value(), bi("0"));
+}
+
+#[test]
+fn bigint_shl_by_huge_count_keeps_zero() {
+    let r = __ts_aot_bigint_shl(&b("0"), &b("1267650600228229401496703205376"));
+    assert_eq!(*r.value(), bi("0"));
+}
+
+#[test]
+fn bigint_shl_by_positive_count_65() {
     let baseline = __ts_aot_bigint_shl(&b("1"), &b("64"));
     assert_eq!(*baseline.value(), bi("18446744073709551616"));
     let r = __ts_aot_bigint_shl(&b("1"), &b("65"));
-    assert_eq!(
-        *r.value(),
-        bi("36893488147419103232"),
-        "shift count 65 wraps to 65 via modulo u64::MAX+1"
-    );
-}
-
-#[test]
-fn bigint_shl_by_count_equals_u64_max_plus_one_is_identity() {
-    let r = __ts_aot_bigint_shl(&b("42"), &b("18446744073709551616"));
-    assert_eq!(
-        *r.value(),
-        bi("42"),
-        "shift count u64::MAX+1 wraps to 0 via modulo, shl by 0 is identity"
-    );
+    assert_eq!(*r.value(), bi("36893488147419103232"));
 }
 
 #[test]
@@ -285,35 +331,14 @@ fn bigint_shl_by_count_above_max_throws_range_error() {
     let result = std::panic::catch_unwind(|| {
         let _ = __ts_aot_bigint_shl(&b("1"), &b("4294967296"));
     });
-    assert!(result.is_err());
-    let msg = result.unwrap_err();
-    let msg_str = msg
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| msg.downcast_ref::<&str>().copied())
-        .expect("panic message must be String or &str");
-    assert!(
-        msg_str.contains("RangeError"),
-        "Expected RangeError in panic message, got: {msg_str:?}",
-    );
+    let msg = panic_text(result.expect_err("shift above node's limit must panic"));
+    assert_eq!(msg, "RangeError: Maximum BigInt size exceeded");
 }
 
 #[test]
-fn bigint_shr_by_count_above_max_throws_range_error() {
-    let result = std::panic::catch_unwind(|| {
-        let _ = __ts_aot_bigint_shr(&b("256"), &b("4294967296"));
-    });
-    assert!(result.is_err());
-    let msg = result.unwrap_err();
-    let msg_str = msg
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| msg.downcast_ref::<&str>().copied())
-        .expect("panic message must be String or &str");
-    assert!(
-        msg_str.contains("RangeError"),
-        "Expected RangeError in panic message, got: {msg_str:?}",
-    );
+fn bigint_shr_by_count_above_max_is_zero() {
+    let r = __ts_aot_bigint_shr(&b("256"), &b("4294967296"));
+    assert_eq!(*r.value(), bi("0"));
 }
 
 #[test]
@@ -321,17 +346,8 @@ fn bigint_shr_by_negative_count_above_max_throws_range_error() {
     let result = std::panic::catch_unwind(|| {
         let _ = __ts_aot_bigint_shr(&b("256"), &b("-4294967296"));
     });
-    assert!(result.is_err());
-    let msg = result.unwrap_err();
-    let msg_str = msg
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| msg.downcast_ref::<&str>().copied())
-        .expect("panic message must be String or &str");
-    assert!(
-        msg_str.contains("RangeError"),
-        "Expected RangeError in panic message, got: {msg_str:?}",
-    );
+    let msg = panic_text(result.expect_err("negative shift above node's limit must panic"));
+    assert_eq!(msg, "RangeError: Maximum BigInt size exceeded");
 }
 
 #[test]
@@ -367,6 +383,13 @@ fn bigint_handle_is_cloneable() {
     let h = b("123");
     let h2 = h.clone();
     assert_eq!(*h.value(), *h2.value());
+}
+
+#[test]
+fn bigint_handle_clone_shares_storage() {
+    let h = b("123");
+    let h2 = h.clone();
+    assert!(std::ptr::eq(h.value(), h2.value()));
 }
 
 #[test]
@@ -593,16 +616,10 @@ fn bigint_to_string_rejects_radix_0() {
     let result = std::panic::catch_unwind(|| {
         let _ = __ts_aot_bigint_to_string(&b("42"), Some(0));
     });
-    assert!(result.is_err());
-    let msg = result.unwrap_err();
-    let msg_str = msg
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| msg.downcast_ref::<&str>().copied())
-        .expect("panic message must be String or &str");
-    assert!(
-        msg_str.contains("RangeError"),
-        "Expected RangeError in panic message, got: {msg_str:?}",
+    let msg = panic_text(result.expect_err("radix 0 must panic"));
+    assert_eq!(
+        msg,
+        "RangeError: toString() radix argument must be between 2 and 36"
     );
 }
 
@@ -611,16 +628,10 @@ fn bigint_to_string_rejects_radix_1() {
     let result = std::panic::catch_unwind(|| {
         let _ = __ts_aot_bigint_to_string(&b("42"), Some(1));
     });
-    assert!(result.is_err());
-    let msg = result.unwrap_err();
-    let msg_str = msg
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| msg.downcast_ref::<&str>().copied())
-        .expect("panic message must be String or &str");
-    assert!(
-        msg_str.contains("RangeError"),
-        "Expected RangeError in panic message, got: {msg_str:?}",
+    let msg = panic_text(result.expect_err("radix 1 must panic"));
+    assert_eq!(
+        msg,
+        "RangeError: toString() radix argument must be between 2 and 36"
     );
 }
 
@@ -629,16 +640,10 @@ fn bigint_to_string_rejects_radix_37() {
     let result = std::panic::catch_unwind(|| {
         let _ = __ts_aot_bigint_to_string(&b("42"), Some(37));
     });
-    assert!(result.is_err());
-    let msg = result.unwrap_err();
-    let msg_str = msg
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| msg.downcast_ref::<&str>().copied())
-        .expect("panic message must be String or &str");
-    assert!(
-        msg_str.contains("RangeError"),
-        "Expected RangeError in panic message, got: {msg_str:?}",
+    let msg = panic_text(result.expect_err("radix 37 must panic"));
+    assert_eq!(
+        msg,
+        "RangeError: toString() radix argument must be between 2 and 36"
     );
 }
 
@@ -647,16 +652,10 @@ fn bigint_to_string_rejects_radix_negative() {
     let result = std::panic::catch_unwind(|| {
         let _ = __ts_aot_bigint_to_string(&b("42"), Some(-2));
     });
-    assert!(result.is_err());
-    let msg = result.unwrap_err();
-    let msg_str = msg
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| msg.downcast_ref::<&str>().copied())
-        .expect("panic message must be String or &str");
-    assert!(
-        msg_str.contains("RangeError"),
-        "Expected RangeError in panic message, got: {msg_str:?}",
+    let msg = panic_text(result.expect_err("negative radix must panic"));
+    assert_eq!(
+        msg,
+        "RangeError: toString() radix argument must be between 2 and 36"
     );
 }
 
@@ -683,4 +682,227 @@ fn bigint_is_zero_and_is_negative_via_value() {
     assert!(!one.is_zero());
     assert!(neg_one.is_negative());
     assert!(!neg_one.is_zero());
+}
+
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}
+
+#[test]
+fn bigint_shr_by_1000_is_zero() {
+    let r = __ts_aot_bigint_shr(&b("42"), &b("1000"));
+    assert_eq!(*r.value(), bi("0"));
+}
+
+#[test]
+fn bigint_shl_by_3_is_336() {
+    let r = __ts_aot_bigint_shl(&b("42"), &b("3"));
+    assert_eq!(*r.value(), bi("336"));
+}
+
+#[test]
+fn bigint_pow_handles_large_special_bases() {
+    assert_eq!(*__ts_aot_bigint_pow(&b("0"), &b("5")).value(), bi("0"));
+    assert_eq!(
+        *__ts_aot_bigint_pow(&b("0"), &b("1267650600228229401496703205376")).value(),
+        bi("0")
+    );
+    assert_eq!(
+        *__ts_aot_bigint_pow(&b("1"), &b("1267650600228229401496703205376")).value(),
+        bi("1")
+    );
+    assert_eq!(*__ts_aot_bigint_pow(&b("-1"), &b("3")).value(), bi("-1"));
+    assert_eq!(
+        *__ts_aot_bigint_pow(&b("-1"), &b("1267650600228229401496703205376")).value(),
+        bi("1")
+    );
+    assert_eq!(
+        *__ts_aot_bigint_pow(&b("-1"), &b("1267650600228229401496703205377")).value(),
+        bi("-1")
+    );
+    assert_eq!(*__ts_aot_bigint_pow(&b("2"), &b("10")).value(), bi("1024"));
+    assert_eq!(*__ts_aot_bigint_pow(&b("2"), &b("0")).value(), bi("1"));
+    assert_eq!(*__ts_aot_bigint_pow(&b("0"), &b("0")).value(), bi("1"));
+}
+
+#[test]
+fn bigint_pow_rejects_results_above_the_node_size_limit() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_pow(&b("2"), &b("1073741824"));
+    });
+    let msg = panic_text(result.expect_err("over-limit result must panic"));
+    assert_eq!(msg, "RangeError: Maximum BigInt size exceeded");
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_pow(&b("3"), &b("1000000000"));
+    });
+    let msg = panic_text(result.expect_err("three to the billion exceeds the bit limit"));
+    assert_eq!(msg, "RangeError: Maximum BigInt size exceeded");
+}
+
+#[test]
+fn bigint_pow_accepts_results_within_the_node_size_limit() {
+    assert_eq!(
+        *__ts_aot_bigint_pow(&b("3"), &b("100")).value(),
+        bi("3").pow(100u32)
+    );
+    assert_eq!(
+        *__ts_aot_bigint_pow(&b("-2"), &b("1000")).value(),
+        bi("2").pow(1000u32)
+    );
+}
+
+#[test]
+fn bigint_pow_rejects_huge_exponent_before_allocating() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = __ts_aot_bigint_pow(&b("2"), &b("1267650600228229401496703205376"));
+    });
+    let msg = panic_text(result.expect_err("huge exponent must panic"));
+    assert_eq!(msg, "RangeError: Maximum BigInt size exceeded");
+}
+
+#[test]
+fn bigint_from_number_converts_integral_numbers() {
+    assert_eq!(*__ts_aot_bigint_from_number(5.0).value(), bi("5"));
+    assert_eq!(*__ts_aot_bigint_from_number(-5.0).value(), bi("-5"));
+    assert_eq!(*__ts_aot_bigint_from_number(0.0).value(), bi("0"));
+    assert_eq!(*__ts_aot_bigint_from_number(-0.0).value(), bi("0"));
+    assert_eq!(
+        *__ts_aot_bigint_from_number(1e21).value(),
+        bi("1000000000000000000000")
+    );
+    assert_eq!(
+        *__ts_aot_bigint_from_number(9_007_199_254_740_993.0).value(),
+        bi("9007199254740992")
+    );
+    assert_eq!(
+        *__ts_aot_bigint_from_number(18_446_744_073_709_551_616.0).value(),
+        bi("18446744073709551616")
+    );
+}
+
+#[test]
+fn bigint_from_number_rejects_non_integers() {
+    for value in [2.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let result = std::panic::catch_unwind(|| {
+            let _ = __ts_aot_bigint_from_number(value);
+        });
+        let msg = panic_text(result.expect_err("non-integer must panic"));
+        assert!(
+            msg.contains("RangeError: The number ") && msg.contains("is not an integer"),
+            "Expected node's RangeError message, got: {msg:?}",
+        );
+    }
+}
+
+#[test]
+fn bigint_as_int_n_wraps() {
+    assert_eq!(*__ts_aot_bigint_as_int_n(8.0, &b("255")).value(), bi("-1"));
+    assert_eq!(
+        *__ts_aot_bigint_as_int_n(8.0, &b("128")).value(),
+        bi("-128")
+    );
+    assert_eq!(*__ts_aot_bigint_as_int_n(0.0, &b("5")).value(), bi("0"));
+    assert_eq!(
+        *__ts_aot_bigint_as_int_n(8.0, &b("-129")).value(),
+        bi("127")
+    );
+    assert_eq!(*__ts_aot_bigint_as_int_n(8.0, &b("3")).value(), bi("3"));
+    assert_eq!(
+        *__ts_aot_bigint_as_int_n(64.0, &b("-9223372036854775808")).value(),
+        bi("-9223372036854775808")
+    );
+}
+
+#[test]
+fn bigint_as_uint_n_wraps() {
+    assert_eq!(*__ts_aot_bigint_as_uint_n(8.0, &b("-1")).value(), bi("255"));
+    assert_eq!(*__ts_aot_bigint_as_uint_n(0.0, &b("5")).value(), bi("0"));
+    assert_eq!(*__ts_aot_bigint_as_uint_n(8.0, &b("256")).value(), bi("0"));
+}
+
+#[test]
+fn bigint_as_n_truncates_negative_fractional_bits_to_zero() {
+    for bits in [-0.5, -1e-9, 0.9] {
+        assert_eq!(
+            *__ts_aot_bigint_as_int_n(bits, &b("5")).value(),
+            bi("0"),
+            "asIntN({bits}, 5n)"
+        );
+        assert_eq!(
+            *__ts_aot_bigint_as_uint_n(bits, &b("5")).value(),
+            bi("0"),
+            "asUintN({bits}, 5n)"
+        );
+    }
+}
+
+#[test]
+fn bigint_as_n_rejects_negative_bits() {
+    for result in [
+        std::panic::catch_unwind(|| {
+            let _ = __ts_aot_bigint_as_int_n(-1.0, &b("5"));
+        }),
+        std::panic::catch_unwind(|| {
+            let _ = __ts_aot_bigint_as_uint_n(-1.0, &b("5"));
+        }),
+    ] {
+        let msg = panic_text(result.expect_err("negative bits must panic"));
+        assert_eq!(
+            msg,
+            "RangeError: Invalid value: not (convertible to) a safe integer"
+        );
+    }
+}
+
+#[test]
+fn bigint_as_n_rejects_bits_above_the_safe_integer_limit() {
+    let too_large = 9_007_199_254_740_992.0_f64;
+    assert_eq!(too_large, 2_f64.powi(53));
+    for result in [
+        std::panic::catch_unwind(|| {
+            let _ = __ts_aot_bigint_as_int_n(too_large, &b("5"));
+        }),
+        std::panic::catch_unwind(|| {
+            let _ = __ts_aot_bigint_as_uint_n(too_large, &b("5"));
+        }),
+    ] {
+        let msg = panic_text(result.expect_err("bits 2^53 must panic"));
+        assert_eq!(
+            msg,
+            "RangeError: Invalid value: not (convertible to) a safe integer"
+        );
+    }
+    let max = 9_007_199_254_740_991.0;
+    assert_eq!(*__ts_aot_bigint_as_int_n(max, &b("1")).value(), bi("1"));
+    assert_eq!(*__ts_aot_bigint_as_uint_n(max, &b("1")).value(), bi("1"));
+}
+
+#[test]
+fn bigint_invalid_argument_messages_match_node() {
+    for (kind, value, expected) in [
+        (
+            0.0,
+            0.0,
+            "TypeError: Cannot convert a BigInt value to a number",
+        ),
+        (1.0, 5.0, "TypeError: Cannot convert 5 to a BigInt"),
+        (2.0, 0.0, "TypeError: Cannot convert undefined to a BigInt"),
+        (3.0, 0.0, "TypeError: Cannot convert null to a BigInt"),
+    ] {
+        let result = std::panic::catch_unwind(|| {
+            __ts_aot_bigint_invalid_bits(kind, value);
+        });
+        let msg = panic_text(result.expect_err("invalid BigInt arguments must throw"));
+        assert_eq!(msg, expected);
+    }
+}
+
+#[test]
+fn bigint_as_int_n_treats_nan_bits_as_zero() {
+    let r = __ts_aot_bigint_as_int_n(f64::NAN, &b("5"));
+    assert_eq!(*r.value(), bi("0"));
 }

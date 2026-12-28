@@ -7,15 +7,15 @@ fn with_ctx<R>(f: impl for<'a> FnOnce(&Ctx<'a>) -> R) -> R {
     run_in_arena(&H, f)
 }
 
-fn js(s: &str) -> JsString<'_> {
+fn js(s: &str) -> JsString {
     JsString::from(s)
 }
 
-fn keys(map: &IndexMap<JsString<'_>, JsString<'_>>) -> Vec<String> {
+fn keys(map: &IndexMap<JsString, JsString>) -> Vec<String> {
     with_ctx(|ctx| {
         __ts_aot_object_keys(ctx, map)
             .iter()
-            .map(JsString::to_string_lossy)
+            .map(JsString::to_std_string_lossy)
             .collect()
     })
 }
@@ -43,12 +43,12 @@ fn object_keys_emits_integer_indices_first_in_ascending_numeric_order() {
     let mut map: IndexMap<JsString, JsString> = IndexMap::new();
     map.insert(js("2"), js("x"));
     map.insert(js("1"), js("y"));
-    map.insert(JsString::Raw(&three), js("z"));
+    map.insert(JsString::from(&three[..]), js("z"));
     assert_eq!(
         keys(&map),
         owned(&["1", "2", "3"]),
         "Object.keys() must emit canonical integer indices in ascending numeric order, \
-         regardless of insertion order (ECMAScript OwnPropertyKeys) — both Valid and Raw \
+         regardless of insertion order (ECMAScript OwnPropertyKeys) — both UTF-8 and UTF-16 \
          JsString integer keys must be classified and ordered together"
     );
 }
@@ -57,13 +57,13 @@ fn object_keys_emits_integer_indices_first_in_ascending_numeric_order() {
 fn object_keys_recognises_integer_index_via_raw_jsstring() {
     let seven = [u16::from(b'7')];
     let mut map: IndexMap<JsString, JsString> = IndexMap::new();
-    let raw_index = JsString::Raw(&seven);
+    let raw_index = JsString::from(&seven[..]);
     map.insert(raw_index, js("v"));
     map.insert(js("z"), js("w"));
     assert_eq!(
         keys(&map),
         owned(&["7", "z"]),
-        "Raw JsString integer-index key (7) must be classified as int index, not string key"
+        "UTF-16 JsString integer-index key (7) must be classified as int index, not string key"
     );
 }
 

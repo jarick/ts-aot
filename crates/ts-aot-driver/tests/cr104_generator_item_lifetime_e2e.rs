@@ -113,11 +113,12 @@ const LIFETIME_FREE_GENERATORS: &str = "function* numbers(): Generator<number> {
      export function genVoid(): number { let n = 0; for (const v of empty()) { n = n + 1; } return n; }";
 
 #[test]
-fn a_generator_of_string_is_refused_by_its_item_type() {
-    let message = refused_with_e0515(GENERATOR_OF_STRING);
-    assert!(
-        message.contains("'static"),
-        "the refusal must name the `'static` producer bound; got: {message}"
+fn a_generator_of_string_is_accepted_and_runs() {
+    run_sequence(
+        "cr104_generator_of_string",
+        GENERATOR_OF_STRING,
+        &["got"],
+        &["1"],
     );
 }
 
@@ -127,13 +128,23 @@ fn a_generator_of_an_array_is_refused_by_its_item_type() {
 }
 
 #[test]
-fn a_generator_of_an_optional_string_is_refused_by_its_item_type() {
-    refused_with_e0515(GENERATOR_OF_OPTIONAL_STRING);
+fn a_generator_of_an_optional_string_is_accepted_and_runs() {
+    run_sequence(
+        "cr104_generator_of_optional_string",
+        GENERATOR_OF_OPTIONAL_STRING,
+        &["got"],
+        &["1"],
+    );
 }
 
 #[test]
-fn an_async_generator_of_string_is_refused_by_its_item_type() {
-    refused_with_e0515(ASYNC_GENERATOR_OF_STRING);
+fn an_async_generator_of_string_is_accepted_and_runs() {
+    run_sequence(
+        "cr104_async_generator_of_string",
+        ASYNC_GENERATOR_OF_STRING,
+        &["got"],
+        &["1"],
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use super::super::literals::integer_literal_fits;
 use super::super::types::emit_type_id_with_ctx;
-use super::expr::emit_expr;
+use super::coerce::emit_binding_value;
 use super::helpers::{is_dynamic_expr, is_float_type, is_integer_type, loop_label, value_ty};
 use super::stmt::{emit_stmt, let_init_tokens};
 use crate::error::BackendError;
@@ -19,7 +19,7 @@ pub(super) fn emit_switch(
     emit_env: &EmitEnv,
     body_ctx: &BodyCtx,
 ) -> Result<TokenStream, BackendError> {
-    let disc_expr = emit_expr(disc, ctx, emit_env, body_ctx)?;
+    let disc_expr = emit_binding_value(disc, ctx, emit_env, body_ctx)?;
     let switch_ident = format_ident!("__switch_{}", body_ctx.alloc_block_id());
     let prev_break = body_ctx.break_label();
     body_ctx.set_break_label(Some(switch_ident.clone()));

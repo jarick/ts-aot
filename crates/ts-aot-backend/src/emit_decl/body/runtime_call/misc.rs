@@ -9,12 +9,12 @@ use super::super::equality_optional::emit_typeof;
 use super::super::expr::emit_expr;
 use super::super::helpers::{is_display_supported_reason, type_requires_arena, value_ty};
 use super::super::place::expr_base_ty;
-use super::strings::{emit_js_string_arg, emit_js_string_owned};
+use super::strings::emit_js_string_arg;
 use crate::error::BackendError;
-use proc_macro2::{Ident, Literal, TokenStream};
+use proc_macro2::{Ident, TokenStream};
 use quote::quote;
 use ts_aot_core::{StructId, Type, TypeId, TypeTable};
-use ts_aot_ir_mir::{MirDecl, MirExpr, RuntimeOp};
+use ts_aot_ir_mir::{MirExpr, RuntimeOp};
 
 fn struct_key(ty: &Type, types: &TypeTable) -> Option<StructId> {
     match ty {
@@ -63,15 +63,10 @@ fn struct_identity_field(
         return None;
     }
     let a_struct = a_key;
-    let field = emit_env
-        .program
-        .declarations
-        .iter()
-        .find_map(|decl| match decl {
-            MirDecl::Struct(s) if s.id == a_struct => s.fields.first(),
-            _ => None,
-        })?;
-    Some(ctx.struct_field_ident(a_struct, field.id))
+    if !ctx.struct_has_fields(a_struct) {
+        return None;
+    }
+    Some(ctx.struct_identity_ident(a_struct))
 }
 
 pub(super) fn emit_misc_runtime_call(
@@ -243,23 +238,17 @@ pub(super) fn emit_misc_runtime_call(
                     _ => None,
                 });
                 let reason = match &args[0] {
-                    MirExpr::String { id, .. } => {
-                        let lit = Literal::string(id.as_str());
-                        quote!(ts_aot_runtime::JsString::from(#lit).to_string_lossy())
-                    }
-                    _ if matches!(base_ty.and_then(|ty| types.resolve(ty)), Some(Type::String)) => {
-                        let js = emit_js_string_owned(&args[0], ctx, emit_env, body_ctx)?;
-                        quote!(#js.to_string_lossy())
-                    }
+                    MirExpr::Unit => quote!(ts_aot_runtime::CaughtValue::Undefined),
+                    MirExpr::Null { .. } => quote!(ts_aot_runtime::CaughtValue::Null),
                     _ => {
                         let reason_ty = base_ty.and_then(|ty| types.resolve(ty));
-                        if !is_display_supported_reason(reason_ty) {
+                        let literal = matches!(&args[0], MirExpr::String { .. } | MirExpr::Bool(_));
+                        if !literal && !is_display_supported_reason(reason_ty) {
                             return Err(BackendError::NotImplemented(
                                 "promise reject: unsupported reason type",
                             ));
                         }
-                        let inner = emit_expr(&args[0], ctx, emit_env, body_ctx)?;
-                        quote!(#inner.to_string())
+                        emit_owned_value(&args[0], ctx, emit_env, body_ctx)?
                     }
                 };
                 Ok(quote!(#name::<#ty_tokens>(#reason)))

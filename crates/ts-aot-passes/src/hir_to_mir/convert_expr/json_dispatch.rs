@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use ts_aot_core::{Span, StructId, Type, TypeId, TypeTable};
+use ts_aot_core::{NullishKinds, Span, StructId, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{HirCallee, HirExpr};
 use ts_aot_ir_mir::{MirExpr, MirStmt, RuntimeOp};
 
@@ -145,6 +145,23 @@ impl ExprConverter {
             (JsonOpKind::Stringify, Some(Type::String)) => RuntimeOp::JsonStringifyString,
             (JsonOpKind::Stringify, _) => RuntimeOp::JsonStringify,
         };
+        if op_kind == JsonOpKind::Stringify
+            && matches!(
+                types.resolve(target_ty),
+                Some(Type::Optional { nullish, .. }) if nullish.null && nullish.undefined
+            )
+        {
+            ctx.error(
+                "E0406",
+                "JSON.stringify cannot serialize a value whose type is a single optional that may \
+                 be both null and undefined: the AOT optional collapses the two absent states \
+                 into one, so it cannot choose between the string `\"null\"` and the undefined \
+                 result; narrow the value to `T | null` or `T | undefined`, or use a nested \
+                 optional type alias such as `type Nullable = T | null; Nullable | undefined`",
+                Span::new(0, 0),
+            );
+            return Some(MirExpr::Unit);
+        }
         let mir_args: Vec<MirExpr> = args
             .iter()
             .map(|a| {
@@ -161,7 +178,21 @@ impl ExprConverter {
             .collect();
         let result_ty = match op_kind {
             JsonOpKind::Parse => target_ty,
-            JsonOpKind::Stringify => types.intern(&Type::String),
+            JsonOpKind::Stringify => {
+                let string_ty = types.intern(&Type::String);
+                let may_be_undefined = matches!(
+                    types.resolve(target_ty),
+                    Some(Type::Optional { nullish, .. }) if nullish.undefined && !nullish.null
+                );
+                if may_be_undefined {
+                    types.intern(&Type::Optional {
+                        inner: string_ty,
+                        nullish: NullishKinds::UNDEFINED_ONLY,
+                    })
+                } else {
+                    string_ty
+                }
+            }
         };
         let dest = self.fresh_local();
         self.push_temp_local(dest, result_ty);

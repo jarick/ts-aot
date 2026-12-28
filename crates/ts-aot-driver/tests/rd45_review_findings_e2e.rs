@@ -167,7 +167,7 @@ fn tags_declared_after_the_call_keep_their_declared_return_types() {
                 println!(\"{}\", rd45_tag_types::noSub(&ctx));\n    \
                 println!(\"{}\", rd45_tag_types::zeroArgs(&ctx));\n    \
                 println!(\"{}\", rd45_tag_types::voidTag(&ctx));\n    \
-                println!(\"{}\", rd45_tag_types::stringTag(&ctx).to_string_lossy());\n";
+                println!(\"{}\", rd45_tag_types::stringTag(&ctx).to_std_string_lossy());\n";
     let main = preamble(body);
     run_matching_node(
         "rd45_tag_types",

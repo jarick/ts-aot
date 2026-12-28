@@ -293,6 +293,8 @@ fn typeof_of_type(ty: TypeId, emit_env: &EmitEnv) -> Option<&'static str> {
             | Type::Date
             | Type::ArrayBuffer
             | Type::WeakMap { .. }
+            | Type::WeakSet { .. }
+            | Type::WeakRef { .. }
             | Type::Int8Array
             | Type::Uint8Array
             | Type::Uint8ClampedArray

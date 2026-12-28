@@ -100,7 +100,7 @@ fn numeric_prints(package: &str, calls: &[&str]) -> Vec<String> {
 fn string_prints(package: &str, calls: &[&str]) -> Vec<String> {
     calls
         .iter()
-        .map(|call| format!("{package}::{call}(&ctx).to_string_lossy()"))
+        .map(|call| format!("{package}::{call}(&ctx).to_std_string_lossy()"))
         .collect()
 }
 
@@ -248,8 +248,8 @@ fn rd55_string_accumulator_temporaries_are_not_erased_units() {
         "rd55_acc_string",
         &rust,
         &[
-            ":ts_aot_runtime::JsString<'a>=__ts_aot_string_concat(__ctx,&s,&b)",
-            ":ts_aot_runtime::JsString<'a>=",
+            ":ts_aot_runtime::JsString=__ts_aot_string_concat(__ctx,&s,&b)",
+            ":ts_aot_runtime::JsString=",
         ],
     );
 }

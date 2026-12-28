@@ -86,9 +86,9 @@ const GENERATOR_THAT_ALLOCATES: &str = "function* gen(): Generator<number> { \
      const xs: number[] = [1, 2, 3]; yield xs[0]; } \
      export function got(): number { const it = gen(); const a = it.next(); return a.value ?? -1; }";
 
-const GENERATOR_WITH_ARENA_PARAMETER: &str = "function* gen(s: string): Generator<string> { yield s; } \
-     export function got(): number { const it = gen(\"hi\"); const a = it.next(); \
-     return (a.value ?? \"\").length; }";
+const GENERATOR_WITH_STRING_PARAMETER: &str = "function* gen(s: string): Generator<string> { yield s; } \
+     export function got(): number { let n = 0; for (const v of gen(\"hi\")) { n = n + v.length; } \
+     return n; }";
 
 const GENERATOR_WITHOUT_CAPTURES: &str = "function* one(): Generator<number> { yield 1; yield 2; } \
      export function got(): number { const it = one(); const a = it.next(); const b = it.next(); \
@@ -114,8 +114,12 @@ fn a_generator_body_that_builds_an_arena_backed_value_is_refused() {
 }
 
 #[test]
-fn a_generator_body_that_reads_an_arena_backed_parameter_is_refused() {
-    refused(GENERATOR_WITH_ARENA_PARAMETER);
+fn a_generator_body_that_reads_an_owned_string_parameter_still_compiles_and_runs() {
+    run_and_normalize(
+        "rd15_generator_string_parameter",
+        GENERATOR_WITH_STRING_PARAMETER,
+        "2",
+    );
 }
 
 #[test]

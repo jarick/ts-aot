@@ -282,8 +282,8 @@ fn object_is_aliased_struct_locals_compare_shared_field_identity() {
         "each operand must be evaluated exactly once into its own binding, got: {s}"
     );
     assert!(
-        compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_a).f0)")
-            && compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_b).f0)"),
+        compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_a).__ts_aot_identity)")
+            && compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_b).__ts_aot_identity)"),
         "two distinct locals of a declared struct must be compared by the shared field cell of \
          their object, so `const q = p` answers `true` at runtime, got: {s}"
     );
@@ -317,8 +317,8 @@ fn object_is_optional_struct_locals_compare_shared_field_identity() {
         "Object.is on optional struct locals must not use the runtime helper, got: {s}"
     );
     assert!(
-        compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_left_0).f0)")
-            && compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_right_0).f0)"),
+        compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_left_0).__ts_aot_identity)")
+            && compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_right_0).__ts_aot_identity)"),
         "two present optional locals of a declared struct must be compared by the shared field \
          cell of their object, so an alias answers `true` at runtime, got: {s}"
     );
@@ -409,8 +409,8 @@ fn object_is_optional_struct_versus_plain_struct_compares_shared_field_identity(
         "Object.is on struct locals must not use the runtime helper, got: {s}"
     );
     assert!(
-        compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_left_0).f0)")
-            && compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_b).f0)"),
+        compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_left_0).__ts_aot_identity)")
+            && compact.contains("::std::rc::Rc::as_ptr(&(__ts_aot_b).__ts_aot_identity)"),
         "a present optional local and a plain local of the same struct hold one object, so they \
          must be compared by the shared field cell of that object, got: {s}"
     );

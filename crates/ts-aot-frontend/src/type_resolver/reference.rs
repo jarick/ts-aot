@@ -11,6 +11,7 @@ pub struct TypeLookup<'a> {
     pub aliases: Option<&'a HashMap<String, TypeId>>,
     pub class_types: Option<&'a HashMap<String, TypeId>>,
     pub type_params: Option<&'a TypeParamMap>,
+    pub finalization_registry_shadowed: bool,
 }
 
 pub(super) fn resolve_type_reference(
@@ -33,6 +34,16 @@ pub(super) fn resolve_type_reference(
             if let Some(id) = try_resolve_builtin_generic(name, r, types, lookup, &mut diagnostics)
             {
                 return id;
+            }
+            if name == "FinalizationRegistry" {
+                if let Some(diag) = diagnostics.as_mut() {
+                    diag.push(Diagnostic::error(
+                        "E0500",
+                        crate::expr::FINALIZATION_REGISTRY_UNSUPPORTED.to_string(),
+                        core_span_from_oxc(r.span),
+                    ));
+                }
+                return types.intern(&Type::Error);
             }
             match type_from_ident(name) {
                 Some(t) => types.intern(&t),
@@ -286,21 +297,173 @@ impl BuiltInGeneric for WeakMapGeneric {
     }
 }
 
-fn is_supported_weakmap_value_type(value: TypeId, types: &TypeTable) -> bool {
-    if value.raw() == 0 {
-        return true;
+struct WeakSetGeneric;
+
+impl BuiltInGeneric for WeakSetGeneric {
+    fn name(&self) -> &'static str {
+        "WeakSet"
     }
+    fn try_resolve(
+        &self,
+        r: &oxc_ast::ast::TSTypeReference<'_>,
+        types: &mut TypeTable,
+        lookup: &TypeLookup<'_>,
+        diagnostics: &mut Option<&mut DiagnosticBag>,
+    ) -> Option<TypeId> {
+        let type_args = r.type_arguments.as_ref();
+        match type_args {
+            Some(args) if args.params.len() == 1 => {
+                let key_id = resolve_simple_type(
+                    Some(&args.params[0]),
+                    types,
+                    lookup,
+                    (*diagnostics).as_deref_mut(),
+                )
+                .unwrap_or_else(|| types.intern(&Type::Error));
+                if !is_supported_weakmap_key_type(key_id, types) {
+                    if let Some(diag) = (*diagnostics).as_deref_mut() {
+                        let key_ty = types.resolve(key_id);
+                        let detail = match key_ty {
+                            Some(Type::Error) => "the bare `object` type is not supported as a WeakSet key until a full identity-bearing handle is available; use a concrete struct type instead.".to_string(),
+                            _ => format!("WeakSet keys must be concrete struct types so the compiler can emit an identity-bearing handle; got key type {key_ty:?}"),
+                        };
+                        diag.push(Diagnostic::warning(
+                            "E0403",
+                            format!("WeakSet<T> key must be a struct type. {detail}"),
+                            core_span_from_oxc(r.span),
+                        ));
+                    }
+                    return Some(types.intern(&Type::Error));
+                }
+                Some(types.intern(&Type::WeakSet { key: key_id }))
+            }
+            Some(args) => {
+                if let Some(diag) = (*diagnostics).as_deref_mut() {
+                    diag.push(Diagnostic::warning(
+                        "E0403",
+                        format!(
+                            "WeakSet<T> requires exactly one type argument, got {}",
+                            args.params.len()
+                        ),
+                        core_span_from_oxc(r.span),
+                    ));
+                }
+                Some(types.intern(&Type::Error))
+            }
+            None => {
+                if let Some(diag) = (*diagnostics).as_deref_mut() {
+                    diag.push(Diagnostic::warning(
+                        "E0403",
+                        "WeakSet<T> requires type arguments; bare `WeakSet` is not a valid type annotation. Use `WeakSet<T>` with a concrete key type.".to_string(),
+                        core_span_from_oxc(r.span),
+                    ));
+                }
+                Some(types.intern(&Type::Error))
+            }
+        }
+    }
+}
+
+struct WeakRefGeneric;
+
+impl BuiltInGeneric for WeakRefGeneric {
+    fn name(&self) -> &'static str {
+        "WeakRef"
+    }
+    fn try_resolve(
+        &self,
+        r: &oxc_ast::ast::TSTypeReference<'_>,
+        types: &mut TypeTable,
+        lookup: &TypeLookup<'_>,
+        diagnostics: &mut Option<&mut DiagnosticBag>,
+    ) -> Option<TypeId> {
+        let type_args = r.type_arguments.as_ref();
+        match type_args {
+            Some(args) if args.params.len() == 1 => {
+                let target_id = resolve_simple_type(
+                    Some(&args.params[0]),
+                    types,
+                    lookup,
+                    (*diagnostics).as_deref_mut(),
+                )
+                .unwrap_or_else(|| types.intern(&Type::Error));
+                if !is_supported_weakmap_key_type(target_id, types) {
+                    if let Some(diag) = (*diagnostics).as_deref_mut() {
+                        let target_ty = types.resolve(target_id);
+                        let detail = match target_ty {
+                            Some(Type::Error) => "the bare `object` type is not supported as a WeakRef target until a full identity-bearing handle is available; use a concrete struct type instead.".to_string(),
+                            _ => format!("WeakRef targets must be concrete struct types so the compiler can emit an identity-bearing handle; got target type {target_ty:?}"),
+                        };
+                        diag.push(Diagnostic::warning(
+                            "E0403",
+                            format!("WeakRef<T> target must be a struct type. {detail}"),
+                            core_span_from_oxc(r.span),
+                        ));
+                    }
+                    return Some(types.intern(&Type::Error));
+                }
+                Some(types.intern(&Type::WeakRef { target: target_id }))
+            }
+            Some(args) => {
+                if let Some(diag) = (*diagnostics).as_deref_mut() {
+                    diag.push(Diagnostic::warning(
+                        "E0403",
+                        format!(
+                            "WeakRef<T> requires exactly one type argument, got {}",
+                            args.params.len()
+                        ),
+                        core_span_from_oxc(r.span),
+                    ));
+                }
+                Some(types.intern(&Type::Error))
+            }
+            None => {
+                if let Some(diag) = (*diagnostics).as_deref_mut() {
+                    diag.push(Diagnostic::warning(
+                        "E0403",
+                        "WeakRef<T> requires type arguments; bare `WeakRef` is not a valid type annotation. Use `WeakRef<T>` with a concrete target type.".to_string(),
+                        core_span_from_oxc(r.span),
+                    ));
+                }
+                Some(types.intern(&Type::Error))
+            }
+        }
+    }
+}
+
+fn is_supported_weakmap_value_type(value: TypeId, types: &TypeTable) -> bool {
     matches!(types.resolve(value), Some(Type::I64))
 }
 
-fn is_supported_weakmap_key_type(key: TypeId, types: &TypeTable) -> bool {
-    if let Some(Type::Error) = types.resolve(key) {
-        return false;
-    }
-    if key.raw() == 0 {
-        return true;
-    }
-    matches!(types.resolve(key), Some(Type::Struct { .. }))
+pub(crate) fn is_supported_weakmap_key_type(key: TypeId, types: &TypeTable) -> bool {
+    matches!(
+        types.resolve(key),
+        Some(
+            Type::Struct { .. }
+                | Type::Array { .. }
+                | Type::Fn { .. }
+                | Type::Promise { .. }
+                | Type::WeakMap { .. }
+                | Type::WeakSet { .. }
+                | Type::WeakRef { .. }
+                | Type::ArrayBuffer
+                | Type::Int8Array
+                | Type::Uint8Array
+                | Type::Uint8ClampedArray
+                | Type::Int16Array
+                | Type::Uint16Array
+                | Type::Int32Array
+                | Type::Uint32Array
+                | Type::Float32Array
+                | Type::Float64Array
+        )
+    )
 }
 
-const BUILTIN_GENERICS: &[&dyn BuiltInGeneric] = &[&ArrayGeneric, &PromiseGeneric, &WeakMapGeneric];
+const BUILTIN_GENERICS: &[&dyn BuiltInGeneric] = &[
+    &ArrayGeneric,
+    &PromiseGeneric,
+    &WeakMapGeneric,
+    &WeakSetGeneric,
+    &WeakRefGeneric,
+];

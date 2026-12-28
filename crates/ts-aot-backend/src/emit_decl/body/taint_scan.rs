@@ -269,6 +269,7 @@ fn self_capture_scan_throwing(
                         | RuntimeOp::ArraySet
                         | RuntimeOp::MapSet
                         | RuntimeOp::WeakMapSet
+                        | RuntimeOp::WeakSetAdd
                 ) && args
                     .iter()
                     .skip(1)
@@ -304,11 +305,20 @@ fn self_capture_scan_throwing(
                 {
                     taint.taint_whole(*dest);
                 }
+                if matches!(op, RuntimeOp::WeakRefNew)
+                    && let Some(dest) = dest
+                    && carries
+                {
+                    taint.taint_whole(*dest);
+                }
                 if matches!(
                     op,
                     RuntimeOp::ArrayGet
                         | RuntimeOp::ArrayGetOrDefault
                         | RuntimeOp::ArrayGetOptional
+                        | RuntimeOp::MapGet
+                        | RuntimeOp::WeakMapGet
+                        | RuntimeOp::WeakRefDeref
                 ) && let Some(dest) = dest
                     && args.first().is_some_and(|container| {
                         expr_may_hold_self_capture(container, self_param, taint, emit_env)
@@ -322,6 +332,7 @@ fn self_capture_scan_throwing(
                         | RuntimeOp::ArraySet
                         | RuntimeOp::MapSet
                         | RuntimeOp::WeakMapSet
+                        | RuntimeOp::WeakSetAdd
                 ) && args
                     .iter()
                     .skip(1)
