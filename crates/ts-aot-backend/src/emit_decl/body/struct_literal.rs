@@ -99,6 +99,7 @@ pub(super) fn emit_struct_literal_expr(
         emitted.push(quote!(#field: ::std::rc::Rc::new(::core::cell::RefCell::new(#value_tokens))));
     }
     let listed: HashSet<FieldId> = fields.iter().map(|(id, _)| *id).collect();
+    let has_fields = !declared.is_empty();
     let mut budget = super::super::CONST_DEFAULT_BUDGET;
     for (fid, fty) in declared {
         if listed.contains(&fid) {
@@ -114,6 +115,10 @@ pub(super) fn emit_struct_literal_expr(
             super::super::types::LifetimeMode::Full,
         )?;
         emitted.push(quote!(#fname: ::std::rc::Rc::new(::core::cell::RefCell::new(#fdef))));
+    }
+    if has_fields {
+        let identity = ctx.struct_identity_ident(*struct_id);
+        emitted.push(quote!(#identity: ::std::rc::Rc::new(())));
     }
     if ctx.struct_needs_lifetime(*struct_id) {
         Ok(quote!(#name {

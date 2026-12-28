@@ -103,3 +103,11 @@ stop mid-change, revert your own incomplete hunk first.
 `ts-aot-test-support` creates crates under `std::env::temp_dir()`. On this
 machine that directory is not writable, so cargo tests fail with
 `PermissionDenied` unless `TEMP`/`TMP` point inside the repository (see rule 1).
+
+## 11. Weak builtins are strong; FinalizationRegistry is not supported
+
+`WeakRef`, `WeakMap`, and `WeakSet` are implemented with strong semantics: no
+collection is observed, the target lives for the enclosing arena/request, and
+`WeakRef.prototype.deref()` always returns the target. `FinalizationRegistry`
+does not exist in this target; referencing it as a value, as a type, or with
+`new` is refused with the `E0500` unsupported-feature diagnostic.

@@ -298,8 +298,8 @@ fn main() {
     let field_names = struct_field_names(&rust, "Box");
     assert_eq!(
         field_names,
-        vec!["size".to_owned()],
-        "the instance struct must hold exactly its own fields (`size`); got {field_names:?} in:\n{flat}"
+        vec!["size".to_owned(), "__ts_aot_identity".to_owned()],
+        "the instance struct must hold exactly its own fields (`size`) plus the hidden identity token; got {field_names:?} in:\n{flat}"
     );
     assert!(
         !field_names.iter().any(|name| name == "made"),
@@ -1985,7 +1985,7 @@ fn main() {
     let flat = normalized(&rust);
     assert!(
         flat.contains(
-            "get_or_insert_with(||C{x:::std::rc::Rc::new(::core::cell::RefCell::new(0.0))})"
+            "get_or_insert_with(||C{x:::std::rc::Rc::new(::core::cell::RefCell::new(0.0)),__ts_aot_identity:::std::rc::Rc::new(())})"
         ),
         "a struct-typed global without a static initializer must lazily build the default instance \
          through `get_or_insert_with`; got:\n{flat}"

@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 
-use ts_aot_core::{Atom, Span, StructId, Type, TypeId, TypeTable};
-use ts_aot_ir_hir::{HirCallee, HirExpr, HirUnaryOp};
-use ts_aot_ir_mir::{MirExpr, MirPlace, MirStmt, RuntimeOp, UnaryOp};
+use ts_aot_core::{Atom, NullishKinds, Span, StructId, Type, TypeId, TypeTable};
+use ts_aot_ir_hir::{HirBinaryOp, HirCallee, HirExpr, HirUnaryOp};
+use ts_aot_ir_mir::{MirBlock, MirExpr, MirPlace, MirStmt, RuntimeOp, UnaryOp};
 
 use crate::PassContext;
-use crate::hir_to_mir::convert_expr::util::{has_potential_side_effects, hir_expr_type_id};
+use crate::hir_to_mir::convert_expr::util::{
+    has_potential_side_effects, hir_expr_type_id, is_numeric_type_for_array_len,
+};
 use crate::hir_to_mir::converter::ExprConverter;
 use crate::lower_generators::GENERATOR_DIAG_DEFERRED_METHOD;
 
@@ -149,7 +151,7 @@ fn js_trim(text: &str) -> &str {
     text.trim_matches(is_java_script_whitespace)
 }
 
-fn js_string_to_number(text: &str) -> f64 {
+pub(super) fn js_string_to_number(text: &str) -> f64 {
     let trimmed = js_trim(text);
     if trimmed.is_empty() {
         return 0.0;
@@ -504,7 +506,7 @@ impl ExprConverter {
         ty: TypeId,
         out: &mut Vec<MirStmt>,
         shared_struct_ids: &mut HashMap<TypeId, StructId>,
-        _shared_next_struct: &mut u32,
+        shared_next_struct: &mut u32,
         types: &mut TypeTable,
         ctx: &mut PassContext,
     ) -> Option<MirExpr> {
@@ -640,6 +642,19 @@ impl ExprConverter {
             });
             return Some(MirExpr::Local(dest));
         }
+        if let Some(mir) = self.try_number_instance_method_dispatch(
+            callee,
+            args,
+            recv.clone(),
+            &mir_args,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        ) {
+            return Some(mir);
+        }
         if let Some(recv_owner) = array_push_receiver(inner.as_ref(), types) {
             debug_assert!(
                 recv.is_some(),
@@ -665,7 +680,7 @@ impl ExprConverter {
                     recv_owner,
                     out,
                     shared_struct_ids,
-                    _shared_next_struct,
+                    shared_next_struct,
                     types,
                     ctx,
                 )
@@ -718,7 +733,7 @@ impl ExprConverter {
                     recv_owner,
                     out,
                     shared_struct_ids,
-                    _shared_next_struct,
+                    shared_next_struct,
                     types,
                     ctx,
                 )
@@ -1184,6 +1199,131 @@ impl ExprConverter {
         None
     }
 
+    pub(in crate::hir_to_mir::convert_expr) fn try_number_instance_method_dispatch(
+        &mut self,
+        callee: &HirCallee,
+        args: &[HirExpr],
+        recv: Option<MirExpr>,
+        mir_args: &[MirExpr],
+        out: &mut Vec<MirStmt>,
+        shared_struct_ids: &mut HashMap<TypeId, StructId>,
+        shared_next_struct: &mut u32,
+        types: &mut TypeTable,
+        ctx: &mut PassContext,
+    ) -> Option<MirExpr> {
+        let (owner, field_name, span) = indirect_method_field(callee)?;
+        let method = field_name.as_str();
+        let op = number_method_op(method)?;
+        let optional_inner = optional_number_inner(owner, types);
+        if !number_valued(owner, types) && optional_inner.is_none() {
+            return None;
+        }
+        if mir_args.len() > 1 {
+            ctx.error(
+                "E0406",
+                format!(
+                    "Number.prototype.{method}() takes at most one argument; got {}",
+                    mir_args.len()
+                ),
+                span,
+            );
+            return Some(MirExpr::Unit);
+        }
+        if let Some(argument) = args.first()
+            && !number_valued(argument, types)
+            && !matches!(argument, HirExpr::Undefined(_))
+        {
+            ctx.error(
+                "E0406",
+                format!(
+                    "Number.prototype.{method}() in AOT requires a number-typed argument; \
+                     string and other coercions of the radix/digits argument are not supported"
+                ),
+                span,
+            );
+            return Some(MirExpr::Unit);
+        }
+        let receiver = match recv {
+            Some(recv) => recv,
+            None => self.convert_expr(
+                owner,
+                out,
+                shared_struct_ids,
+                shared_next_struct,
+                types,
+                ctx,
+            ),
+        };
+        let string_ty = types.intern(&Type::String);
+        let argument = present_arg(mir_args, 0);
+        if let Some((inner, nullish)) = optional_inner {
+            let bool_ty = types.intern(&Type::Bool);
+            let dest = self.fresh_local();
+            self.push_temp_local(dest, string_ty);
+            out.push(MirStmt::Let {
+                local: dest,
+                ty: string_ty,
+                init: None,
+                mutable: true,
+            });
+            let inner_dest = self.fresh_local();
+            self.push_temp_local(inner_dest, string_ty);
+            let mut runtime_args = vec![MirExpr::UnwrapOptional {
+                expr: Box::new(receiver.clone()),
+                ty: inner,
+            }];
+            runtime_args.extend(argument);
+            let missing = if nullish.null && !nullish.undefined {
+                "null"
+            } else {
+                "undefined"
+            };
+            let error =
+                format!("TypeError: Cannot read properties of {missing} (reading '{method}')");
+            out.push(MirStmt::If {
+                cond: MirExpr::IsSome {
+                    expr: Box::new(receiver),
+                    ty: bool_ty,
+                },
+                then_block: MirBlock {
+                    stmts: vec![
+                        MirStmt::Runtime {
+                            op,
+                            args: runtime_args,
+                            dest: Some(inner_dest),
+                            ty: string_ty,
+                            target_ty: None,
+                        },
+                        MirStmt::Assign {
+                            target: MirPlace::Local { id: dest },
+                            value: MirExpr::Local(inner_dest),
+                        },
+                    ],
+                },
+                else_block: Some(MirBlock::with(MirStmt::Throw {
+                    error: MirExpr::String {
+                        id: Atom::from(error),
+                        ty: string_ty,
+                    },
+                    error_ty: string_ty,
+                })),
+            });
+            return Some(MirExpr::Local(dest));
+        }
+        let dest = self.fresh_local();
+        self.push_temp_local(dest, string_ty);
+        let mut runtime_args = vec![receiver];
+        runtime_args.extend(argument);
+        out.push(MirStmt::Runtime {
+            op,
+            args: runtime_args,
+            dest: Some(dest),
+            ty: string_ty,
+            target_ty: None,
+        });
+        Some(MirExpr::Local(dest))
+    }
+
     pub(in crate::hir_to_mir::convert_expr) fn try_generator_instance_method_dispatch(
         &mut self,
         callee: &HirCallee,
@@ -1279,5 +1419,111 @@ impl ExprConverter {
                 Some(MirExpr::Unit)
             }
         }
+    }
+}
+
+fn indirect_method_field(callee: &HirCallee) -> Option<(&HirExpr, &Atom, Span)> {
+    let HirCallee::Indirect(inner) = callee else {
+        return None;
+    };
+    match inner.as_ref() {
+        HirExpr::Field {
+            owner,
+            field_name,
+            span,
+            ..
+        } => Some((owner.as_ref(), field_name, *span)),
+        _ => None,
+    }
+}
+
+fn number_method_op(method: &str) -> Option<RuntimeOp> {
+    match method {
+        "toString" => Some(RuntimeOp::NumberToString),
+        "toFixed" => Some(RuntimeOp::NumberToFixed),
+        "toExponential" => Some(RuntimeOp::NumberToExponential),
+        "toPrecision" => Some(RuntimeOp::NumberToPrecision),
+        _ => None,
+    }
+}
+
+pub(super) fn number_method_receiver<'a>(
+    inner: &'a HirExpr,
+    types: &TypeTable,
+) -> Option<&'a HirExpr> {
+    let HirExpr::Field {
+        owner, field_name, ..
+    } = inner
+    else {
+        return None;
+    };
+    number_method_op(field_name.as_str())?;
+    (number_valued(owner, types) || optional_number_inner(owner, types).is_some())
+        .then_some(owner.as_ref())
+}
+
+fn present_arg(mir_args: &[MirExpr], index: usize) -> Option<MirExpr> {
+    mir_args
+        .get(index)
+        .filter(|argument| !matches!(argument, MirExpr::Unit))
+        .cloned()
+}
+
+fn optional_number_inner(expr: &HirExpr, types: &TypeTable) -> Option<(TypeId, NullishKinds)> {
+    if !expr.has_static_type() {
+        return None;
+    }
+    let Type::Optional { inner, nullish } = types.resolve(expr.ty())? else {
+        return None;
+    };
+    matches!(
+        types.resolve(*inner),
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::F32
+                | Type::F64
+        )
+    )
+    .then_some((*inner, *nullish))
+}
+
+fn number_valued(expr: &HirExpr, types: &TypeTable) -> bool {
+    if is_numeric_type_for_array_len(expr, types) {
+        return true;
+    }
+    match expr {
+        HirExpr::Unary { op, expr, .. } => {
+            matches!(op, HirUnaryOp::Neg | HirUnaryOp::BitNot) && number_valued(expr, types)
+        }
+        HirExpr::Binary { op, lhs, rhs, .. } => {
+            matches!(
+                op,
+                HirBinaryOp::Add
+                    | HirBinaryOp::Sub
+                    | HirBinaryOp::Mul
+                    | HirBinaryOp::Div
+                    | HirBinaryOp::Mod
+                    | HirBinaryOp::BitAnd
+                    | HirBinaryOp::BitOr
+                    | HirBinaryOp::BitXor
+                    | HirBinaryOp::Shl
+                    | HirBinaryOp::Shr
+            ) && number_valued(lhs, types)
+                && number_valued(rhs, types)
+        }
+        HirExpr::Ternary {
+            then_branch,
+            else_branch,
+            ..
+        } => number_valued(then_branch, types) && number_valued(else_branch, types),
+        HirExpr::TypeAssertion { expr, .. } => number_valued(expr, types),
+        _ => false,
     }
 }

@@ -404,6 +404,7 @@ fn main() {
     assert_eq!(chain_receiver_guard::runArray(&ctx, present), 1010.0);
     let h = chain_receiver_guard::H {
         k: ::std::rc::Rc::new(::core::cell::RefCell::new(None)),
+        __ts_aot_identity: ::std::rc::Rc::new(()),
     };
     assert_eq!(chain_receiver_guard::runField(&ctx, h), 1010.0);
     assert_eq!(chain_receiver_guard::runGlobal(&ctx), 1010.0);

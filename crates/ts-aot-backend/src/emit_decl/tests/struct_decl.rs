@@ -115,7 +115,8 @@ fn struct_typed_field_emits_struct_lifetime() {
     let mut types = TypeTable::new();
     let inner_id = StructId::from_raw(0);
     let outer_id = StructId::from_raw(1);
-    let string_ty = types.intern(&Type::String);
+    let i64_ty = types.intern(&Type::I64);
+    let array_ty = types.intern(&Type::Array { element: i64_ty });
     let inner_ty = types.intern(&Type::Struct { id: inner_id });
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -125,7 +126,7 @@ fn struct_typed_field_emits_struct_lifetime() {
         fields: vec![MirFieldDecl {
             id: FieldId::from_raw(0),
             name: Atom::from("s"),
-            ty: string_ty,
+            ty: array_ty,
             mutable: false,
             visibility: Visibility::Public,
         }],
@@ -161,7 +162,8 @@ fn struct_typed_field_emits_struct_lifetime() {
 fn struct_typed_return_emits_struct_lifetime() {
     let mut types = TypeTable::new();
     let point_id = StructId::from_raw(0);
-    let string_ty = types.intern(&Type::String);
+    let i64_ty = types.intern(&Type::I64);
+    let array_ty = types.intern(&Type::Array { element: i64_ty });
     let point_ty = types.intern(&Type::Struct { id: point_id });
 
     let mut prog = MirProgram::new(ModuleId::from_raw(0));
@@ -171,7 +173,7 @@ fn struct_typed_return_emits_struct_lifetime() {
         fields: vec![MirFieldDecl {
             id: FieldId::from_raw(0),
             name: Atom::from("s"),
-            ty: string_ty,
+            ty: array_ty,
             mutable: false,
             visibility: Visibility::Public,
         }],
@@ -198,6 +200,8 @@ fn struct_typed_return_emits_struct_lifetime() {
 fn static_method_of_lifetime_struct_is_emitted_as_a_free_function() {
     let mut types = TypeTable::new();
     let string_ty = types.intern(&Type::String);
+    let i64_ty = types.intern(&Type::I64);
+    let array_ty = types.intern(&Type::Array { element: i64_ty });
     let box_id = StructId::from_raw(0);
 
     let param = LocalId::from_raw(0);
@@ -224,7 +228,7 @@ fn static_method_of_lifetime_struct_is_emitted_as_a_free_function() {
         fields: vec![MirFieldDecl {
             id: FieldId::from_raw(0),
             name: Atom::from("label"),
-            ty: string_ty,
+            ty: array_ty,
             mutable: false,
             visibility: Visibility::Public,
         }],

@@ -119,7 +119,7 @@ pub(super) fn emit_expr(
             let payload_ty = emit_type_id_with_ctx(*ty, emit_env, ctx);
             Ok(
                 quote!(ts_aot_runtime::__ts_aot_dynamic_import::<#payload_ty>(
-                    &#source.to_string_lossy()
+                    &#source.to_std_string_lossy()
                 )),
             )
         }

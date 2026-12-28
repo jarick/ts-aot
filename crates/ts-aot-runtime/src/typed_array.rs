@@ -53,9 +53,20 @@ pub struct TypedArrayHandle {
     byte_length: usize,
     length: usize,
     kind: TypedArrayKind,
+    identity: Rc<()>,
 }
 
 impl TypedArrayHandle {
+    #[must_use]
+    pub fn identity(&self) -> *const () {
+        Rc::as_ptr(&self.identity).cast::<()>()
+    }
+
+    #[must_use]
+    pub fn identity_token(&self) -> Rc<()> {
+        Rc::clone(&self.identity)
+    }
+
     #[must_use]
     pub fn buffer(&self) -> Rc<ArrayBufferHandle> {
         Rc::clone(&self.buffer)
@@ -123,5 +134,6 @@ pub fn __ts_aot_typed_array_new(length: i64, kind_id: i64) -> TypedArrayHandle {
         byte_length: total_bytes,
         length: elem_count,
         kind,
+        identity: Rc::new(()),
     }
 }

@@ -667,6 +667,18 @@ impl ExprConverter {
         ) {
             return mir;
         }
+        if let Some(mir) = self.try_bigint_static_dispatch(
+            callee,
+            args,
+            ty,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        ) {
+            return mir;
+        }
         if let HirCallee::Runtime { name, .. } = callee {
             return self.convert_runtime_call(
                 name.as_str(),
@@ -931,6 +943,30 @@ impl ExprConverter {
         ) {
             return mir;
         }
+        if let Some(mir) = self.try_weakref_instance_method_dispatch(
+            callee,
+            args,
+            ty,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        ) {
+            return mir;
+        }
+        if let Some(mir) = self.try_weakset_instance_method_dispatch(
+            callee,
+            args,
+            ty,
+            out,
+            shared_struct_ids,
+            shared_next_struct,
+            types,
+            ctx,
+        ) {
+            return mir;
+        }
         if let Some(mir) = self.try_user_method_dispatch(
             callee,
             args,
@@ -1061,8 +1097,16 @@ impl ExprConverter {
             && let HirCallee::Indirect(inner) = callee
             && let Some(owner) = array_push_receiver(inner.as_ref(), types)
                 .or_else(|| array_index_of_receiver(inner.as_ref(), types))
+                .or_else(|| super::fallback_dispatch::number_method_receiver(inner.as_ref(), types))
         {
-            let recv_ty = owner.ty();
+            let recv_ty = if super::fallback_dispatch::number_method_receiver(inner.as_ref(), types)
+                .is_some()
+            {
+                self.operand_static_ty(owner, types)
+                    .unwrap_or_else(|| owner.ty())
+            } else {
+                owner.ty()
+            };
             let recv_mir = self.convert_expr(
                 owner,
                 out,

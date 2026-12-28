@@ -30,6 +30,8 @@ pub(super) fn mentions_generic_param(ty: TypeId, types: &TypeTable) -> bool {
             Some(Type::WeakMap { key, value }) => {
                 walk(*key, types, visited) || walk(*value, types, visited)
             }
+            Some(Type::WeakSet { key }) => walk(*key, types, visited),
+            Some(Type::WeakRef { target }) => walk(*target, types, visited),
             Some(Type::Result { ok, err }) => {
                 walk(*ok, types, visited) || walk(*err, types, visited)
             }
@@ -129,10 +131,7 @@ fn emit_type(ty: &Type, emit_env: &EmitEnv, ctx: &EmitCtx, mode: LifetimeMode) -
         Type::U64 => quote!(u64),
         Type::F32 => quote!(f32),
         Type::F64 => quote!(f64),
-        Type::String => {
-            let lt = mode.lifetime();
-            quote!(ts_aot_runtime::JsString<#lt>)
-        }
+        Type::String => quote!(ts_aot_runtime::JsString),
         Type::Optional { inner, .. } => {
             let inner_tokens = rec(*inner);
             quote!(Option<#inner_tokens>)
@@ -164,6 +163,11 @@ fn emit_type(ty: &Type, emit_env: &EmitEnv, ctx: &EmitCtx, mode: LifetimeMode) -
         Type::WeakMap { value, .. } => {
             let value_tokens = rec(*value);
             quote!(ts_aot_runtime::WeakMapHandle<#value_tokens>)
+        }
+        Type::WeakSet { .. } => quote!(ts_aot_runtime::WeakSetHandle),
+        Type::WeakRef { target } => {
+            let target_tokens = rec(*target);
+            quote!(ts_aot_runtime::WeakRefHandle<#target_tokens>)
         }
         Type::Int8Array
         | Type::Uint8Array

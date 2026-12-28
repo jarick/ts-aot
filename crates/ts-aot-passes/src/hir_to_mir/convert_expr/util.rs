@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use ts_aot_core::{Span, StructId, Type, TypeId, TypeTable};
+use ts_aot_core::{Span, StructId, Type, TypeId, TypeTable, integer_literal_needs_f64};
 use ts_aot_ir_hir::{HirExpr, HirUnaryOp};
 use ts_aot_ir_mir::{MirExpr, MirStmt};
 
@@ -27,6 +27,31 @@ fn is_effect_free_leaf(e: &MirExpr) -> bool {
 
 pub(super) fn has_potential_side_effects(e: &MirExpr) -> bool {
     !is_effect_free_leaf(e)
+}
+
+pub(super) fn is_weak_object_type(ty: TypeId, types: &TypeTable) -> bool {
+    matches!(
+        types.resolve(ty),
+        Some(
+            Type::Struct { .. }
+                | Type::Array { .. }
+                | Type::Fn { .. }
+                | Type::Promise { .. }
+                | Type::WeakMap { .. }
+                | Type::WeakSet { .. }
+                | Type::WeakRef { .. }
+                | Type::ArrayBuffer
+                | Type::Int8Array
+                | Type::Uint8Array
+                | Type::Uint8ClampedArray
+                | Type::Int16Array
+                | Type::Uint16Array
+                | Type::Int32Array
+                | Type::Uint32Array
+                | Type::Float32Array
+                | Type::Float64Array
+        )
+    )
 }
 
 pub(super) fn is_pure_place(e: &MirExpr) -> bool {
@@ -117,6 +142,23 @@ pub(super) fn is_numeric_type_for_array_len(arg: &HirExpr, types: &TypeTable) ->
                 | Type::F64
         )
     )
+}
+
+pub(crate) fn static_hir_ty(expr: &HirExpr, types: &mut TypeTable) -> Option<TypeId> {
+    Some(match expr {
+        HirExpr::Int(value, _) => types.intern(&if integer_literal_needs_f64(*value) {
+            Type::F64
+        } else {
+            Type::I64
+        }),
+        HirExpr::Float(..) => types.intern(&Type::F64),
+        HirExpr::String(..) => types.intern(&Type::String),
+        HirExpr::Bool(..) => types.intern(&Type::Bool),
+        HirExpr::Null(_) => types.intern(&Type::Null),
+        HirExpr::Undefined(_) | HirExpr::Unit(_) => types.intern(&Type::Void),
+        _ if expr.has_static_type() => expr.ty(),
+        _ => return None,
+    })
 }
 
 pub(crate) fn hir_expr_type_id(owner: &HirExpr) -> Option<TypeId> {

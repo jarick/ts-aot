@@ -6,6 +6,7 @@ use crate::host::__ts_aot_throw;
 pub struct ArrayBufferHandle {
     bytes: Rc<Vec<u8>>,
     byte_length: usize,
+    identity: Rc<()>,
 }
 
 impl ArrayBufferHandle {
@@ -25,6 +26,16 @@ impl ArrayBufferHandle {
     }
 
     #[must_use]
+    pub fn identity(&self) -> *const () {
+        Rc::as_ptr(&self.identity).cast::<()>()
+    }
+
+    #[must_use]
+    pub fn identity_token(&self) -> Rc<()> {
+        Rc::clone(&self.identity)
+    }
+
+    #[must_use]
     pub fn from_slice(data: &[u8]) -> Self {
         let mut bytes: Vec<u8> = Vec::new();
         if bytes.try_reserve_exact(data.len()).is_err() {
@@ -37,6 +48,7 @@ impl ArrayBufferHandle {
         ArrayBufferHandle {
             bytes: Rc::new(bytes),
             byte_length: data.len(),
+            identity: Rc::new(()),
         }
     }
 }
@@ -63,6 +75,7 @@ pub fn __ts_aot_array_buffer_new(byte_length: i64) -> ArrayBufferHandle {
     ArrayBufferHandle {
         bytes: Rc::new(bytes),
         byte_length: len,
+        identity: Rc::new(()),
     }
 }
 

@@ -6,6 +6,7 @@ use ts_aot_ir_mir::{
     MirBlock, MirBody, MirDecl, MirExpr, MirFieldDecl, MirGlobalDecl, MirPlace, MirProgram,
     MirStmt, MirStructDecl,
 };
+use ts_aot_test_support::check_generated_crate;
 
 #[test]
 fn global_without_init_emits_const_default_initializer() {
@@ -244,7 +245,7 @@ fn struct_global_initialized_from_another_struct_global_clones_its_lazy_default(
         2,
         "the default of `g` must read `a` through its own lazy accessor; got: {s}"
     );
-    let cloned_lazy_default = "addr_of_mut!(a)).get_or_insert_with(||C{x:::std::rc::Rc::new(::core::cell::RefCell::new(0.0))})})).clone()";
+    let cloned_lazy_default = "addr_of_mut!(a)).get_or_insert_with(||C{x:::std::rc::Rc::new(::core::cell::RefCell::new(0.0)),__ts_aot_identity:::std::rc::Rc::new(())})})).clone()";
     assert!(
         norm.contains(cloned_lazy_default),
         "the default of `g` must clone `a`'s lazy value; got: {norm}"
@@ -330,7 +331,47 @@ fn read_of_mutable_global_is_wrapped_in_unsafe() {
 }
 
 #[test]
-fn struct_global_with_a_borrowed_string_field_is_rejected() {
+fn struct_global_with_an_arena_array_field_is_rejected() {
+    let mut types = TypeTable::new();
+    let i64_ty = types.intern(&Type::I64);
+    let array_ty = types.intern(&Type::Array { element: i64_ty });
+    let sid = StructId::from_raw(9);
+    let struct_ty = types.intern(&Type::Struct { id: sid });
+    let mut prog = MirProgram::new(ModuleId::from_raw(0));
+    prog.push_decl(MirDecl::Struct(MirStructDecl {
+        id: sid,
+        name: Atom::from("Holder"),
+        fields: vec![MirFieldDecl {
+            id: FieldId::from_raw(0),
+            name: Atom::from("items"),
+            ty: array_ty,
+            mutable: true,
+            visibility: Visibility::Public,
+        }],
+        methods: Vec::new(),
+    }));
+    prog.push_decl(MirDecl::Global(MirGlobalDecl {
+        name: Atom::from("holder"),
+        ty: struct_ty,
+        mutable: true,
+        visibility: Visibility::Public,
+        export_name: None,
+        init: None,
+    }));
+    let err = emit_decls(&prog, &types).expect_err(
+        "a struct global with an arena-borrowing array field must be rejected: a `static` cannot \
+         hold arena-borrowing data it has no owned representation for",
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("static") && msg.contains("string"),
+        "the borrowed-struct-global rejection must explain that the type cannot live in a \
+         `static` and mention the supported `string`/`string | null` forms; got: {msg}"
+    );
+}
+
+#[test]
+fn struct_global_with_a_string_field_is_owned() {
     let mut types = TypeTable::new();
     let string_ty = types.intern(&Type::String);
     let sid = StructId::from_raw(9);
@@ -356,16 +397,22 @@ fn struct_global_with_a_borrowed_string_field_is_rejected() {
         export_name: None,
         init: None,
     }));
-    let err = emit_decls(&prog, &types).expect_err(
-        "a struct global with a borrowed string field must be rejected: a `static` cannot hold \
-         arena-borrowing data it has no owned representation for",
-    );
-    let msg = err.to_string();
+    let tokens =
+        emit_decls(&prog, &types).expect("a struct global with an owned string field must emit");
+    let s = tokens.to_string();
     assert!(
-        msg.contains("static") && msg.contains("string"),
-        "the borrowed-struct-global rejection must explain that the type cannot live in a \
-         `static` and mention the supported `string`/`string | null` forms; got: {msg}"
+        s.contains("pub struct Holder") && s.contains("ts_aot_runtime :: JsString"),
+        "a string field is owned and keeps the struct storable in a `static`; got: {s}"
     );
+    assert!(
+        s.contains("pub struct Holder {"),
+        "the owned string field must keep the emitted struct lifetime-free; got: {s}"
+    );
+    assert!(
+        !s.contains("PhantomData < & 'a () >"),
+        "the owned string field must not add a phantom arena borrow to the struct; got: {s}"
+    );
+    check_generated_crate("struct_global_owned_string_field", &s);
 }
 
 #[test]

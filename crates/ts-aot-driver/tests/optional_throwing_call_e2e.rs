@@ -122,7 +122,7 @@ fn main() {
     let rust = rust_of(SOURCE);
     let norm = normalized(&rust);
     assert!(
-        norm.contains("Option<Result<ts_aot_runtime::JsString<'a>,f64>>"),
+        norm.contains("Option<Result<ts_aot_runtime::JsString,f64>>"),
         "a non-`Copy` result is transposed the same way; got:\n{rust}"
     );
     check_generated_crate("opt_str", &rust);

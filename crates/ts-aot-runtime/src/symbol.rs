@@ -43,14 +43,14 @@ pub fn __ts_aot_symbol_new() -> i64 {
 }
 
 #[must_use]
-pub fn __ts_aot_symbol_new_desc(description: &JsString<'_>) -> i64 {
+pub fn __ts_aot_symbol_new_desc(description: &JsString) -> i64 {
     let _ = description;
     allocate_unique_id(&mut lock_registry())
 }
 
 #[must_use]
-pub fn __ts_aot_symbol_for(key: &JsString<'_>) -> i64 {
-    let units = key.to_units();
+pub fn __ts_aot_symbol_for(key: &JsString) -> i64 {
+    let units = key.to_vec();
     let mut state = lock_registry();
     if let Some(&id) = state.forward.get(&units) {
         return id;
@@ -62,12 +62,12 @@ pub fn __ts_aot_symbol_for(key: &JsString<'_>) -> i64 {
 }
 
 #[must_use]
-pub fn __ts_aot_symbol_key_for<'a>(ctx: &Ctx<'a>, sym: i64) -> Option<JsString<'a>> {
+pub fn __ts_aot_symbol_key_for(_ctx: &Ctx<'_>, sym: i64) -> Option<JsString> {
     lock_registry()
         .reverse
         .get(&sym)
         .map(|units| match String::from_utf16(units) {
-            Ok(s) => JsString::Valid(ctx.arena.alloc_str(&s)),
-            Err(_) => JsString::Raw(ctx.arena.alloc_slice_copy(units)),
+            Ok(s) => JsString::from(s),
+            Err(_) => JsString::from(&units[..]),
         })
 }

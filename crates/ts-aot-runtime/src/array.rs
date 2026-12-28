@@ -145,13 +145,13 @@ pub fn __ts_aot_array_from<'a, T: Clone>(
 }
 
 #[must_use]
-pub fn __ts_aot_array_from_string<'a>(ctx: &Ctx<'a>, s: &JsString<'_>) -> Array<'a, JsString<'a>> {
+pub fn __ts_aot_array_from_string<'a>(ctx: &Ctx<'a>, s: &JsString) -> Array<'a, JsString> {
     Array::new(
         ctx,
         BumpVec::from_iter_in(
-            char::decode_utf16(s.units_iter()).map(|result| match result {
-                Ok(c) => JsString::Valid(ctx.arena.alloc_str(&c.to_string())),
-                Err(e) => JsString::Raw(ctx.arena.alloc_slice_copy(&[e.unpaired_surrogate()])),
+            char::decode_utf16(s.iter()).map(|result| match result {
+                Ok(c) => JsString::from(c.to_string()),
+                Err(e) => JsString::from(&[e.unpaired_surrogate()][..]),
             }),
             ctx.arena,
         ),
@@ -390,8 +390,8 @@ const ARRAY_PROTOTYPE_MEMBERS: &[&str] = &[
 ];
 
 #[must_use]
-pub fn __ts_aot_array_has_key(arr: &(impl ArrayLen + ?Sized), key: &JsString<'_>) -> bool {
-    let text = key.to_string_lossy();
+pub fn __ts_aot_array_has_key(arr: &(impl ArrayLen + ?Sized), key: &JsString) -> bool {
+    let text = key.to_std_string_lossy();
     if text == "length" || ARRAY_PROTOTYPE_MEMBERS.contains(&text.as_str()) {
         return true;
     }
@@ -584,13 +584,13 @@ pub fn __ts_aot_array_own_keys<'a>(
     ctx: &Ctx<'a>,
     arr: &(impl ArrayLen + ?Sized),
     include_length: bool,
-) -> Array<'a, JsString<'a>> {
-    let mut keys: BumpVec<'a, JsString<'a>> = BumpVec::from_iter_in(
-        (0..arr.view_len()).map(|i| JsString::Valid(ctx.arena.alloc_str(&i.to_string()))),
+) -> Array<'a, JsString> {
+    let mut keys: BumpVec<'a, JsString> = BumpVec::from_iter_in(
+        (0..arr.view_len()).map(|i| JsString::from(i.to_string())),
         ctx.arena,
     );
     if include_length {
-        keys.push(JsString::Valid("length"));
+        keys.push(JsString::from("length"));
     }
     Array::new(ctx, keys)
 }

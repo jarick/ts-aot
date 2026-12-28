@@ -1,9 +1,9 @@
 use super::super::{emit_decls, emit_function};
 use super::empty_func;
-use ts_aot_core::{Atom, LocalId, ModuleId, Type, TypeTable, Visibility};
+use ts_aot_core::{Atom, FieldId, LocalId, ModuleId, StructId, Type, TypeTable, Visibility};
 use ts_aot_ir_mir::{
-    MirBlock, MirBody, MirDecl, MirExpr, MirGlobalDecl, MirLocalDecl, MirParam, MirProgram,
-    MirStmt, RuntimeOp,
+    MirBlock, MirBody, MirDecl, MirExpr, MirFieldDecl, MirGlobalDecl, MirLocalDecl, MirParam,
+    MirProgram, MirStmt, MirStructDecl, RuntimeOp,
 };
 use ts_aot_test_support::check_generated_crate;
 
@@ -91,6 +91,101 @@ fn promise_resolving_to_arena_array_is_rejected() {
         err.to_string().contains("borrows the arena"),
         "the rejection must explain that the resolved value borrows the arena, got: {err}"
     );
+}
+
+#[test]
+fn promise_resolving_to_a_string_is_allowed_and_compiles() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let string_ty = types.intern(&Type::String);
+    let promise_ty = types.intern(&Type::Promise {
+        ok: string_ty,
+        err: None,
+    });
+    let mut f = empty_func("greet");
+    f.export_name = Some("greet".to_owned());
+    f.ret = promise_ty;
+    f.body = MirBody {
+        locals: Vec::new(),
+        block: MirBlock {
+            stmts: vec![MirStmt::Return(Some(MirExpr::String {
+                id: Atom::from("hi"),
+                ty: string_ty,
+            }))],
+        },
+    };
+    let mut prog = MirProgram::new(ModuleId::from_raw(0));
+    prog.push_decl(MirDecl::Function(f));
+    let rust = emit_decls(&prog, &types)
+        .expect("an owned JsString satisfies the promise helpers' Clone + 'static bounds")
+        .to_string();
+    let compact: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("Promise<ts_aot_runtime::JsString>"),
+        "a promise of string must keep the owned string type, got:\n{rust}"
+    );
+    assert!(
+        compact.contains("__ts_aot_promise_resolve_value::<ts_aot_runtime::JsString>"),
+        "a promise of string must resolve through the owned string value, got:\n{rust}"
+    );
+    check_generated_crate("generated_check_promise_string", &rust);
+}
+
+#[test]
+fn promise_resolving_to_a_weak_set_of_arena_struct_is_allowed_and_compiles() {
+    let mut types = ts_aot_core::TypeTable::new();
+    let f64_ty = types.intern(&Type::F64);
+    let array_ty = types.intern(&Type::Array { element: f64_ty });
+    let struct_id = StructId::from_raw(0);
+    let struct_ty = types.intern(&Type::Struct { id: struct_id });
+    let weak_set_ty = types.intern(&Type::WeakSet { key: struct_ty });
+    let promise_ty = types.intern(&Type::Promise {
+        ok: weak_set_ty,
+        err: None,
+    });
+    let ws = LocalId::from_raw(0);
+    let mut f = empty_func("wrap");
+    f.export_name = Some("wrap".to_owned());
+    f.ret = promise_ty;
+    f.params = vec![MirParam {
+        id: ws,
+        name: Atom::from("ws"),
+        ty: weak_set_ty,
+        rest: false,
+        source_name: None,
+    }];
+    f.body = MirBody {
+        locals: Vec::new(),
+        block: MirBlock {
+            stmts: vec![MirStmt::Return(Some(MirExpr::Local(ws)))],
+        },
+    };
+    let mut prog = MirProgram::new(ModuleId::from_raw(0));
+    prog.push_decl(MirDecl::Struct(MirStructDecl {
+        id: struct_id,
+        name: Atom::from("Boxed"),
+        fields: vec![MirFieldDecl {
+            id: FieldId::from_raw(0),
+            name: Atom::from("items"),
+            ty: array_ty,
+            mutable: true,
+            visibility: Visibility::Public,
+        }],
+        methods: Vec::new(),
+    }));
+    prog.push_decl(MirDecl::Function(f));
+    let rust = emit_decls(&prog, &types)
+        .expect("WeakSetHandle owns its entries and does not borrow the arena of its key type")
+        .to_string();
+    let compact: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
+    assert!(
+        compact.contains("Promise<ts_aot_runtime::WeakSetHandle>"),
+        "a promise of WeakSet must use the non-generic owning handle, got:\n{rust}"
+    );
+    assert!(
+        compact.contains("__ts_aot_promise_resolve_value::<ts_aot_runtime::WeakSetHandle>"),
+        "a WeakSet value must be resolvable into a promise, got:\n{rust}"
+    );
+    check_generated_crate("generated_check_promise_weak_set", &rust);
 }
 
 #[test]
@@ -220,7 +315,7 @@ fn promise_resolve_and_reject_emit_compilable_crate() {
     );
     assert!(
         !compact.contains("into_owned"),
-        "`JsString::to_string_lossy` already returns `String`; `.into_owned()` does not compile, \
+        "`JsString::to_std_string_lossy` already returns `String`; `.into_owned()` does not compile, \
          got:\n{rust}"
     );
     assert!(
@@ -449,8 +544,12 @@ fn promise_reject_module_level_string_reason_uses_string_conversion() {
         "a module-level string reason must reach the Promise.reject runtime call; got:\n{rust}"
     );
     assert!(
-        compact.contains("to_string_lossy"),
-        "a module-level string reason must convert through `JsString::to_string_lossy`, not the \
-         unsupported-reason fallback; got:\n{rust}"
+        !compact.contains("to_std_string_lossy"),
+        "a module-level string reason must pass the JsString directly so lone surrogates survive \
+         the promise error channel; got:\n{rust}"
+    );
+    assert!(
+        compact.contains("reason"),
+        "a module-level string reason must reach the Promise.reject runtime call; got:\n{rust}"
     );
 }

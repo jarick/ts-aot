@@ -212,6 +212,8 @@ fn type_may_hold_fn(ty: TypeId, emit_env: &EmitEnv, seen: &mut Vec<StructId>, de
                 || err.is_some_and(|err| type_may_hold_fn(err, emit_env, seen, depth))
         }
         Some(Type::WeakMap { value, .. }) => type_may_hold_fn(*value, emit_env, seen, depth),
+        Some(Type::WeakSet { key }) => type_may_hold_fn(*key, emit_env, seen, depth),
+        Some(Type::WeakRef { target }) => type_may_hold_fn(*target, emit_env, seen, depth),
         Some(Type::Struct { id }) => {
             if seen.contains(id) {
                 return false;
@@ -327,7 +329,7 @@ pub(super) fn value_ty(
 pub(super) fn type_requires_arena(ty: TypeId, ctx: &EmitCtx, emit_env: &EmitEnv) -> bool {
     let EmitEnv { types, .. } = emit_env;
     match types.resolve(ty) {
-        Some(Type::String | Type::Array { .. }) => true,
+        Some(Type::Array { .. }) => true,
         Some(Type::Struct { id }) => ctx.struct_needs_lifetime(*id),
         Some(Type::Named { .. }) => types
             .struct_id(ty)
@@ -343,6 +345,7 @@ pub(super) fn type_requires_arena(ty: TypeId, ctx: &EmitCtx, emit_env: &EmitEnv)
             | Type::AsyncGenYield { inner },
         ) => type_requires_arena(*inner, ctx, emit_env),
         Some(Type::WeakMap { value, .. }) => type_requires_arena(*value, ctx, emit_env),
+        Some(Type::WeakRef { target }) => type_requires_arena(*target, ctx, emit_env),
         Some(Type::Union { variants }) => variants
             .iter()
             .any(|variant| type_requires_arena(*variant, ctx, emit_env)),
@@ -353,6 +356,40 @@ pub(super) fn type_requires_arena(ty: TypeId, ctx: &EmitCtx, emit_env: &EmitEnv)
             .iter()
             .any(|part| type_requires_arena(*part, ctx, emit_env)),
         Some(Type::Fn { .. }) => ctx.fn_value_kind(ty).is_some(),
+        _ => false,
+    }
+}
+
+pub(super) fn type_is_send_safe(ty: TypeId, emit_env: &EmitEnv) -> bool {
+    let EmitEnv { types, .. } = emit_env;
+    match types.resolve(ty) {
+        Some(
+            Type::Void
+            | Type::Null
+            | Type::Bool
+            | Type::I8
+            | Type::I16
+            | Type::I32
+            | Type::I64
+            | Type::U8
+            | Type::U16
+            | Type::U32
+            | Type::U64
+            | Type::F32
+            | Type::F64
+            | Type::Date
+            | Type::Symbol
+            | Type::BigInt
+            | Type::Error
+            | Type::Union { .. }
+            | Type::Intersection { .. }
+            | Type::Tuple { .. },
+        )
+        | None => true,
+        Some(Type::Optional { inner, .. }) => type_is_send_safe(*inner, emit_env),
+        Some(Type::Result { ok, err }) => {
+            type_is_send_safe(*ok, emit_env) && type_is_send_safe(*err, emit_env)
+        }
         _ => false,
     }
 }
@@ -410,7 +447,23 @@ pub(super) fn is_copy_type(types: &TypeTable, ty: TypeId) -> bool {
 pub(super) fn is_display_supported_reason(reason_ty: Option<&Type>) -> bool {
     matches!(
         reason_ty,
-        Some(Type::I32 | Type::I64 | Type::F64 | Type::String | Type::Bool)
+        Some(
+            Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::F32
+                | Type::F64
+                | Type::String
+                | Type::Bool
+                | Type::BigInt
+                | Type::Date
+                | Type::Symbol
+        )
     )
 }
 

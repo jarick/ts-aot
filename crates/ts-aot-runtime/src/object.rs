@@ -30,7 +30,7 @@ impl SameValue for f64 {
     }
 }
 
-impl SameValue for JsString<'_> {
+impl SameValue for JsString {
     fn same_value(&self, other: &Self) -> bool {
         self == other
     }

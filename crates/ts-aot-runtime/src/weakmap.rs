@@ -1,17 +1,19 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
-type Entry<V> = (Weak<()>, V);
+type Entry<V> = (Rc<()>, Rc<()>, V);
 
 pub struct WeakMapHandle<V> {
     entries: Rc<RefCell<HashMap<usize, Entry<V>>>>,
+    identity: Rc<()>,
 }
 
 impl<V> Clone for WeakMapHandle<V> {
     fn clone(&self) -> Self {
         Self {
             entries: Rc::clone(&self.entries),
+            identity: Rc::clone(&self.identity),
         }
     }
 }
@@ -20,12 +22,21 @@ impl<V> Default for WeakMapHandle<V> {
     fn default() -> Self {
         Self {
             entries: Rc::new(RefCell::new(HashMap::new())),
+            identity: Rc::new(()),
         }
     }
 }
 
-fn purge_dead<V>(entries: &mut HashMap<usize, Entry<V>>) {
-    entries.retain(|_, (weak, _)| weak.strong_count() > 0);
+impl<V> WeakMapHandle<V> {
+    #[must_use]
+    pub fn identity(&self) -> *const () {
+        Rc::as_ptr(&self.identity).cast::<()>()
+    }
+
+    #[must_use]
+    pub fn identity_token(&self) -> Rc<()> {
+        Rc::clone(&self.identity)
+    }
 }
 
 #[must_use]
@@ -38,10 +49,12 @@ pub fn __ts_aot_weak_map_set<V>(
     liveness: &Rc<()>,
     key: *const (),
     value: V,
+    owner: &Rc<()>,
 ) -> i64 {
-    let mut entries = handle.entries.borrow_mut();
-    purge_dead(&mut entries);
-    entries.insert(key as usize, (Rc::downgrade(liveness), value));
+    handle
+        .entries
+        .borrow_mut()
+        .insert(key as usize, (Rc::clone(liveness), Rc::clone(owner), value));
     1
 }
 
@@ -51,9 +64,11 @@ pub fn __ts_aot_weak_map_get<V: Clone>(
     _liveness: &Rc<()>,
     key: *const (),
 ) -> Option<V> {
-    let mut entries = handle.entries.borrow_mut();
-    purge_dead(&mut entries);
-    entries.get(&(key as usize)).map(|(_, v)| v.clone())
+    handle
+        .entries
+        .borrow()
+        .get(&(key as usize))
+        .map(|(_, _, v)| v.clone())
 }
 
 #[must_use]
@@ -62,9 +77,7 @@ pub fn __ts_aot_weak_map_has<V>(
     _liveness: &Rc<()>,
     key: *const (),
 ) -> i64 {
-    let mut entries = handle.entries.borrow_mut();
-    purge_dead(&mut entries);
-    i64::from(entries.contains_key(&(key as usize)))
+    i64::from(handle.entries.borrow().contains_key(&(key as usize)))
 }
 
 #[must_use]
@@ -73,9 +86,13 @@ pub fn __ts_aot_weak_map_delete<V>(
     _liveness: &Rc<()>,
     key: *const (),
 ) -> i64 {
-    let mut entries = handle.entries.borrow_mut();
-    purge_dead(&mut entries);
-    i64::from(entries.remove(&(key as usize)).is_some())
+    i64::from(
+        handle
+            .entries
+            .borrow_mut()
+            .remove(&(key as usize))
+            .is_some(),
+    )
 }
 
 pub fn __ts_aot_weak_map_clear<V>(handle: &WeakMapHandle<V>) {

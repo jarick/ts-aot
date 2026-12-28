@@ -55,8 +55,8 @@ fn main() {
         .and_then(|rest| rest.split("pubfn").next())
         .unwrap_or_else(|| panic!("the emitted module must define `aliased`; got:\n{rust}"));
     let identity_expansion = "{let__ts_aot_a=&p;let__ts_aot_b=&q;\
-                              ::std::rc::Rc::as_ptr(&(__ts_aot_a).x)==\
-                              ::std::rc::Rc::as_ptr(&(__ts_aot_b).x)}";
+                              ::std::rc::Rc::as_ptr(&(__ts_aot_a).__ts_aot_identity)==\
+                              ::std::rc::Rc::as_ptr(&(__ts_aot_b).__ts_aot_identity)}";
     assert!(
         aliased.contains(identity_expansion),
         "the `Object.is(p, q)` expansion of `aliased` must compare the shared field cells of the \

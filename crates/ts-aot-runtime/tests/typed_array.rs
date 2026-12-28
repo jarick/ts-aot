@@ -51,6 +51,23 @@ fn typed_array_new_zero_length_produces_empty_buffer() {
 }
 
 #[test]
+fn typed_array_identity_is_backed_by_its_retained_identity_token() {
+    let left = __ts_aot_typed_array_new(1, 1);
+    let token = left.identity_token();
+    assert_eq!(
+        left.identity(),
+        std::rc::Rc::as_ptr(&token).cast::<()>(),
+        "the typed array identity must be the identity token allocation"
+    );
+    let right = __ts_aot_typed_array_new(1, 1);
+    assert_ne!(
+        left.identity(),
+        right.identity(),
+        "distinct typed arrays must have distinct identity tokens"
+    );
+}
+
+#[test]
 fn typed_array_kind_from_id_round_trips_all_nine_variants() {
     let cases: &[(i64, TypedArrayKind)] = &[
         (0, TypedArrayKind::Int8),

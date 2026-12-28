@@ -70,7 +70,7 @@ use ts_aot_runtime::{Bump, Ctx, Host, JsString};
 struct NoHost;
 impl Host for NoHost {}
 
-fn text(v: JsString<'_>) -> String { v.to_string_lossy() }
+fn text(v: JsString) -> String { v.to_std_string_lossy() }
 
 fn main() {
     let host = NoHost;
@@ -158,6 +158,7 @@ fn main() {
     let ctx = Ctx { arena: &bump, host: &host };
     let boxed = optional_method_call::Box {
         value: ::std::rc::Rc::new(::core::cell::RefCell::new(4.0)),
+        __ts_aot_identity: ::std::rc::Rc::new(()),
     };
     assert_eq!(optional_method_call::read(&ctx, ::core::option::Option::Some(boxed)), 4.0);
     assert_eq!(optional_method_call::read(&ctx, ::core::option::Option::None), -1.0);

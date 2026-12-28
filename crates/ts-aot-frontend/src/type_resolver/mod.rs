@@ -173,6 +173,23 @@ pub(crate) fn resolve_simple_type(
             lookup,
             &mut diagnostics,
         )),
+        TSType::TSTypeQuery(query) => {
+            if let oxc_ast::ast::TSTypeQueryExprName::IdentifierReference(id) = &query.expr_name
+                && id.name.as_str() == "FinalizationRegistry"
+                && !lookup
+                    .class_types
+                    .is_some_and(|types| types.contains_key("FinalizationRegistry"))
+                && !lookup.finalization_registry_shadowed
+                && let Some(diag) = diagnostics
+            {
+                diag.push(Diagnostic::error(
+                    "E0500",
+                    crate::expr::FINALIZATION_REGISTRY_UNSUPPORTED.to_string(),
+                    core_span_from_oxc(query.span),
+                ));
+            }
+            Some(types.intern(&Type::Error))
+        }
         _ => Some(types.intern(&Type::Error)),
     }
 }
@@ -239,6 +256,7 @@ mod tests {
             aliases: None,
             class_types: None,
             type_params: None,
+            finalization_registry_shadowed: false,
         };
         let result = resolve_simple_type(None, &mut types, &lookup, None);
         assert!(result.is_none());

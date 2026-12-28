@@ -1783,33 +1783,60 @@ where
 }
 
 #[test]
-fn convert_block_forof_unsupported_string_iter_emits_e0406() {
-    let iter_span = Span::new(10, 20);
-    let (locals, e0406_span, error_ty) = assert_forof_e0406(
-        |t| t.intern(&Type::String),
-        iter_span,
-        &["String", "not yet supported"],
-        "String",
+fn convert_block_forof_string_iter_lowers_to_code_point_array() {
+    let mut c = ExprConverter::new();
+    let mut cx = ctx();
+    let mut types = empty_types();
+    let string_ty = types.intern(&Type::String);
+    let iter = HirExpr::Local {
+        id: LocalId::from_raw(0),
+        ty: string_ty,
+        span: Span::new(10, 20),
+    };
+    let block = HirBlock(vec![HirStmt::ForOf {
+        binding: LocalId::from_raw(0),
+        name: Atom::new_inline("v"),
+        iter,
+        body: Box::new(HirStmt::Expr { expr: int_lit(0) }),
+    }]);
+    let (mir_block, locals) = c.convert_block(&block, &mut types, &mut cx);
+    assert!(
+        !cx.has_errors(),
+        "for-of over String must be supported, got: {:?}",
+        cx.diagnostics()
     );
+    let array_ty = types.intern(&Type::Array { element: string_ty });
+    assert!(
+        mir_block.stmts.iter().any(|s| matches!(
+            s,
+            MirStmt::Runtime {
+                op: RuntimeOp::ArrayFromString,
+                args,
+                ty,
+                ..
+            } if *ty == array_ty && args.len() == 1
+        )),
+        "for-of over String must convert the string to an array of its code points, got: {mir_block:?}"
+    );
+    let for_of_iter_ty = mir_block
+        .stmts
+        .iter()
+        .find_map(|s| match s {
+            MirStmt::ForOf { iter_ty, .. } => Some(*iter_ty),
+            _ => None,
+        })
+        .expect("converted block must contain a MirStmt::ForOf");
     assert_eq!(
-        e0406_span, iter_span,
-        "E0406 for for-of over String must carry the iter expression's source span so the user \
-         can locate the offending `for (... of ...)` site, got span {:?}",
-        e0406_span
+        for_of_iter_ty, array_ty,
+        "for-of over String must iterate the synthesized code-point array"
     );
     let decl = locals
         .iter()
         .find(|l| l.name.as_str().starts_with("__for_of_"))
-        .expect(
-            "for-of binding local must still be emitted so the rest of the pipeline does not crash",
-        );
+        .expect("for-of binding local must be emitted");
     assert_eq!(
-        decl.ty,
-        error_ty,
-        "for-of binding local must fall back to the interned `Type::Error` TypeId after the E0406 \
-         error so downstream passes see a coherent error type rather than a misleading concrete \
-         iterable type (got {})",
-        decl.ty.raw()
+        decl.ty, string_ty,
+        "for-of over String must bind each code point as a string"
     );
 }
 

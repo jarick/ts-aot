@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use ts_aot_core::{Atom, LocalId, NullishKinds, Span, StructId, Type, TypeId, TypeTable};
 use ts_aot_ir_hir::{HirBinaryOp, HirCallee, HirExpr, HirStmt, Visitor, walk_expr, walk_stmt};
 use ts_aot_ir_mir::{
-    BinaryOp, ConstValue, MirBlock, MirExpr, MirLocalDecl, MirPlace, MirStmt, SwitchCase, UnaryOp,
+    BinaryOp, ConstValue, MirBlock, MirExpr, MirLocalDecl, MirPlace, MirStmt, RuntimeOp,
+    SwitchCase, UnaryOp,
 };
 
 use crate::PassContext;
@@ -739,17 +740,19 @@ impl ExprConverter {
                 body,
                 ..
             } => {
-                let iter_mir =
+                let mut iter_mir =
                     self.convert_expr(iter, out, shared_struct_ids, shared_next_struct, types, ctx);
                 let new_binding = self.map_local_id(*binding);
                 let binding_name = self.unique_synth_local_name(new_binding, "__for_of");
                 self.register_source_name(*binding, name.clone());
                 let iter_span = iter.span();
+                let iter_expr_ty = super::convert_expr::util::static_hir_ty(iter, types)
+                    .unwrap_or_else(|| iter.ty());
                 let optional_iterand =
-                    matches!(types.resolve(iter.ty()), Some(Type::Optional { .. }));
-                let iter_ty = match types.resolve(iter.ty()) {
+                    matches!(types.resolve(iter_expr_ty), Some(Type::Optional { .. }));
+                let mut iter_ty = match types.resolve(iter_expr_ty) {
                     Some(Type::Optional { inner, .. }) => *inner,
-                    _ => iter.ty(),
+                    _ => iter_expr_ty,
                 };
                 if matches!(
                     types.resolve(iter_ty),
@@ -762,6 +765,21 @@ impl ExprConverter {
                         iter_span,
                     );
                     return;
+                }
+                if !optional_iterand && matches!(types.resolve(iter_ty), Some(Type::String)) {
+                    let string_ty = types.intern(&Type::String);
+                    let array_ty = types.intern(&Type::Array { element: string_ty });
+                    let dest = self.fresh_local();
+                    self.push_temp_local(dest, array_ty);
+                    out.push(MirStmt::Runtime {
+                        op: RuntimeOp::ArrayFromString,
+                        args: vec![iter_mir],
+                        dest: Some(dest),
+                        ty: array_ty,
+                        target_ty: None,
+                    });
+                    iter_mir = MirExpr::Local(dest);
+                    iter_ty = array_ty;
                 }
                 let item_ty = match types.resolve(iter_ty) {
                     Some(Type::Array { element })

@@ -167,7 +167,7 @@ fn collect_struct_lifetimes(program: &MirProgram, types: &TypeTable) -> HashMap<
 
 fn type_needs_lifetime(ty: TypeId, types: &TypeTable, needs: &HashMap<StructId, bool>) -> bool {
     match types.resolve(ty) {
-        Some(Type::String | Type::Array { .. } | Type::Fn { .. }) => true,
+        Some(Type::Array { .. } | Type::Fn { .. }) => true,
         Some(Type::Struct { id }) => needs.get(id).copied().unwrap_or(true),
         Some(
             Type::Optional { inner, .. }
@@ -175,7 +175,8 @@ fn type_needs_lifetime(ty: TypeId, types: &TypeTable, needs: &HashMap<StructId, 
             | Type::AsyncGenYield { inner }
             | Type::Generator { inner, .. }
             | Type::Promise { ok: inner, .. }
-            | Type::WeakMap { value: inner, .. },
+            | Type::WeakMap { value: inner, .. }
+            | Type::WeakRef { target: inner },
         ) => type_needs_lifetime(*inner, types, needs),
         Some(Type::Result { ok, err }) => {
             type_needs_lifetime(*ok, types, needs) || type_needs_lifetime(*err, types, needs)
@@ -561,6 +562,25 @@ impl EmitCtx {
         field_id: FieldId,
     ) -> Option<&Atom> {
         self.struct_field_source_names.get(&(struct_id, field_id))
+    }
+
+    pub(super) fn struct_has_fields(&self, struct_id: StructId) -> bool {
+        self.struct_fields.keys().any(|(sid, _)| *sid == struct_id)
+    }
+
+    pub(super) fn struct_identity_ident(&self, struct_id: StructId) -> Ident {
+        let mut name = "__ts_aot_identity".to_owned();
+        loop {
+            let candidate = format_ident!("{name}");
+            let collides = self
+                .struct_fields
+                .iter()
+                .any(|((sid, _), field)| *sid == struct_id && *field == candidate);
+            if !collides {
+                return candidate;
+            }
+            name.push('_');
+        }
     }
 }
 
@@ -2521,6 +2541,8 @@ fn collect_type_ids(
             collect_type_ids(*key, types, seen, out);
             collect_type_ids(*value, types, seen, out);
         }
+        Some(Type::WeakSet { key }) => collect_type_ids(*key, types, seen, out),
+        Some(Type::WeakRef { target }) => collect_type_ids(*target, types, seen, out),
         Some(Type::Union { variants } | Type::Intersection { parts: variants }) => {
             for v in variants {
                 collect_type_ids(*v, types, seen, out);
@@ -3180,6 +3202,9 @@ fn collect_weakmap_key_roots_stmt(stmt: &MirStmt, out: &mut HashSet<LocalId>) {
                     | RuntimeOp::WeakMapGet
                     | RuntimeOp::WeakMapHas
                     | RuntimeOp::WeakMapDelete
+                    | RuntimeOp::WeakSetAdd
+                    | RuntimeOp::WeakSetHas
+                    | RuntimeOp::WeakSetDelete
             ) && let Some(key) = args.get(1).and_then(expr_root_local_id)
             {
                 out.insert(key);

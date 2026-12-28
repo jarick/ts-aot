@@ -87,10 +87,10 @@ fn main() {
     assert_eq!(compound_logical::plain(&ctx, 3.0), 3.0);
     let empty = ts_aot_runtime::JsString::from("");
     let text = ts_aot_runtime::JsString::from("a");
-    assert_eq!(compound_logical::orDefault(&ctx, empty), ts_aot_runtime::JsString::from("d"));
+    assert_eq!(compound_logical::orDefault(&ctx, empty.clone()), ts_aot_runtime::JsString::from("d"));
     assert_eq!(compound_logical::orDefault(&ctx, text.clone()), text);
     assert_eq!(compound_logical::andKeep(&ctx, text.clone()), ts_aot_runtime::JsString::from("y"));
-    assert_eq!(compound_logical::andKeep(&ctx, empty), empty);
+    assert_eq!(compound_logical::andKeep(&ctx, empty.clone()), empty);
     println!("ok");
 }
 "#;

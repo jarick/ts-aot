@@ -177,6 +177,95 @@ fn a_struct_naming_a_dropped_generic_struct_is_dropped_too() {
 }
 
 #[test]
+fn a_generic_struct_reached_through_weak_set_and_weak_ref_is_dropped() {
+    let mut types = TypeTable::new();
+    let f64_ty = types.intern(&Type::F64);
+    let generic_ty = types.intern(&Type::GenericParam {
+        id: ts_aot_core::GenericParamId::from_raw(0),
+    });
+    let box_id = StructId::from_raw(0);
+    let box_ty = types.intern(&Type::Struct { id: box_id });
+    let weak_set_ty = types.intern(&Type::WeakSet { key: box_ty });
+    let weak_ref_ty = types.intern(&Type::WeakRef { target: box_ty });
+    let kept_id = StructId::from_raw(1);
+    let kept_ty = types.intern(&Type::Struct { id: kept_id });
+    let mut prog = MirProgram::new(ModuleId::from_raw(0));
+    prog.push_decl(MirDecl::Struct(MirStructDecl {
+        id: box_id,
+        name: Atom::from("Box"),
+        fields: vec![MirFieldDecl {
+            id: FieldId::from_raw(0),
+            name: Atom::from("value"),
+            ty: generic_ty,
+            mutable: false,
+            visibility: Visibility::Public,
+        }],
+        methods: Vec::new(),
+    }));
+    prog.push_decl(MirDecl::Struct(MirStructDecl {
+        id: kept_id,
+        name: Atom::from("Kept"),
+        fields: Vec::new(),
+        methods: Vec::new(),
+    }));
+    let mut set = empty_func("take_set");
+    set.ret = f64_ty;
+    set.params = vec![MirParam {
+        id: LocalId::from_raw(0),
+        name: Atom::from("w"),
+        ty: weak_set_ty,
+        rest: false,
+        source_name: None,
+    }];
+    let mut reference = empty_func("take_ref");
+    reference.ret = f64_ty;
+    reference.params = vec![MirParam {
+        id: LocalId::from_raw(0),
+        name: Atom::from("w"),
+        ty: weak_ref_ty,
+        rest: false,
+        source_name: None,
+    }];
+    let mut kept = empty_func("take_kept");
+    kept.ret = f64_ty;
+    kept.params = vec![MirParam {
+        id: LocalId::from_raw(0),
+        name: Atom::from("w"),
+        ty: kept_ty,
+        rest: false,
+        source_name: None,
+    }];
+    prog.push_decl(MirDecl::Function(set));
+    prog.push_decl(MirDecl::Function(reference));
+    prog.push_decl(MirDecl::Function(kept));
+    let s = emit_decls(&prog, &types)
+        .expect("a dropped generic struct must not make emission fail")
+        .to_string();
+    assert!(
+        s.contains("struct Kept"),
+        "a concrete struct in the same program must still be emitted, so the drops below are \
+         checked against a non-empty emission; got: {s}"
+    );
+    assert!(
+        !s.contains("struct Box"),
+        "a struct whose field mentions a generic parameter must be dropped; got: {s}"
+    );
+    assert!(
+        !s.contains("fn take_set"),
+        "a function whose WeakSet key reaches a dropped generic struct must be dropped; got: {s}"
+    );
+    assert!(
+        !s.contains("fn take_ref"),
+        "a function whose WeakRef target reaches a dropped generic struct must be dropped; got: \
+         {s}"
+    );
+    assert!(
+        s.contains("fn take_kept"),
+        "a function over a concrete struct must still be emitted; got: {s}"
+    );
+}
+
+#[test]
 fn a_struct_with_only_an_array_of_a_dropped_generic_struct_is_dropped_too() {
     let mut types = TypeTable::new();
     let f64_ty = types.intern(&Type::F64);

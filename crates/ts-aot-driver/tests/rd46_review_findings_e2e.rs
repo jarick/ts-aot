@@ -158,9 +158,9 @@ fn a_static_method_tag_passes_the_context_and_matches_node() {
                 println!(\"{}\", rd46_static_tags::zeroSub(&ctx));\n    \
                 println!(\"{}\", rd46_static_tags::zeroParam(&ctx));\n    \
                 println!(\"{}\", rd46_static_tags::twoSub(&ctx));\n    \
-                println!(\"{}\", rd46_static_tags::noSub(&ctx).to_string_lossy());\n    \
+                println!(\"{}\", rd46_static_tags::noSub(&ctx).to_std_string_lossy());\n    \
                 println!(\"{}\", rd46_static_tags::i64Tag(&ctx));\n    \
-                println!(\"{}\", rd46_static_tags::strTag(&ctx).to_string_lossy());\n";
+                println!(\"{}\", rd46_static_tags::strTag(&ctx).to_std_string_lossy());\n";
     let main = preamble(body);
     run_matching_node(
         "rd46_static_tags",

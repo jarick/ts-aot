@@ -3560,7 +3560,9 @@ fn for_of_element_ty_at(senv: &mut SkeletonEnv<'_>, iter: &HirExpr, depth: u32) 
         let then_ty = senv.types.resolve(then_element).cloned();
         return (then_ty == senv.types.resolve(else_element).cloned()).then_some(then_element);
     }
-    match senv.types.resolve(iter.ty()).cloned() {
+    let iter_ty = crate::expr::literal_hir_ty(senv.types, iter)
+        .or_else(|| iter.has_static_type().then(|| iter.ty()))?;
+    match senv.types.resolve(iter_ty).cloned() {
         Some(Type::Array { element }) => Some(element),
         Some(Type::Generator { inner, .. }) => Some(inner),
         Some(Type::String) => Some(senv.types.intern(&Type::String)),
@@ -4253,7 +4255,9 @@ fn switch_case_local_is_hoistable(ty: TypeId, types: &TypeTable) -> bool {
             | Type::AsyncGenYield { inner }
             | Type::Generator { inner, .. }
             | Type::Promise { ok: inner, .. }
-            | Type::WeakMap { value: inner, .. },
+            | Type::WeakMap { value: inner, .. }
+            | Type::WeakSet { key: inner }
+            | Type::WeakRef { target: inner },
         ) => switch_case_local_is_hoistable(*inner, types),
         Some(Type::Result { ok, err }) => {
             switch_case_local_is_hoistable(*ok, types)

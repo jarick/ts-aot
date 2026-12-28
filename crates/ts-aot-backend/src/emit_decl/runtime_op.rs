@@ -11,6 +11,19 @@ pub(super) fn runtime_op_ident(op: RuntimeOp) -> Result<Ident, BackendError> {
         RuntimeOp::StringLen => format_ident!("__ts_aot_string_len"),
         RuntimeOp::StringIndexOf => format_ident!("__ts_aot_string_index_of"),
         RuntimeOp::StringCharAt => format_ident!("__ts_aot_string_char_at"),
+        RuntimeOp::StringCharCodeAt => format_ident!("__ts_aot_string_char_code_at"),
+        RuntimeOp::StringCodePointAt => format_ident!("__ts_aot_string_code_point_at"),
+        RuntimeOp::StringSubstring => format_ident!("__ts_aot_string_substring_utf16"),
+        RuntimeOp::StringSlice => format_ident!("__ts_aot_string_slice_utf16"),
+        RuntimeOp::StringNormalize => format_ident!("__ts_aot_string_normalize"),
+        RuntimeOp::StringToUpperCase => format_ident!("__ts_aot_string_to_upper_case"),
+        RuntimeOp::StringToLowerCase => format_ident!("__ts_aot_string_to_lower_case"),
+        RuntimeOp::StringToLocaleUpperCase => {
+            format_ident!("__ts_aot_string_to_locale_upper_case")
+        }
+        RuntimeOp::StringToLocaleLowerCase => {
+            format_ident!("__ts_aot_string_to_locale_lower_case")
+        }
         RuntimeOp::StringFromCharCode => format_ident!("__ts_aot_string_from_char_code"),
         RuntimeOp::StringFromCodePoint => format_ident!("__ts_aot_string_from_code_point"),
         RuntimeOp::ArrayCreate => format_ident!("__ts_aot_array_create"),
@@ -126,6 +139,12 @@ pub(super) fn runtime_op_ident(op: RuntimeOp) -> Result<Ident, BackendError> {
         RuntimeOp::WeakMapHas => format_ident!("__ts_aot_weak_map_has"),
         RuntimeOp::WeakMapDelete => format_ident!("__ts_aot_weak_map_delete"),
         RuntimeOp::WeakMapClear => format_ident!("__ts_aot_weak_map_clear"),
+        RuntimeOp::WeakSetNew => format_ident!("__ts_aot_weak_set_new"),
+        RuntimeOp::WeakSetAdd => format_ident!("__ts_aot_weak_set_add"),
+        RuntimeOp::WeakSetHas => format_ident!("__ts_aot_weak_set_has"),
+        RuntimeOp::WeakSetDelete => format_ident!("__ts_aot_weak_set_delete"),
+        RuntimeOp::WeakRefNew => format_ident!("__ts_aot_weak_ref_new"),
+        RuntimeOp::WeakRefDeref => format_ident!("__ts_aot_weak_ref_deref"),
         RuntimeOp::ArrayGetOrDefault => format_ident!("__ts_aot_array_get_or_default"),
         RuntimeOp::ArrayConcat => format_ident!("__ts_aot_array_concat"),
         RuntimeOp::ArrayHole => format_ident!("__ts_aot_array_hole"),
@@ -135,6 +154,7 @@ pub(super) fn runtime_op_ident(op: RuntimeOp) -> Result<Ident, BackendError> {
             ));
         }
         RuntimeOp::BigIntNew => format_ident!("__ts_aot_bigint_new"),
+        RuntimeOp::BigIntFromNumber => format_ident!("__ts_aot_bigint_from_number"),
         RuntimeOp::BigIntAdd => format_ident!("__ts_aot_bigint_add"),
         RuntimeOp::BigIntSub => format_ident!("__ts_aot_bigint_sub"),
         RuntimeOp::BigIntMul => format_ident!("__ts_aot_bigint_mul"),
@@ -156,6 +176,10 @@ pub(super) fn runtime_op_ident(op: RuntimeOp) -> Result<Ident, BackendError> {
         RuntimeOp::BigIntNeq => format_ident!("__ts_aot_bigint_neq"),
         RuntimeOp::BigIntToString => format_ident!("__ts_aot_bigint_to_string"),
         RuntimeOp::BigIntToNumber => format_ident!("__ts_aot_bigint_to_number"),
+        RuntimeOp::BigIntAsIntN => format_ident!("__ts_aot_bigint_as_int_n"),
+        RuntimeOp::BigIntAsUintN => format_ident!("__ts_aot_bigint_as_uint_n"),
+        RuntimeOp::BigIntInvalidBits => format_ident!("__ts_aot_bigint_invalid_bits"),
+        RuntimeOp::StringToNumber => format_ident!("__ts_aot_string_to_number"),
         RuntimeOp::NumberToString => format_ident!("__ts_aot_number_to_string"),
         RuntimeOp::NumberToFixed => format_ident!("__ts_aot_number_to_fixed"),
         RuntimeOp::NumberToExponential => format_ident!("__ts_aot_number_to_exponential"),

@@ -14,7 +14,7 @@ fn with_ctx<R>(f: impl for<'a> FnOnce(&Ctx<'a>) -> R) -> R {
 }
 
 fn key_for(sym: i64) -> Option<String> {
-    with_ctx(|ctx| __ts_aot_symbol_key_for(ctx, sym).map(|s| s.to_string_lossy()))
+    with_ctx(|ctx| __ts_aot_symbol_key_for(ctx, sym).map(|s| s.to_std_string_lossy()))
 }
 
 #[test]
@@ -90,8 +90,8 @@ fn symbol_for_empty_key_repeated_returns_same_id() {
 #[test]
 fn symbol_for_preserves_lone_surrogate_keys() {
     let units = [0xD800u16, 0x0041];
-    let a = __ts_aot_symbol_for(&JsString::Raw(&units));
-    let b = __ts_aot_symbol_for(&JsString::Raw(&units));
+    let a = __ts_aot_symbol_for(&JsString::from(&units[..]));
+    let b = __ts_aot_symbol_for(&JsString::from(&units[..]));
     assert_eq!(
         a, b,
         "Symbol.for must be idempotent for a lone-surrogate key"
@@ -99,7 +99,7 @@ fn symbol_for_preserves_lone_surrogate_keys() {
     let round_tripped = with_ctx(|ctx| {
         __ts_aot_symbol_key_for(ctx, a)
             .expect("a registered lone-surrogate id must resolve")
-            .to_units()
+            .to_vec()
     });
     assert_eq!(
         round_tripped,
@@ -107,7 +107,7 @@ fn symbol_for_preserves_lone_surrogate_keys() {
         "keyFor must preserve the full UTF-16 code units of a lone-surrogate key, not collapse \
          them to U+FFFD via a lossy string conversion"
     );
-    let other = __ts_aot_symbol_for(&JsString::Raw(&[0xD801u16]));
+    let other = __ts_aot_symbol_for(&JsString::from(&[0xD801u16][..]));
     assert_ne!(
         a, other,
         "distinct lone-surrogate keys must map to distinct ids"
@@ -116,14 +116,15 @@ fn symbol_for_preserves_lone_surrogate_keys() {
 
 #[test]
 fn symbol_for_concurrent_same_key_returns_same_id_and_consistent_reverse_map() {
-    let key = JsString::from("concurrent-same-key-7");
+    let key = "concurrent-same-key-7".to_owned();
     let barrier = Arc::new(Barrier::new(8));
     let mut handles = Vec::with_capacity(8);
     for _ in 0..8 {
         let barrier = Arc::clone(&barrier);
+        let key = key.clone();
         handles.push(thread::spawn(move || {
             barrier.wait();
-            __ts_aot_symbol_for(&key)
+            __ts_aot_symbol_for(&JsString::from(key.as_str()))
         }));
     }
     let mut ids = HashSet::new();

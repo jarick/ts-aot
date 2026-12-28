@@ -34,10 +34,13 @@ pub(super) fn emit_numbers_runtime_call(
             let name = runtime_op_ident(op)?;
             let owner = emit_expr(&args[0], ctx, emit_env, body_ctx)?;
             if args.len() == 1 {
-                Ok(quote!(#name(&#owner, None)))
+                Ok(quote!(ts_aot_runtime::JsString::from(#name(&#owner, None))))
             } else {
                 let radix = emit_expr(&args[1], ctx, emit_env, body_ctx)?;
-                Ok(quote!(#name(&#owner, Some(#radix))))
+                Ok(quote!(ts_aot_runtime::JsString::from(#name(
+                    &#owner,
+                    Some(#radix)
+                ))))
             }
         }
         RuntimeOp::NumberToString
@@ -105,7 +108,32 @@ pub(super) fn emit_numbers_runtime_call(
         RuntimeOp::BigIntNew => {
             let name = runtime_op_ident(op)?;
             let arg = emit_expr(&args[0], ctx, emit_env, body_ctx)?;
-            Ok(quote!(#name(#arg.to_string_lossy())))
+            Ok(quote!(#name(&#arg.to_std_string_lossy())))
+        }
+        RuntimeOp::BigIntFromNumber => {
+            let name = runtime_op_ident(op)?;
+            let arg = emit_expr(&args[0], ctx, emit_env, body_ctx)?;
+            Ok(quote!(#name((#arg) as f64)))
+        }
+        RuntimeOp::BigIntAsIntN | RuntimeOp::BigIntAsUintN => {
+            let name = runtime_op_ident(op)?;
+            let bits = emit_expr(&args[0], ctx, emit_env, body_ctx)?;
+            let value = emit_expr(&args[1], ctx, emit_env, body_ctx)?;
+            Ok(quote!(#name((#bits) as f64, &#value)))
+        }
+        RuntimeOp::BigIntInvalidBits => {
+            let name = runtime_op_ident(op)?;
+            let kind = if let Some(kind) = args.first() {
+                emit_expr(kind, ctx, emit_env, body_ctx)?
+            } else {
+                quote!(0.0)
+            };
+            let value = if let Some(value) = args.get(1) {
+                emit_expr(value, ctx, emit_env, body_ctx)?
+            } else {
+                quote!(0.0)
+            };
+            Ok(quote!(#name((#kind) as f64, (#value) as f64)))
         }
         RuntimeOp::BigIntAdd
         | RuntimeOp::BigIntSub

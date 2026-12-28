@@ -411,7 +411,7 @@ fn array_from_element_type_matches_node() {
     let rust = rust_of(ARRAY_FROM_SOURCE);
     let flat: String = rust.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        flat.contains("JsString<'a>>=__ts_aot_array_from_string"),
+        flat.contains("JsString>=__ts_aot_array_from_string"),
         "`Array.from(<string>)` must carry the element type its source implies; got:\n{rust}"
     );
     assert!(

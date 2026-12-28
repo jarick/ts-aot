@@ -5,8 +5,8 @@ use genawaiter::GeneratorState;
 use genawaiter::sync::{Co, Gen as GenStateMachine};
 
 use crate::promise::{
-    __ts_aot_panic_message, __ts_aot_promise_create, __ts_aot_promise_reject,
-    __ts_aot_promise_resolve, __ts_aot_run_or_poll, Promise,
+    __ts_aot_promise_create, __ts_aot_promise_reject, __ts_aot_promise_resolve,
+    __ts_aot_run_or_poll, Promise,
 };
 
 type BoxedProducer<T> = Pin<Box<dyn Future<Output = Option<T>> + 'static>>;
@@ -153,7 +153,10 @@ impl<T> AsyncGenerator<T> {
             Err(payload) => {
                 self.finished = true;
                 if let Some(thrown) = payload.downcast_ref::<crate::host::TsAotAsyncGenThrown>() {
-                    __ts_aot_promise_reject(&promise, __ts_aot_panic_message(&*thrown.0));
+                    __ts_aot_promise_reject(
+                        &promise,
+                        crate::caught::__ts_aot_catch_bind(&*thrown.0),
+                    );
                 } else {
                     std::panic::resume_unwind(payload);
                 }
@@ -205,18 +208,47 @@ mod tests {
     use super::*;
     use crate::promise::__ts_aot_await_value;
 
+    fn await_rejection_reason<T: Clone + 'static>(
+        promise: &Promise<T>,
+    ) -> crate::caught::CaughtValue {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = __ts_aot_await_value(promise);
+        }));
+        let payload = outcome.expect_err("awaiting a rejected promise must panic");
+        payload
+            .downcast_ref::<crate::caught::CaughtValue>()
+            .cloned()
+            .expect("the await panic must carry the original CaughtValue")
+    }
+
     #[test]
-    #[should_panic(expected = "boom")]
     fn async_generator_throw_rejects_next_promise() {
         let mut generator = __ts_aot_async_generator_new::<i64, _>(|_co| async move {
             crate::host::__ts_aot_async_generator_throw("boom".to_string())
         });
         let promise = generator.next();
-        let _ = __ts_aot_await_value(&promise);
+        assert_eq!(
+            await_rejection_reason(&promise),
+            crate::caught::CaughtValue::from("boom")
+        );
     }
 
     #[test]
-    #[should_panic(expected = "boom")]
+    fn async_generator_rejection_preserves_a_lone_surrogate() {
+        let reason = crate::caught::CaughtValue::Str(vec![0x61, 0xD800, 0x62]);
+        let mut generator = __ts_aot_async_generator_new::<i64, _>(|_co| async move {
+            crate::host::__ts_aot_async_generator_throw(reason)
+        });
+        let promise = generator.next();
+        let result = crate::promise::__ts_aot_runtime_run(crate::promise::__ts_aot_await(&promise));
+        let err = result.expect_err("a thrown async-generator body must reject next()");
+        assert_eq!(
+            err,
+            crate::caught::CaughtValue::Str(vec![0x61, 0xD800, 0x62])
+        );
+    }
+
+    #[test]
     fn async_generator_caught_value_throw_rejects_with_message() {
         let mut generator = __ts_aot_async_generator_new::<i64, _>(|_co| async move {
             crate::host::__ts_aot_async_generator_throw(crate::caught::CaughtValue::from(
@@ -224,22 +256,26 @@ mod tests {
             ))
         });
         let promise = generator.next();
-        let _ = __ts_aot_await_value(&promise);
+        assert_eq!(
+            await_rejection_reason(&promise),
+            crate::caught::CaughtValue::from("boom")
+        );
     }
 
     #[test]
-    #[should_panic(expected = "boom")]
     fn async_generator_reraised_throw_rejects_next_promise() {
         let mut generator = __ts_aot_async_generator_new::<i64, _>(|_co| async move {
             let payload: Box<dyn std::any::Any + Send> = Box::new("boom".to_string());
             std::panic::resume_unwind(crate::host::__ts_aot_async_generator_rethrow(payload))
         });
         let promise = generator.next();
-        let _ = __ts_aot_await_value(&promise);
+        assert_eq!(
+            await_rejection_reason(&promise),
+            crate::caught::CaughtValue::from("boom")
+        );
     }
 
     #[test]
-    #[should_panic(expected = "boom")]
     fn async_generator_nested_try_finally_rethrow_rejects_next_promise() {
         let mut generator = __ts_aot_async_generator_new::<i64, _>(|_co| async move {
             let outer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -264,7 +300,10 @@ mod tests {
             unreachable!("nested generator must have escaped via the pending throw")
         });
         let promise = generator.next();
-        let _ = __ts_aot_await_value(&promise);
+        assert_eq!(
+            await_rejection_reason(&promise),
+            crate::caught::CaughtValue::from("boom")
+        );
     }
 
     #[test]
@@ -315,7 +354,6 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "boom")]
     fn async_generator_catch_body_throw_rejects_next_promise() {
         let mut generator = __ts_aot_async_generator_new::<i64, _>(|_co| async move {
             let mut pending: Option<Box<dyn std::any::Any + Send>> = None;
@@ -337,7 +375,10 @@ mod tests {
             unreachable!("generator must have escaped via the pending throw")
         });
         let promise = generator.next();
-        let _ = __ts_aot_await_value(&promise);
+        assert_eq!(
+            await_rejection_reason(&promise),
+            crate::caught::CaughtValue::from("boom")
+        );
     }
 
     #[test]
@@ -382,14 +423,13 @@ mod tests {
             let _ = crate::promise::__ts_aot_await_value_raw(&rejected);
         }));
         let payload = outcome.expect_err("awaiting a rejected promise must panic");
-        let reason = payload
-            .downcast_ref::<String>()
-            .expect("the raw await must throw an owned string so a catch can receive it");
-        assert_eq!(reason, "boom");
+        let reason = payload.downcast_ref::<crate::caught::CaughtValue>().expect(
+            "the raw await must throw the caught rejection reason so a catch can receive it",
+        );
+        assert_eq!(*reason, crate::caught::CaughtValue::from("boom"));
     }
 
     #[test]
-    #[should_panic(expected = "boom")]
     fn async_generator_awaited_rejection_rejects_next_promise() {
         let mut generator = __ts_aot_async_generator_new::<i64, _>(|_co| async move {
             let rejected: Promise<i64> =
@@ -398,7 +438,10 @@ mod tests {
             unreachable!("await on a rejected promise must panic")
         });
         let promise = generator.next();
-        let _ = __ts_aot_await_value(&promise);
+        assert_eq!(
+            await_rejection_reason(&promise),
+            crate::caught::CaughtValue::from("boom")
+        );
     }
 
     #[test]

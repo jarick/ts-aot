@@ -536,7 +536,7 @@ fn weakmap_liveness_refresh_on_reassignment_is_guarded_by_key_identity() {
     );
     let compact: String = fn_body.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        compact.contains("Rc::as_ptr(&k.v)"),
+        compact.contains("Rc::as_ptr(&k.__ts_aot_identity)"),
         "the refresh decision must compare the key's object identity (the shared field cell of the \
          struct value), got body fragment: {fn_body}"
     );
@@ -1158,5 +1158,150 @@ fn push_through_an_alias_of_an_unrelated_object_is_not_an_escape() {
         !self_capture_probe(&block, self_param),
         "a field of a local that is not rooted in the receiver is unrelated storage, so pushing \
          the callback through it does not escape the method frame"
+    );
+}
+
+fn weak_ref_types(types: &mut TypeTable) -> (TypeId, TypeId) {
+    let f64_ty = types.intern(&Type::F64);
+    let fn_ty = types.intern(&Type::Fn {
+        params: Vec::new(),
+        optional: Vec::new(),
+        ret: f64_ty,
+        err: None,
+        variadic: false,
+    });
+    let weak_ref_ty = types.intern(&Type::WeakRef { target: fn_ty });
+    (fn_ty, weak_ref_ty)
+}
+
+#[test]
+fn weak_ref_new_of_a_self_capturing_closure_taints_the_handle() {
+    let mut types = TypeTable::new();
+    let (fn_ty, weak_ref_ty) = weak_ref_types(&mut types);
+    let prog = MirProgram::new(ModuleId::from_raw(0));
+    let self_param = LocalId::from_raw(0);
+    let closure = LocalId::from_raw(1);
+    let handle = LocalId::from_raw(2);
+    let block = MirBlock {
+        stmts: vec![
+            MirStmt::Let {
+                local: closure,
+                ty: fn_ty,
+                init: Some(capturing_closure(self_param, fn_ty)),
+                mutable: false,
+            },
+            MirStmt::Runtime {
+                op: RuntimeOp::WeakRefNew,
+                args: vec![MirExpr::Local(closure)],
+                dest: Some(handle),
+                ty: weak_ref_ty,
+                target_ty: None,
+            },
+            MirStmt::Return(Some(MirExpr::Local(handle))),
+        ],
+    };
+    assert!(
+        self_capture_probe_with_env(&block, self_param, &types, &prog),
+        "a WeakRef strongly retains its target in this target, so returning a handle over a \
+         closure that captures `this` must be refused"
+    );
+}
+
+#[test]
+fn weak_ref_deref_propagates_the_retained_self_capture() {
+    let mut types = TypeTable::new();
+    let (fn_ty, weak_ref_ty) = weak_ref_types(&mut types);
+    let prog = MirProgram::new(ModuleId::from_raw(0));
+    let self_param = LocalId::from_raw(0);
+    let closure = LocalId::from_raw(1);
+    let handle = LocalId::from_raw(2);
+    let deref = LocalId::from_raw(3);
+    let block = MirBlock {
+        stmts: vec![
+            MirStmt::Let {
+                local: closure,
+                ty: fn_ty,
+                init: Some(capturing_closure(self_param, fn_ty)),
+                mutable: false,
+            },
+            MirStmt::Runtime {
+                op: RuntimeOp::WeakRefNew,
+                args: vec![MirExpr::Local(closure)],
+                dest: Some(handle),
+                ty: weak_ref_ty,
+                target_ty: None,
+            },
+            MirStmt::Runtime {
+                op: RuntimeOp::WeakRefDeref,
+                args: vec![MirExpr::Local(handle)],
+                dest: Some(deref),
+                ty: fn_ty,
+                target_ty: None,
+            },
+            MirStmt::Return(Some(MirExpr::Local(deref))),
+        ],
+    };
+    assert!(
+        self_capture_probe_with_env(&block, self_param, &types, &prog),
+        "dereferencing a WeakRef over a closure that captures `this` returns the same escaping \
+         closure and must be refused"
+    );
+}
+
+#[test]
+fn weak_map_get_propagates_the_stored_self_capture() {
+    let mut types = TypeTable::new();
+    let (fn_ty, _weak_ref_ty) = weak_ref_types(&mut types);
+    let i64_ty = types.intern(&Type::I64);
+    let weak_map_ty = types.intern(&Type::WeakMap {
+        key: i64_ty,
+        value: fn_ty,
+    });
+    let prog = MirProgram::new(ModuleId::from_raw(0));
+    let self_param = LocalId::from_raw(0);
+    let closure = LocalId::from_raw(1);
+    let map = LocalId::from_raw(2);
+    let key = LocalId::from_raw(3);
+    let stored = LocalId::from_raw(4);
+    let loaded = LocalId::from_raw(5);
+    let block = MirBlock {
+        stmts: vec![
+            MirStmt::Let {
+                local: closure,
+                ty: fn_ty,
+                init: Some(capturing_closure(self_param, fn_ty)),
+                mutable: false,
+            },
+            MirStmt::Let {
+                local: map,
+                ty: weak_map_ty,
+                init: None,
+                mutable: true,
+            },
+            MirStmt::Runtime {
+                op: RuntimeOp::WeakMapSet,
+                args: vec![
+                    MirExpr::Local(map),
+                    MirExpr::Local(key),
+                    MirExpr::Local(closure),
+                ],
+                dest: Some(stored),
+                ty: weak_map_ty,
+                target_ty: None,
+            },
+            MirStmt::Runtime {
+                op: RuntimeOp::WeakMapGet,
+                args: vec![MirExpr::Local(map)],
+                dest: Some(loaded),
+                ty: fn_ty,
+                target_ty: None,
+            },
+            MirStmt::Return(Some(MirExpr::Local(loaded))),
+        ],
+    };
+    assert!(
+        self_capture_probe_with_env(&block, self_param, &types, &prog),
+        "a WeakMap.get that returns a stored closure capturing `this` must propagate the taint \
+         and refuse the escape"
     );
 }

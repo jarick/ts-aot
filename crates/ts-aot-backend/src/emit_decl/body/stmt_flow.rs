@@ -4,11 +4,14 @@ use std::collections::{HashMap, HashSet};
 use super::super::ctx::{BodyCtx, EmitCtx, EmitEnv};
 use super::super::types::emit_type_id_with_ctx;
 use super::coerce::{
-    generator_item_coerce, numeric_coerce, optional_coerce, optional_index_read_tokens,
+    emit_owned_value, generator_item_coerce, numeric_coerce, optional_coerce,
+    optional_index_read_tokens,
 };
 use super::equality::is_nullish_literal;
 use super::expr::{emit_expr, emit_value_expr};
-use super::helpers::{as_promise_type, is_dynamic_expr, type_requires_arena, value_ty};
+use super::helpers::{
+    as_promise_type, is_dynamic_expr, type_is_send_safe, type_requires_arena, value_ty,
+};
 use super::stmt::emit_block_stmts;
 use crate::error::BackendError;
 use proc_macro2::TokenStream;
@@ -1140,7 +1143,6 @@ pub(super) fn emit_throw_payload(
     emit_env: &EmitEnv,
     body_ctx: &BodyCtx,
 ) -> Result<TokenStream, BackendError> {
-    let error_tokens = emit_expr(error, ctx, emit_env, body_ctx)?;
     if matches!(error, MirExpr::Unit) {
         return Ok(quote!(ts_aot_runtime::CaughtValue::Undefined));
     }
@@ -1148,7 +1150,7 @@ pub(super) fn emit_throw_payload(
         return Ok(quote!(ts_aot_runtime::CaughtValue::Null));
     }
     let Some(ty) = value_ty(error, ctx, emit_env, body_ctx) else {
-        return Ok(error_tokens);
+        return emit_expr(error, ctx, emit_env, body_ctx);
     };
     if matches!(emit_env.types.resolve(ty), Some(Type::Struct { .. })) {
         return Err(BackendError::NotImplemented(
@@ -1158,15 +1160,15 @@ pub(super) fn emit_throw_payload(
              string, or a bigint instead, or carry the object out through a variable",
         ));
     }
-    if !type_requires_arena(ty, ctx, emit_env) {
-        return Ok(error_tokens);
+    if matches!(emit_env.types.resolve(ty), Some(Type::String)) {
+        let value = emit_owned_value(error, ctx, emit_env, body_ctx)?;
+        return Ok(quote!(ts_aot_runtime::CaughtValue::from(#value)));
     }
-    match emit_env.types.resolve(ty) {
-        Some(Type::String) => Ok(quote!(ts_aot_runtime::CaughtValue::from(#error_tokens))),
-        _ => Err(BackendError::NotImplemented(
-            "throw: this value borrows the arena and cannot cross the `'static` panic boundary \
-             of `try`/`catch`; only a string or a primitive value can be thrown from inside a \
-             `try`",
-        )),
+    if type_is_send_safe(ty, emit_env) {
+        return emit_expr(error, ctx, emit_env, body_ctx);
     }
+    Err(BackendError::NotImplemented(
+        "throw: this value cannot cross the `'static` panic boundary of `try`/`catch`; only a \
+         string or a primitive value can be thrown from inside a `try`",
+    ))
 }

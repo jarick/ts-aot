@@ -3316,6 +3316,8 @@ fn type_mentions_generic(types: &TypeTable, ty: TypeId) -> bool {
         Some(Type::WeakMap { key, value }) => {
             type_mentions_generic(types, *key) || type_mentions_generic(types, *value)
         }
+        Some(Type::WeakSet { key }) => type_mentions_generic(types, *key),
+        Some(Type::WeakRef { target }) => type_mentions_generic(types, *target),
         Some(Type::Fn {
             params, ret, err, ..
         }) => {

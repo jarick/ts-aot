@@ -35,12 +35,14 @@ mod stmt_try;
 mod stmt_try_nested;
 mod stmt_try_return;
 mod stmt_yield;
+mod strings_methods;
 mod struct_decl;
 mod struct_generic;
 mod taint;
 mod taint_closure;
 mod taint_scan;
 mod types;
+mod weak_targets;
 
 pub(super) fn empty_func(name: &str) -> MirFunctionDecl {
     MirFunctionDecl {

@@ -338,6 +338,12 @@ fn mentions_generic_through_structs(
             mentions_generic_through_structs(*key, types, program, visited)
                 || mentions_generic_through_structs(*value, types, program, visited)
         }
+        Some(Type::WeakSet { key }) => {
+            mentions_generic_through_structs(*key, types, program, visited)
+        }
+        Some(Type::WeakRef { target }) => {
+            mentions_generic_through_structs(*target, types, program, visited)
+        }
         Some(Type::Result { ok, err }) => {
             mentions_generic_through_structs(*ok, types, program, visited)
                 || mentions_generic_through_structs(*err, types, program, visited)
@@ -770,11 +776,15 @@ fn emit_struct_with_ctx(
 ) -> Result<(TokenStream, Vec<TokenStream>), BackendError> {
     let name = ctx.struct_ident(s.id);
     let class_id_raw: u32 = s.id.raw();
-    let fields: Vec<TokenStream> = s
+    let mut fields: Vec<TokenStream> = s
         .fields
         .iter()
         .map(|f| emit_field(f, ctx, emit_env))
         .collect();
+    if !s.fields.is_empty() {
+        let identity = ctx.struct_identity_ident(s.id);
+        fields.push(quote!(pub #identity: ::std::rc::Rc<()>));
+    }
     let mut methods = TokenStream::new();
     let mut free_fns = TokenStream::new();
     let mut dispatch_entries: Vec<TokenStream> = Vec::new();
@@ -878,10 +888,15 @@ fn emit_struct_const_default(
             "default initializer: struct has no declaration",
         ))?;
     let mut inits = Vec::with_capacity(fields.len());
+    let has_fields = !fields.is_empty();
     for (fid, fty) in fields {
         let fname = ctx.struct_field_ident(id, fid);
         let fdef = emit_const_default(fty, ctx, emit_env, depth, budget, mode)?;
         inits.push(quote!(#fname: ::std::rc::Rc::new(::core::cell::RefCell::new(#fdef))));
+    }
+    if has_fields {
+        let identity = ctx.struct_identity_ident(id);
+        inits.push(quote!(#identity: ::std::rc::Rc::new(())));
     }
     if ctx.struct_needs_lifetime(id) {
         Ok(quote!(#name {
@@ -923,7 +938,7 @@ fn emit_const_default(
             | Type::Date,
         ) => Ok(quote!(0)),
         Some(Type::F32 | Type::F64) => Ok(quote!(0.0)),
-        Some(Type::String) => Ok(quote!(ts_aot_runtime::JsString::Valid(""))),
+        Some(Type::String) => Ok(quote!(ts_aot_runtime::JsString::from(""))),
         Some(Type::Array { .. }) => match mode {
             LifetimeMode::Full => Ok(quote!(ts_aot_runtime::Array::new(
                 __ctx,

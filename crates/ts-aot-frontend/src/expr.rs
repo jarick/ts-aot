@@ -38,6 +38,10 @@ const ARRAY_ELISION_MESSAGE: &str = "array elision is not supported in this AOT 
      array representation cannot represent a hole, so `[1, , 3]` would silently become \
      `[1, undefined, 3]` and report an extra own key (`Object.keys`, `for...in`, `in`); write \
      `undefined` explicitly if that is the intent, or build the array with a loop";
+pub(crate) const FINALIZATION_REGISTRY_UNSUPPORTED: &str = "`FinalizationRegistry` is not \
+     supported in this AOT target: weak builtins are strong (their targets live for the enclosing \
+     arena), so finalization callbacks cannot be observed; remove the reference and use WeakRef, \
+     WeakMap, or WeakSet without finalization";
 
 fn nullish_initializer_kinds(value: &Expression<'_>) -> Option<NullishKinds> {
     match value {
@@ -453,19 +457,43 @@ fn index_element_ty(senv: &mut SkeletonEnv, owner_ty: TypeId) -> TypeId {
 }
 
 fn declaration_defines(d: &HirDecl, name: &str) -> bool {
-    let declared = match d {
-        HirDecl::Function(f) => &f.name,
-        HirDecl::Class(c) => &c.name,
-        HirDecl::TypeAlias { name, .. }
-        | HirDecl::Enum { name, .. }
-        | HirDecl::Global { name, .. }
-        | HirDecl::Interface { name, .. }
-        | HirDecl::Namespace { name, .. } => name,
+    let (declared, is_value) = match d {
+        HirDecl::Function(f) => (&f.name, true),
+        HirDecl::Class(c) => (&c.name, true),
+        HirDecl::Enum { name, .. } => (name, true),
+        HirDecl::Global { name, .. } => (name, true),
+        HirDecl::Namespace { name, .. } => (name, true),
+        HirDecl::TypeAlias { name, .. } | HirDecl::Interface { name, .. } => (name, false),
     };
-    declared.as_str() == name
+    is_value && declared.as_str() == name
 }
 
 impl SkeletonEnv<'_> {
+    pub(crate) fn value_declaration_defines(&self, name: &str) -> bool {
+        self.program
+            .declarations
+            .iter()
+            .any(|decl| declaration_defines(decl, name))
+    }
+
+    pub(crate) fn refuse_finalization_registry_value(
+        &mut self,
+        name: &str,
+        shadowed_by_value: bool,
+        span: Span,
+    ) -> bool {
+        if name == "FinalizationRegistry" && !shadowed_by_value {
+            self.diagnostics.push(Diagnostic::error(
+                "E0500",
+                FINALIZATION_REGISTRY_UNSUPPORTED.to_string(),
+                span,
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn ident_to_expr(&mut self, name: &str, scope: &BodyScope, span: Span) -> HirExpr {
         if name == "undefined" {
             return HirExpr::Undefined(span);
@@ -473,8 +501,11 @@ impl SkeletonEnv<'_> {
         if let Some((id, ty)) = scope.lookup(name) {
             HirExpr::Local { id, ty, span }
         } else {
-            let ty = self
-                .capture_type(name)
+            let captured = self.capture_type(name);
+            let declared = self.value_declaration_defines(name);
+            let _ =
+                self.refuse_finalization_registry_value(name, captured.is_some() || declared, span);
+            let ty = captured
                 .or_else(|| {
                     self.program
                         .declarations
@@ -2699,28 +2730,111 @@ impl SkeletonBuilder {
                         HirExpr::Global { name, .. }
                             if self.class_types.contains_key(name.as_str())
                     );
-                    let string_owner_ty = if owner.has_static_type() {
+                    let owner_base_ty = if owner.has_static_type() {
                         owner.ty()
                     } else {
                         literal_hir_ty(senv.types, owner).unwrap_or_else(|| owner.ty())
                     };
-                    let string_owner_ty = match senv.types.resolve(string_owner_ty) {
+                    let owner_base_ty = match senv.types.resolve(owner_base_ty) {
                         Some(ts_aot_core::Type::Optional { inner, .. }) => *inner,
-                        _ => string_owner_ty,
+                        _ => owner_base_ty,
                     };
                     let string_builtin = if matches!(
-                        senv.types.resolve(string_owner_ty),
+                        senv.types.resolve(owner_base_ty),
                         Some(ts_aot_core::Type::String)
                     ) {
                         match field_name.as_str() {
-                            "indexOf" => Some(senv.types.intern(&ts_aot_core::Type::F64)),
-                            "charAt" => Some(senv.types.intern(&ts_aot_core::Type::String)),
+                            "indexOf" | "charCodeAt" => {
+                                Some(senv.types.intern(&ts_aot_core::Type::F64))
+                            }
+                            "codePointAt" => {
+                                let f64_ty = senv.types.intern(&ts_aot_core::Type::F64);
+                                Some(senv.types.intern(&ts_aot_core::Type::Optional {
+                                    inner: f64_ty,
+                                    nullish: NullishKinds::UNDEFINED_ONLY,
+                                }))
+                            }
+                            "charAt" | "substring" | "slice" | "normalize" | "toUpperCase"
+                            | "toLowerCase" | "toLocaleUpperCase" | "toLocaleLowerCase" => {
+                                Some(senv.types.intern(&ts_aot_core::Type::String))
+                            }
                             _ => None,
                         }
                     } else {
                         None
                     };
+                    let number_builtin = if matches!(
+                        senv.types.resolve(owner_base_ty),
+                        Some(
+                            ts_aot_core::Type::I8
+                                | ts_aot_core::Type::I16
+                                | ts_aot_core::Type::I32
+                                | ts_aot_core::Type::I64
+                                | ts_aot_core::Type::U8
+                                | ts_aot_core::Type::U16
+                                | ts_aot_core::Type::U32
+                                | ts_aot_core::Type::U64
+                                | ts_aot_core::Type::F32
+                                | ts_aot_core::Type::F64
+                        )
+                    ) && matches!(
+                        field_name.as_str(),
+                        "toFixed" | "toExponential" | "toPrecision" | "toString"
+                    ) {
+                        Some(senv.types.intern(&ts_aot_core::Type::String))
+                    } else {
+                        None
+                    };
+                    let bigint_static_owner = matches!(
+                        owner.as_ref(),
+                        HirExpr::Global { name, .. } if name.as_str() == "BigInt"
+                    ) && !self.class_types.contains_key("BigInt")
+                        && !senv.program.declarations.iter().any(|decl| {
+                            matches!(
+                                decl,
+                                HirDecl::Function(function) if function.name.as_str() == "BigInt"
+                            )
+                        });
+                    let bigint_builtin = if bigint_static_owner
+                        && matches!(field_name.as_str(), "asIntN" | "asUintN")
+                    {
+                        Some(senv.types.intern(&ts_aot_core::Type::BigInt))
+                    } else {
+                        None
+                    };
+                    let weak_builtin = match senv.types.resolve(owner_ty) {
+                        Some(ts_aot_core::Type::WeakSet { .. }) if field_name.as_str() == "add" => {
+                            Some(owner_ty)
+                        }
+                        Some(ts_aot_core::Type::WeakSet { .. })
+                            if matches!(field_name.as_str(), "has" | "delete") =>
+                        {
+                            Some(senv.types.intern(&ts_aot_core::Type::Bool))
+                        }
+                        Some(ts_aot_core::Type::WeakRef { target })
+                            if field_name.as_str() == "deref" =>
+                        {
+                            Some(*target)
+                        }
+                        Some(ts_aot_core::Type::WeakMap { .. }) if field_name.as_str() == "set" => {
+                            Some(owner_ty)
+                        }
+                        Some(ts_aot_core::Type::WeakMap { value, .. })
+                            if field_name.as_str() == "get" =>
+                        {
+                            Some(*value)
+                        }
+                        Some(ts_aot_core::Type::WeakMap { .. })
+                            if matches!(field_name.as_str(), "has" | "delete") =>
+                        {
+                            Some(senv.types.intern(&ts_aot_core::Type::Bool))
+                        }
+                        _ => None,
+                    };
                     let declared = string_builtin
+                        .or(number_builtin)
+                        .or(bigint_builtin)
+                        .or(weak_builtin)
                         .or_else(|| {
                             class_method_ret_in_program(
                                 senv,
@@ -2782,32 +2896,49 @@ impl SkeletonBuilder {
                 }
                 _ => senv.error_ty(),
             },
-            HirExpr::Global { name, ty, .. } => match senv.types.resolve(*ty) {
-                Some(ts_aot_core::Type::Fn { ret, .. })
-                    if !matches!(
-                        senv.types.resolve(*ret),
-                        None | Some(ts_aot_core::Type::Error | ts_aot_core::Type::Void)
-                    ) =>
+            HirExpr::Global { name, ty, .. } => {
+                if name.as_str() == "BigInt"
+                    && !self.class_types.contains_key("BigInt")
+                    && !senv.program.declarations.iter().any(|decl| {
+                        matches!(
+                            decl,
+                            HirDecl::Function(function) if function.name.as_str() == "BigInt"
+                        )
+                    })
                 {
-                    *ret
+                    senv.types.intern(&ts_aot_core::Type::BigInt)
+                } else {
+                    match senv.types.resolve(*ty) {
+                        Some(ts_aot_core::Type::Fn { ret, .. })
+                            if !matches!(
+                                senv.types.resolve(*ret),
+                                None | Some(ts_aot_core::Type::Error | ts_aot_core::Type::Void)
+                            ) =>
+                        {
+                            *ret
+                        }
+                        Some(ts_aot_core::Type::Fn { ret, .. })
+                            if mentions_generic_param(senv.types, *ret)
+                                || matches!(
+                                    senv.types.resolve(*ret),
+                                    Some(ts_aot_core::Type::Error)
+                                ) =>
+                        {
+                            function_return_ty_in_program(senv, name.as_str())
+                                .unwrap_or_else(|| senv.error_ty())
+                        }
+                        _ if !matches!(
+                            senv.types.resolve(*ty),
+                            None | Some(ts_aot_core::Type::Error)
+                        ) =>
+                        {
+                            *ty
+                        }
+                        _ => function_return_ty_in_program(senv, name.as_str())
+                            .unwrap_or_else(|| senv.error_ty()),
+                    }
                 }
-                Some(ts_aot_core::Type::Fn { ret, .. })
-                    if mentions_generic_param(senv.types, *ret)
-                        || matches!(senv.types.resolve(*ret), Some(ts_aot_core::Type::Error)) =>
-                {
-                    function_return_ty_in_program(senv, name.as_str())
-                        .unwrap_or_else(|| senv.error_ty())
-                }
-                _ if !matches!(
-                    senv.types.resolve(*ty),
-                    None | Some(ts_aot_core::Type::Error)
-                ) =>
-                {
-                    *ty
-                }
-                _ => function_return_ty_in_program(senv, name.as_str())
-                    .unwrap_or_else(|| senv.error_ty()),
-            },
+            }
             _ => senv.error_ty(),
         };
         let ty = if matches!(
@@ -3041,6 +3172,16 @@ impl SkeletonBuilder {
             .declarations
             .iter()
             .any(|d| declaration_defines(d, "Array"));
+        let weakset_shadowed = senv
+            .program
+            .declarations
+            .iter()
+            .any(|d| declaration_defines(d, "WeakSet"));
+        let weakref_shadowed = senv
+            .program
+            .declarations
+            .iter()
+            .any(|d| declaration_defines(d, "WeakRef"));
         let ty = match &new_expr.callee {
             Expression::Identifier(id)
                 if id.name.as_str() == "Date"
@@ -3059,6 +3200,115 @@ impl SkeletonBuilder {
                     && !array_shadowed =>
             {
                 new_array_ty(senv, &args)
+            }
+            Expression::Identifier(id)
+                if id.name.as_str() == "WeakSet"
+                    && scope.lookup("WeakSet").is_none()
+                    && scope.visible_class("WeakSet").is_none()
+                    && self.captured_local_id("WeakSet").is_none()
+                    && !weakset_shadowed =>
+            {
+                let explicit = new_expr.type_arguments.as_ref().and_then(|type_args| {
+                    if type_args.params.len() == 1 {
+                        let merged = self.merged_type_params();
+                        Some(self.resolve_ts_type_with_params(
+                            senv,
+                            Some(&type_args.params[0]),
+                            merged.as_ref(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let key = match explicit {
+                    Some(key) => Some(key),
+                    None => args.first().and_then(|first| {
+                        let first_ty = if first.has_static_type() {
+                            Some(first.ty())
+                        } else {
+                            literal_hir_ty(senv.types, first)
+                        };
+                        match first_ty.and_then(|ty| senv.types.resolve(ty)) {
+                            Some(ts_aot_core::Type::Array { element }) => Some(*element),
+                            _ => None,
+                        }
+                    }),
+                };
+                match key {
+                    Some(key)
+                        if crate::type_resolver::reference::is_supported_weakmap_key_type(
+                            key, senv.types,
+                        ) =>
+                    {
+                        senv.types.intern(&ts_aot_core::Type::WeakSet { key })
+                    }
+                    Some(key) => {
+                        let detail = format!(
+                            "WeakSet<T> key must be a struct type. WeakSet keys must be concrete \
+                             struct types so the compiler can emit an identity-bearing handle; got \
+                             key type {:?}",
+                            senv.types.resolve(key)
+                        );
+                        senv.report_unsupported_warning("E0403", detail.as_str(), id.span);
+                        senv.error_ty()
+                    }
+                    None => senv.error_ty(),
+                }
+            }
+            Expression::Identifier(id)
+                if id.name.as_str() == "WeakRef"
+                    && scope.lookup("WeakRef").is_none()
+                    && scope.visible_class("WeakRef").is_none()
+                    && self.captured_local_id("WeakRef").is_none()
+                    && !weakref_shadowed =>
+            {
+                let explicit = new_expr.type_arguments.as_ref().and_then(|type_args| {
+                    if type_args.params.len() == 1 {
+                        let merged = self.merged_type_params();
+                        Some(self.resolve_ts_type_with_params(
+                            senv,
+                            Some(&type_args.params[0]),
+                            merged.as_ref(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+                let target = match explicit {
+                    Some(target) => Some(target),
+                    None => args.first().and_then(|first| {
+                        let first_ty = if first.has_static_type() {
+                            Some(first.ty())
+                        } else {
+                            literal_hir_ty(senv.types, first)
+                        };
+                        first_ty.filter(|ty| {
+                            crate::type_resolver::reference::is_supported_weakmap_key_type(
+                                *ty, senv.types,
+                            )
+                        })
+                    }),
+                };
+                match target {
+                    Some(target)
+                        if crate::type_resolver::reference::is_supported_weakmap_key_type(
+                            target, senv.types,
+                        ) =>
+                    {
+                        senv.types.intern(&ts_aot_core::Type::WeakRef { target })
+                    }
+                    Some(target) => {
+                        let detail = format!(
+                            "WeakRef<T> target must be a struct type. WeakRef targets must be \
+                             concrete struct types so the compiler can emit an identity-bearing \
+                             handle; got target type {:?}",
+                            senv.types.resolve(target)
+                        );
+                        senv.report_unsupported_warning("E0403", detail.as_str(), id.span);
+                        senv.error_ty()
+                    }
+                    None => senv.error_ty(),
+                }
             }
             Expression::Identifier(id) if scope.lookup(id.name.as_str()).is_none() => {
                 let class_binding = scope.visible_class(id.name.as_str());
@@ -5835,6 +6085,8 @@ fn mentions_generic_param(types: &TypeTable, ty: TypeId) -> bool {
         Some(Type::WeakMap { key, value }) => {
             mentions_generic_param(types, *key) || mentions_generic_param(types, *value)
         }
+        Some(Type::WeakSet { key }) => mentions_generic_param(types, *key),
+        Some(Type::WeakRef { target }) => mentions_generic_param(types, *target),
         Some(Type::Union { variants } | Type::Intersection { parts: variants }) => variants
             .iter()
             .any(|variant| mentions_generic_param(types, *variant)),
